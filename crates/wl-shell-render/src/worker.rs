@@ -53,6 +53,11 @@ enum Job {
     FileIcons { path: std::path::PathBuf, dir: bool },
     /// A file's type, its parents, and the apps associated with types.
     FileType { path: std::path::PathBuf, dir: bool },
+    /// An image file's size, from its header (wl-note's pictures).
+    Dims {
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+    },
     /// A sheet of paper (wl-note).
     Paper(paper::Paper),
     /// A document (wl-note).
@@ -95,9 +100,11 @@ pub struct PillRequest {
     pub style: text::Style,
 }
 
-/// A file's preview (wl-note's shelf): fitted in a box `w`x`h` logical
-/// pixels at `scale`, as a print, in a white `border` (logical pixels)
-/// with `shadow` under it. The file's modification time is part of it,
+/// A file's preview (wl-note's shelf and pictures): fitted in a box
+/// `w`x`h` logical pixels at `scale`, as a print, in a white `border`
+/// (logical pixels) with `shadow` under it; grown to fill the box if
+/// `grow` (a picture asked to be larger than its pixels), else never
+/// larger than the image. The file's modification time is part of it,
 /// so a changed file is another preview.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PreviewKey {
@@ -108,6 +115,7 @@ pub struct PreviewKey {
     pub scale: i32,
     pub border: u32,
     pub shadow: Option<IconShadow>,
+    pub grow: bool,
 }
 
 impl PreviewKey {
@@ -215,6 +223,13 @@ pub enum Done {
         key: PreviewKey,
         image: Option<Arc<Image>>,
     },
+    /// An image file's size in pixels (`Assets::dims`); None if it
+    /// can't be read as an image.
+    Dims {
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+        dims: Option<(u32, u32)>,
+    },
 }
 
 /// The worker, and what was requested from it and not received yet.
@@ -232,6 +247,7 @@ pub struct Assets {
     labels: RefCell<Vec<LabelKey>>,
     entries: RefCell<Vec<String>>,
     asked_previews: RefCell<Vec<PreviewKey>>,
+    asked_dims: RefCell<Vec<(PathBuf, Option<SystemTime>)>>,
 }
 
 impl Assets {
@@ -255,6 +271,7 @@ impl Assets {
             labels: RefCell::new(Vec::new()),
             entries: RefCell::new(Vec::new()),
             asked_previews: RefCell::new(Vec::new()),
+            asked_dims: RefCell::new(Vec::new()),
         };
         Ok((assets, results))
     }
@@ -284,6 +301,21 @@ impl Assets {
         {
             pending.push(key.clone());
         }
+    }
+
+    /// Read the size of the image `path`, last modified at `mtime`, from
+    /// its header, unless it is on its way already. It arrives as
+    /// `Done::Dims`.
+    pub fn dims(&self, path: &std::path::Path, mtime: Option<SystemTime>) {
+        let mut pending = self.asked_dims.borrow_mut();
+        if pending.iter().any(|(p, m)| p == path && *m == mtime) {
+            return;
+        }
+        pending.push((path.to_path_buf(), mtime));
+        self.send(Job::Dims {
+            path: path.to_path_buf(),
+            mtime,
+        });
     }
 
     /// Fire and forget: if the worker died, there are no icons or labels.
@@ -430,6 +462,9 @@ impl Assets {
             }
             Done::Named { key, .. } => self.named.borrow_mut().retain(|k| k != key),
             Done::Preview { key, .. } => self.asked_previews.borrow_mut().retain(|k| k != key),
+            Done::Dims { path, mtime, .. } => {
+                (self.asked_dims.borrow_mut()).retain(|(p, m)| !(p == path && m == mtime))
+            }
             Done::Label { key, .. } => self.labels.borrow_mut().retain(|k| k != key),
             Done::Entry { app_id, .. } => self.entries.borrow_mut().retain(|a| a != app_id),
             Done::IconsReloaded
@@ -472,7 +507,15 @@ fn run_previews(inbox: mpsc::Receiver<PreviewKey>, done: channel::Sender<Done>) 
             }
         };
         let image = image.map(|img| {
-            let print = files::print(&img, border);
+            let grown;
+            let img = match key.grow {
+                true => {
+                    grown = files::grown(&img, w, h);
+                    &grown
+                }
+                false => &*img,
+            };
+            let print = files::print(img, border);
             Arc::new(match &key.shadow {
                 Some(shadow) => crate::shadow::icon(&print, shadow, key.scale),
                 None => print,
@@ -653,6 +696,10 @@ fn run(inbox: mpsc::Receiver<Job>, done: channel::Sender<Done>) {
                     .collect();
                 let assoc = Arc::new(crate::mimeapps::MimeApps::load(&desktops));
                 Done::FileType { path, types, assoc }
+            }
+            Job::Dims { path, mtime } => {
+                let dims = files::dims(&path);
+                Done::Dims { path, mtime, dims }
             }
             Job::Paper(paper) => {
                 let text = text.get_or_insert_with(Text::new);

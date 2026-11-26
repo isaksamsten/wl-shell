@@ -1220,16 +1220,19 @@ impl WlNote {
         };
         let content = Content::of_note(note, &list::name(path));
         let files = (bar::files(&content.links).into_iter())
-            .map(|path| {
-                let meta = std::fs::metadata(&path).ok();
-                FileLink {
-                    exists: meta.is_some(),
-                    size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
-                    mtime: meta.and_then(|m| m.modified().ok()),
-                    path,
-                }
-            })
+            .map(FileLink::of)
             .collect();
+        // The pictures' files, so their sizes are known by the time the
+        // note opens.
+        let dir = self.path(&key);
+        let dir = dir.parent().unwrap_or(self.index.dir()).to_path_buf();
+        let images = match self.config.sheet.images {
+            true => (markdown::image_blocks(note.body()).iter())
+                .filter_map(|b| markdown::image_path(&b.dest, &dir))
+                .map(FileLink::of)
+                .collect(),
+            false => Vec::new(),
+        };
         let (group, pin, cross) = if scratch {
             let valid = note.error.is_none();
             (
@@ -1263,6 +1266,8 @@ impl WlNote {
             content: Rc::new(content),
             text: self.config.text_color(color),
             files,
+            images,
+            dir,
             pin,
             color: color.copied().unwrap_or(self.config.sheet.default_color),
             due: due.map(|d| DueShown {
@@ -2871,6 +2876,11 @@ impl WlNote {
             Done::Preview { key, image } => {
                 for column in &mut self.columns {
                     column.preview_ready(&key, image.clone());
+                }
+            }
+            Done::Dims { path, mtime, dims } => {
+                for column in &mut self.columns {
+                    column.dims_ready(path.clone(), mtime, dims);
                 }
             }
             Done::Named { key, image } => {

@@ -15,6 +15,7 @@ mod drawerview;
 mod editor;
 mod files;
 mod find;
+mod images;
 mod input;
 mod ipc;
 mod list;

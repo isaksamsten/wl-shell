@@ -29,6 +29,10 @@ use crate::text::{Text, blend, family, line_height};
 
 /// How much syntax (markers shown on the caret's line) keeps of its alpha.
 const FAINT: f64 = 0.4;
+/// Above and below a picture on its line, logical pixels.
+pub const IMAGE_PAD: f64 = 4.0;
+/// How much of the text color a missing picture's box is filled with.
+const MISSING_FILL: f64 = 0.07;
 
 /// How editable text looks.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +47,34 @@ pub struct EditStyle {
     pub link: u32,
     /// Behind selected text.
     pub selection: u32,
+    /// The paper: behind a picture's source on the caret's line, over
+    /// the picture's top.
+    pub background: u32,
+}
+
+/// A picture shown on a line (wl-note's image blocks): a box this large,
+/// logical pixels, below the line's top. The picture itself is the
+/// program's to show there, under the text (on a subsurface below it,
+/// say): the line leaves the box empty. Off the caret's line its source
+/// doesn't show; on it, the source shows over the picture's top on the
+/// `background`, so moving the caret never changes the line's height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LineImage {
+    pub w: u32,
+    pub h: u32,
+    /// It can't be shown: its box is drawn faint.
+    pub missing: bool,
+}
+
+/// Where a line's picture is: logical pixels from the document's top
+/// left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImagePlace {
+    pub line: usize,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 /// What is drawn in a line's marker column when it has no `lead`.
@@ -99,7 +131,11 @@ pub struct Line {
     pub code: bool,
     /// Its syntax shows (the caret's line): its links and checkboxes
     /// aren't targets, so a click there places the caret.
+    /// Its syntax shows (the caret's line): its links and checkboxes
+    /// aren't targets, so a click there places the caret.
     pub active: bool,
+    /// A picture below its text (see `LineImage`).
+    pub image: Option<LineImage>,
 }
 
 /// A caret: logical pixels from the document's top left.
@@ -166,6 +202,10 @@ struct Laid {
     height: f32,
     /// The first row's height.
     first: f32,
+    /// The text's height (`height` but on a line with a picture).
+    text_h: f32,
+    /// Its picture's box: x, y, w, h from the line's top left.
+    image: Option<[f32; 4]>,
 }
 
 /// Lines laid out, kept between frames.
@@ -254,9 +294,26 @@ impl EditLayout {
     }
 
     /// The checkboxes (`Target::Task(line)`) and links of lines that
-    /// aren't active.
+    /// aren't active (nor have a picture).
     pub fn hits(&self) -> &[Hit] {
         &self.hits
+    }
+
+    /// Where the lines' pictures are.
+    pub fn images(&self) -> Vec<ImagePlace> {
+        let s = self.scale.max(1.0);
+        (self.lines.iter().enumerate())
+            .filter_map(|(i, (_, laid))| {
+                let [x, y, w, h] = laid.image?;
+                Some(ImagePlace {
+                    line: i,
+                    x: (x / s) as f64,
+                    y: ((self.tops[i] + y) / s) as f64,
+                    w: (w / s) as f64,
+                    h: (h / s) as f64,
+                })
+            })
+            .collect()
     }
 
     /// Where a caret at `pos` is.
@@ -329,6 +386,18 @@ impl EditLayout {
             (Some(d), _) => c.y + c.h / 2.0 + d,
             (None, true) => c.y - 1.0,
             (None, false) => c.y + c.h + 1.0,
+        };
+        // Down from a picture's source: past the picture.
+        let y = match self.lines.get(pos.0) {
+            Some((_, laid)) if dy.is_none() && rows >= 0 && laid.image.is_some() => {
+                let s = self.scale.max(1.0);
+                let text_end = ((self.tops[pos.0] + laid.text_h) / s) as f64;
+                match y >= text_end {
+                    true => ((self.tops[pos.0] + laid.height) / s) as f64 + 0.5,
+                    false => y,
+                }
+            }
+            _ => y,
         };
         if y < 0.0 {
             return (0, 0);
@@ -466,6 +535,16 @@ impl Text {
             }
             None => (flh, flh),
         };
+        let pad = (IMAGE_PAD as f32 * s).round();
+        let image = line.image.map(|img| {
+            let (w, h) = ((img.w as f32 * s).round(), (img.h as f32 * s).round());
+            [x_body, pad, w.min((width - x_body).max(1.0)), h]
+        });
+        let text_h = height;
+        let height = match image {
+            Some([_, y, _, h]) => height.max(y + h + pad),
+            None => height,
+        };
         Laid {
             lead,
             body,
@@ -474,6 +553,8 @@ impl Text {
             indent,
             height,
             first,
+            text_h,
+            image,
         }
     }
 
@@ -548,6 +629,17 @@ impl Text {
                         let r = rounded(0.0, y, bw as f32, laid.height, 0.0);
                         fill(&mut pixmap, r.as_ref(), fade(st.color, 0.08));
                     }
+                    if let Some([ix, iy, iw, ih]) = laid.image {
+                        if line.image.is_some_and(|img| img.missing) {
+                            let r = rounded(ix, y + iy, iw, ih, 3.0 * s);
+                            fill(&mut pixmap, r.as_ref(), fade(st.color, MISSING_FILL));
+                        }
+                        // The source, over the picture's top.
+                        if line.active {
+                            let r = rounded(0.0, y, bw as f32, laid.text_h, 0.0);
+                            fill(&mut pixmap, r.as_ref(), st.background);
+                        }
+                    }
                     if let Some(((l0, a0), (l1, a1))) = selection
                         && (l0..=l1).contains(&i)
                     {
@@ -592,7 +684,10 @@ impl Text {
         };
         let base = color(st.color);
         for i in (0..layout.lines.len()).filter(|i| visible(*i)) {
-            let (_, laid) = &layout.lines[i];
+            let (line, laid) = &layout.lines[i];
+            if line.image.is_some() && !line.active {
+                continue;
+            }
             let y = layout.tops[i] - top;
             for (shaped, x) in [(&laid.lead, laid.x_lead), (&laid.body, laid.x_body)] {
                 if let Some(shaped) = shaped {
@@ -682,7 +777,7 @@ fn select_rects(
             Some(b) => b.buffer.layout_runs().last().map_or(0.0, |r| r.line_top),
             None => 0.0,
         };
-        let y1 = laid.height;
+        let y1 = laid.text_h;
         out.push((end_x, y0, end_x + (size * 0.35).round(), y1));
     }
     out
@@ -731,7 +826,7 @@ fn hits(layout: &EditLayout) -> Vec<Hit> {
     let s = layout.scale.max(1.0);
     let mut out = Vec::new();
     for (i, (line, laid)) in layout.lines.iter().enumerate() {
-        if line.active {
+        if line.active || line.image.is_some() {
             continue;
         }
         let top = layout.tops[i];
@@ -775,6 +870,7 @@ mod tests {
             color: 0x202020ff,
             link: 0x1a5fb4ff,
             selection: 0x1a5fb440,
+            background: 0xfff7b0ff,
         }
     }
 
@@ -851,5 +947,51 @@ mod tests {
         );
         assert_eq!((img.width, img.height), (400, 80));
         assert!(img.data.iter().any(|b| *b != 0));
+    }
+
+    #[test]
+    fn picture_lines() {
+        let mut text = Text::new();
+        let mut layout = EditLayout::default();
+        let src = "![](shot.png)";
+        let picture = |active: bool, h: u32| Line {
+            text: src.into(),
+            spans: vec![Span {
+                faint: true,
+                ..Span::plain(0..src.len())
+            }],
+            active,
+            image: Some(LineImage {
+                w: 120,
+                h,
+                missing: false,
+            }),
+            ..Default::default()
+        };
+        let lines = |active, h| vec![plain("above"), picture(active, h), plain("below")];
+        text.edit_layout(&mut layout, lines(false, 80), &style(), 200, 2);
+        let height = layout.height();
+        // The picture's box is below the line's top, and the line holds it.
+        let places = layout.images();
+        assert_eq!(places.len(), 1);
+        let p = places[0];
+        assert_eq!((p.line, p.x, p.w, p.h), (1, 0.0, 120.0, 80.0));
+        let below = layout.caret((2, 0)).unwrap();
+        assert!(below.y >= p.y + p.h, "{below:?} {p:?}");
+        assert!(p.y >= layout.caret((1, 0)).unwrap().y);
+        // Its source isn't a link to click.
+        assert!(layout.hits().is_empty());
+        // With the caret on it, nothing moves.
+        text.edit_layout(&mut layout, lines(true, 80), &style(), 200, 2);
+        assert_eq!(layout.height(), height);
+        assert_eq!(layout.caret((2, 0)).unwrap(), below);
+        // Without dimensions yet, a different box: the line follows it.
+        text.edit_layout(&mut layout, lines(false, 40), &style(), 200, 2);
+        assert_eq!(layout.height(), height - 40.0);
+        // Down from its source goes past it, up from below comes to it.
+        let c = layout.caret((1, 0)).unwrap();
+        assert_eq!(layout.vertical((1, 0), c.x, 1, None).0, 2);
+        assert_eq!(layout.vertical((2, 0), 0.0, -1, None).0, 1);
+        assert_eq!(layout.vertical((0, 0), 0.0, 1, None).0, 1);
     }
 }

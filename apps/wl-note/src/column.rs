@@ -40,6 +40,16 @@
 //! boards, prints and labels are subsurfaces at the tilted sheet's turned
 //! centers, the boards drawn turned with it.
 //!
+//! An open note's image blocks (markdown.rs) show their pictures, as
+//! prints like the shelf's, on subsurfaces under the text, placed at
+//! their lines less the scroll and cropped to the text's rect: the
+//! editor's buffer leaves their boxes empty (images.rs has their sizes,
+//! known from the files' headers before their pixels come), so
+//! scrolling and typing only move them. One that can't be shown is a
+//! faint box with the broken-image icon and its name struck through.
+//! A click on a picture puts the caret on its line, a double click opens
+//! it, and dragging it offers the file.
+//!
 //! At header level a margin can be dragged along the column to reorder
 //! it (deck.rs, reorder.rs): a press on a margin opens it on release,
 //! unless the pointer moved along the edge first. A hidden note crumples
@@ -65,7 +75,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use smithay_client_toolkit::{
     compositor::{FrameCallbackData, Region},
@@ -93,7 +103,7 @@ use wl_shell_notes::due::{self, Local, Preset, TimeOfDay};
 use wl_shell_notes::{Color, PRESETS};
 use wl_shell_render::Image;
 use wl_shell_render::doc::{self, Doc, DocStyle, Target};
-use wl_shell_render::edit::{EditLayout, EditStyle, Pos};
+use wl_shell_render::edit::{EditLayout, EditStyle, ImagePlace, LineImage, Pos};
 use wl_shell_render::icons::NamedIcon;
 use wl_shell_render::paper::{self, Paper};
 use wl_shell_render::shadow::IconShadow;
@@ -112,6 +122,7 @@ use crate::draft::Draft;
 use crate::drawer::{self, Drawer};
 use crate::drawerview::{self, Lines};
 use crate::files;
+use crate::images;
 use crate::input::Field as FilterField;
 use crate::markdown::{self, Content};
 use crate::papers::{Papers, Sheet};
@@ -192,6 +203,12 @@ const PRINT_LIFTED: IconShadow = IconShadow {
     softness: 7,
     offset: (0, 4),
 };
+/// A picture fades in over this once its pixels are here.
+const IMAGE_FADE: Duration = Duration::from_millis(120);
+/// A picture that can't be shown: a faint box this tall, with this icon
+/// and its name struck through.
+const MISSING_HEIGHT: u32 = 40;
+const MISSING_ICONS: [&str; 3] = ["image-missing", "image-x-generic", "unknown"];
 
 /// The fonts on the main thread, loaded in the background.
 pub type Fonts = Rc<RefCell<Option<Text>>>;
@@ -231,6 +248,8 @@ pub struct Style {
     pub morning: TimeOfDay,
     pub evening: TimeOfDay,
     palette: [u32; PRESETS.len()],
+    /// Image blocks show as pictures.
+    pub images: bool,
 }
 
 impl Style {
@@ -275,6 +294,7 @@ impl Style {
             morning: config.due.morning,
             evening: config.due.evening,
             palette: PRESETS.map(|name| config.paper_color(Some(&Color::Preset(name)))),
+            images: config.sheet.images,
         }
     }
 
@@ -373,6 +393,19 @@ pub struct FileLink {
     pub mtime: Option<std::time::SystemTime>,
 }
 
+impl FileLink {
+    /// `path` as it is on disk now.
+    pub fn of(path: PathBuf) -> Self {
+        let meta = std::fs::metadata(&path).ok();
+        Self {
+            exists: meta.is_some(),
+            size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
+            mtime: meta.and_then(|m| m.modified().ok()),
+            path,
+        }
+    }
+}
+
 /// A note to show: its card, and what is on it.
 #[derive(Clone)]
 pub struct Shown {
@@ -381,6 +414,10 @@ pub struct Shown {
     /// Its text color.
     pub text: u32,
     pub files: Vec<FileLink>,
+    /// The files of its image blocks.
+    pub images: Vec<FileLink>,
+    /// Its folder, which relative paths in it are from.
+    pub dir: PathBuf,
     pub pin: Pin,
     pub color: Color,
     pub due: Option<DueShown>,
@@ -399,6 +436,8 @@ struct NoteView {
     content: Rc<Content>,
     text: u32,
     files: Vec<FileLink>,
+    images: Vec<FileLink>,
+    dir: PathBuf,
     pin: Pin,
     color: Color,
     paper: u32,
@@ -493,6 +532,18 @@ struct Slot {
 struct BodyShown {
     image: Sized,
     scroll: f64,
+}
+
+/// A picture in the open note's text: its file, as it was when laid
+/// out, and where its box is in the text (logical pixels from its top
+/// left, before scrolling).
+struct BodyImage {
+    line: usize,
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    /// It can't be shown (it isn't there, or isn't an image).
+    missing: bool,
+    place: ImagePlace,
 }
 
 /// A buffer and its logical size.
@@ -823,6 +874,15 @@ pub struct Column {
     layout: EditLayout,
     links: Vec<String>,
     body_shown: Option<BodyShown>,
+    /// The pictures in the open note's text, their subsurfaces (under
+    /// the text; the missing ones' icons and names too), their previews
+    /// (None: there is none) and when those arrived (they fade in).
+    body_images: Vec<BodyImage>,
+    image_subs: Vec<Sub>,
+    image_previews: HashMap<PreviewKey, Option<Sized>>,
+    image_arrived: HashMap<PreviewKey, Instant>,
+    /// Images' sizes in pixels.
+    dims: images::Dims,
     notice: Sub,
     notice_shown: Option<(String, Sized)>,
     body_dirty: bool,
@@ -1119,6 +1179,11 @@ impl Column {
             layout: EditLayout::default(),
             links: Vec::new(),
             body_shown: None,
+            body_images: Vec::new(),
+            image_subs: Vec::new(),
+            image_previews: HashMap::new(),
+            image_arrived: HashMap::new(),
+            dims: images::Dims::default(),
             notice,
             notice_shown: None,
             body_dirty: true,
@@ -1298,6 +1363,12 @@ impl Column {
                 .chain(self.boards.drain(..).map(|b| b.image.buffer))
                 .chain(self.highlight.take().map(|(_, b)| b)),
         );
+        for sub in &mut self.image_subs {
+            sub.clear();
+        }
+        self.stale
+            .extend((self.image_previews.drain()).filter_map(|(_, s)| s.map(|s| s.buffer)));
+        self.image_arrived.clear();
     }
 
     /// Show `notes`, animating the change (see deck.rs). The program keeps
@@ -1323,6 +1394,8 @@ impl Column {
                     content: n.content.clone(),
                     text: n.text,
                     files: n.files.clone(),
+                    images: n.images.clone(),
+                    dir: n.dir.clone(),
                     pin: n.pin.clone(),
                     color: n.color,
                     paper: n.item.look.color,
@@ -1380,6 +1453,12 @@ impl Column {
             .collect();
         for path in paths {
             self.ask_file_icons(&path);
+        }
+        // The pictures' sizes, ahead of their notes opening.
+        for f in self.notes.values().flat_map(|n| &n.images) {
+            if f.exists {
+                self.dims.get(&self.assets, &f.path, f.mtime);
+            }
         }
         self.body_dirty = true;
         self.kick();
@@ -1445,6 +1524,7 @@ impl Column {
             self.reset_file_views();
             self.scroll = 0.0;
             self.layout = EditLayout::default();
+            self.body_images.clear();
             self.body_dirty = true;
             self.last_click = None;
             self.selecting = false;
@@ -2176,7 +2256,7 @@ impl Column {
                 });
             }
             On::Sheet(k) if open.as_deref() == Some(k.as_str()) => {
-                acts.extend(self.open_click(&k, x, y, mods.shift));
+                acts.extend(self.open_click(&k, x, y, mods.shift, serial));
             }
             On::Sheet(k) if self.showing_files(&k) => {}
             On::Sheet(k) => {
@@ -2196,7 +2276,7 @@ impl Column {
     }
 
     /// What a click at (`x`, `y`) on the open note `key` does.
-    fn open_click(&mut self, key: &str, x: f64, y: f64, shift: bool) -> Option<Act> {
+    fn open_click(&mut self, key: &str, x: f64, y: f64, shift: bool, serial: u32) -> Option<Act> {
         let face = self.face(key)?;
         if self.margin_rect(face).contains(x, y) {
             return Some(Act::Close);
@@ -2227,6 +2307,29 @@ impl Column {
             })
             .map_or(1, |(_, _, _, n)| n + 1);
         self.last_click = Some((now, x, y, count));
+        // A picture: the caret goes on its line, and it can be dragged
+        // out; a double click opens it.
+        if !shift && let Some(i) = self.image_at(dx, dy, count == 1) {
+            let (line, path) = (self.body_images[i].line, self.body_images[i].path.clone());
+            self.selecting = false;
+            if count >= 2 {
+                self.file_press = None;
+                return path.exists().then_some(Act::File(path));
+            }
+            let e = &mut self.draft.as_mut()?.editor;
+            let at = e.offset(line, e.text().len());
+            e.set_caret(at, false);
+            self.file_press = Some(FilePress {
+                key: key.into(),
+                path,
+                at: (x, y),
+                serial,
+                ctrl: false,
+            });
+            self.goal_x = None;
+            self.draft_changed();
+            return None;
+        }
         let draft = self.draft.as_mut()?;
         if !shift && count == 1 {
             match doc::hit(self.layout.hits(), dx, dy) {
@@ -2256,6 +2359,21 @@ impl Column {
         self.follow_caret = true;
         self.draft_changed();
         None
+    }
+
+    /// The picture at (`dx`, `dy`) in the open note's text, if any; with
+    /// `band`, not where its source shows over it.
+    fn image_at(&self, dx: f64, dy: f64, band: bool) -> Option<usize> {
+        let active = (self.draft.as_ref())
+            .filter(|_| self.focused)
+            .map(|d| d.editor.active_lines());
+        self.body_images.iter().position(|img| {
+            let p = img.place;
+            let covered = band
+                && active.as_ref().is_some_and(|a| a.contains(&img.line))
+                && (self.layout.caret((img.line, 0))).is_some_and(|c| dy < c.y + c.h);
+            Rect::new(p.x, p.y, p.w, p.h).contains(dx, dy) && !covered
+        })
     }
 
     fn drag_selection(&mut self, x: f64, y: f64) {
@@ -2723,23 +2841,131 @@ impl Column {
             color: note.text,
             link: self.style.link,
             selection: (self.style.link & !0xff) | 0x48,
+            background: note.paper,
         })
     }
 
     fn layout_body(&mut self, style: &EditStyle) {
         let width = self.style.content_w(self.open_sheet().w) as i32;
+        let area_h = self.body_height() as f64;
         let Some(draft) = &self.draft else { return };
-        let mut fonts = self.fonts.borrow_mut();
-        let Some(fonts) = fonts.as_mut() else { return };
         let editor = &draft.editor;
         let active = if self.focused {
             editor.active_lines()
         } else {
             0..0
         };
-        let (lines, links) = markdown::source_lines(editor.text(), active);
+        let markdown::Source {
+            mut lines,
+            links,
+            images,
+        } = markdown::source_lines(editor.text(), active, self.style.images);
+        // The pictures' boxes, known before their pixels come.
+        let dir = self.notes.get(&draft.key).map(|n| n.dir.clone());
+        let mut found = Vec::new();
+        for b in &images {
+            let Some(path) = dir.as_ref().and_then(|d| markdown::image_path(&b.dest, d)) else {
+                continue;
+            };
+            let f = FileLink::of(path);
+            let dims = match f.exists {
+                true => self.dims.get(&self.assets, &f.path, f.mtime),
+                false => Some(None),
+            };
+            let missing = dims == Some(None);
+            let border = 2 * PRINT_BORDER;
+            let (w, h) = match missing {
+                true => (width.clamp(1, 220) as u32, MISSING_HEIGHT),
+                false => {
+                    let (w, h) = images::size(
+                        dims.flatten(),
+                        b.size,
+                        (width - border as i32) as f64,
+                        area_h - border as f64,
+                        self.scale as f64,
+                    );
+                    (w + border, h + border)
+                }
+            };
+            if let Some(line) = lines.get_mut(b.line) {
+                line.image = Some(LineImage { w, h, missing });
+                found.push((b.line, f.path, f.mtime, missing));
+            }
+        }
         self.links = links;
-        fonts.edit_layout(&mut self.layout, lines, style, width, self.scale);
+        {
+            let mut fonts = self.fonts.borrow_mut();
+            let Some(fonts) = fonts.as_mut() else { return };
+            fonts.edit_layout(&mut self.layout, lines, style, width, self.scale);
+        }
+        let places = self.layout.images();
+        self.body_images = (found.into_iter())
+            .filter_map(|(line, path, mtime, missing)| {
+                let place = *places.iter().find(|p| p.line == line)?;
+                Some(BodyImage {
+                    line,
+                    path,
+                    mtime,
+                    missing,
+                    place,
+                })
+            })
+            .collect();
+        // Only the pictures still shown, at their sizes, are kept.
+        let wanted: HashSet<PreviewKey> = (self.body_images.iter())
+            .map(|b| self.image_key(b))
+            .collect();
+        let mut gone = Vec::new();
+        self.image_previews.retain(|k, v| {
+            let keep = wanted.contains(k);
+            if !keep {
+                gone.extend(v.take().map(|s| s.buffer));
+            }
+            keep
+        });
+        self.stale.extend(gone);
+        self.image_arrived.retain(|k, _| wanted.contains(k));
+    }
+
+    /// The preview a picture in the text shows: a print of it, at its
+    /// box's size.
+    fn image_key(&self, b: &BodyImage) -> PreviewKey {
+        PreviewKey {
+            path: b.path.clone(),
+            mtime: b.mtime,
+            w: b.place.w.round().max(1.0) as u32,
+            h: b.place.h.round().max(1.0) as u32,
+            scale: self.scale,
+            border: PRINT_BORDER,
+            shadow: Some(PRINT_SHADOW),
+            grow: true,
+        }
+    }
+
+    /// The preview `key` of a picture in the text: None until it is here
+    /// (it is asked for), then None inside if there is none.
+    fn image_preview(&self, key: &PreviewKey) -> Option<Option<Sized>> {
+        match self.image_previews.get(key) {
+            Some(shown) => Some(shown.clone()),
+            None => {
+                self.assets.preview(key);
+                None
+            }
+        }
+    }
+
+    /// An image's size arrived.
+    pub fn dims_ready(
+        &mut self,
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+        dims: Option<(u32, u32)>,
+    ) {
+        let shown = self.body_images.iter().any(|b| b.path == path);
+        if self.dims.insert(path, mtime, dims) && shown {
+            self.body_dirty = true;
+            self.kick();
+        }
     }
 
     fn draw_body(&mut self) {
@@ -2881,6 +3107,7 @@ impl Column {
             scale: self.scale,
             border: PRINT_BORDER,
             shadow: Some(if lifted { PRINT_LIFTED } else { PRINT_SHADOW }),
+            grow: false,
         }
     }
 
@@ -2898,8 +3125,11 @@ impl Column {
 
     /// A preview arrived (None: the file has none).
     pub fn preview_ready(&mut self, key: &PreviewKey, image: Option<Arc<Image>>) {
+        // A picture in the text (theirs grow; the shelf's don't, so they
+        // are never the same).
+        let picture = (self.body_images.iter()).any(|b| !b.missing && self.image_key(b) == *key);
         let shown = (self.notes.values()).any(|n| n.files.iter().any(|f| f.path == key.path));
-        if key.scale != self.scale || !shown {
+        if key.scale != self.scale || !(shown || picture) {
             return;
         }
         let s = self.scale as f64;
@@ -2913,7 +3143,14 @@ impl Column {
                 h: img.height as f64 / s,
             })
         });
-        if let Some(Some(old)) = self.previews.insert(key.clone(), sized) {
+        let previews = match picture {
+            true => {
+                self.image_arrived.insert(key.clone(), Instant::now());
+                &mut self.image_previews
+            }
+            false => &mut self.previews,
+        };
+        if let Some(Some(old)) = previews.insert(key.clone(), sized) {
             self.stale.push(old.buffer);
         }
         self.kick();
@@ -3733,6 +3970,9 @@ impl Column {
         ]) {
             sub.clear();
         }
+        for sub in &mut self.image_subs {
+            sub.clear();
+        }
         for slot in &mut self.row_slots {
             slot.disc.clear();
             slot.glyph.clear();
@@ -3797,7 +4037,9 @@ impl Column {
             || self.row_moving()
             || self.shelf_moving()
             || !self.loose.settled()
-            || fading;
+            || fading
+            || (self.image_arrived.values())
+                .any(|t| now.saturating_duration_since(*t) < IMAGE_FADE);
         if (moving || animating_palette) && !self.frame_pending {
             self.request_frame();
         }
@@ -5006,8 +5248,10 @@ impl Column {
             .filter(|_| alpha > 0.0);
         self.text_shown = None;
         if key.as_deref() == Some(drawer::KEY) {
+            self.place_images(None, surface, 0.0);
             return self.place_drawer(face, alpha, surface);
         }
+        let mut pictures = None;
         if let Some(f) = face {
             self.place_notice(f, surface, alpha);
             if key.as_deref().is_some_and(|k| !self.showing_files(k)) {
@@ -5016,6 +5260,7 @@ impl Column {
                     let area = self.editor_rect(f);
                     self.text_shown =
                         place_image(&mut self.text, &b.image, area, surface, s, alpha);
+                    pictures = self.text_shown.is_some().then_some(area);
                 }
             }
         } else {
@@ -5024,10 +5269,105 @@ impl Column {
         if self.text_shown.is_none() {
             self.text.clear();
         }
+        self.place_images(pictures, surface, alpha);
         // The bar.
         let plan = (key.as_deref().filter(|_| face.is_some())).and_then(|k| self.bar_plan(k, true));
         let plan = plan.map(|p| BarPlan { alpha, ..p });
         self.show_bar(true, plan);
+    }
+
+    /// The pictures in the open note's text, in its `area` (None: none
+    /// show), cropped to it.
+    fn place_images(&mut self, area: Option<Rect>, surface: Rect, alpha: f64) {
+        let mut used = 0;
+        let pad = PRINT_SHADOW.pad() as f64;
+        // Their shadows may reach past the text's sides, not its ends.
+        let bounds =
+            area.and_then(|a| intersect(Rect::new(a.x - pad, a.y, a.w + 2.0 * pad, a.h), surface));
+        if let (Some(area), Some(bounds)) = (area, bounds) {
+            let now = Instant::now();
+            let ink = (self.deck.open())
+                .and_then(|k| self.notes.get(k))
+                .map_or(0x000000ff, |n| n.text);
+            for i in 0..self.body_images.len() {
+                let (place, missing) = (self.body_images[i].place, self.body_images[i].missing);
+                let r = Rect::new(
+                    area.x + place.x,
+                    area.y + place.y - self.scroll,
+                    place.w,
+                    place.h,
+                );
+                if intersect(r, bounds).is_none() {
+                    continue;
+                }
+                // What shows of it: (buffer, where, alpha).
+                let mut parts: Vec<(WlBuffer, Rect, f64)> = Vec::new();
+                let key = self.image_key(&self.body_images[i]);
+                let preview = match missing {
+                    true => Some(None),
+                    false => self.image_preview(&key),
+                };
+                match preview {
+                    Some(Some(img)) => {
+                        let t = (self.image_arrived.get(&key))
+                            .map_or(1.0, |since| {
+                                now.saturating_duration_since(*since).as_secs_f64()
+                                    / IMAGE_FADE.as_secs_f64()
+                            })
+                            .clamp(0.0, 1.0);
+                        let (cx, cy) = r.center();
+                        let at = Rect::new(cx - img.w / 2.0, cy - img.h / 2.0, img.w, img.h);
+                        parts.push((img.buffer, at, t));
+                    }
+                    // It can't be shown: the broken-image icon, and its
+                    // name struck through.
+                    Some(None) => {
+                        let icon = self.named(&MISSING_ICONS);
+                        let x = r.x + (r.h - ICON) / 2.0;
+                        let y = r.y + (r.h - ICON) / 2.0;
+                        if let Some(b) = self.icon_buffer(&icon, Some(ink)) {
+                            parts.push((b, Rect::new(x, y, ICON, ICON), 0.5));
+                        }
+                        let path = &self.body_images[i].path;
+                        let name = (path.file_name().unwrap_or(path.as_os_str()))
+                            .to_string_lossy()
+                            .into_owned();
+                        let line = self.line(LineKey {
+                            text: name,
+                            color: ink,
+                            width: (r.right() - x - ICON - 12.0).max(10.0) as i32,
+                            strike: true,
+                            tooltip: false,
+                            badge: false,
+                        });
+                        if let Some(l) = line {
+                            let at = Rect::new(x + ICON + 6.0, r.y + (r.h - l.h) / 2.0, l.w, l.h);
+                            parts.push((l.buffer, at, 0.6));
+                        }
+                    }
+                    // On its way: its box is empty until then.
+                    None => {}
+                }
+                let s = self.scale as f64;
+                for (buffer, at, a) in parts {
+                    if used == self.image_subs.len() {
+                        let sub =
+                            Sub::new(&self.g, self.layer.wl_surface(), &self.no_input, &self.qh);
+                        self.image_subs.push(sub);
+                    }
+                    let size = (at.w * s, at.h * s);
+                    let src = [0.0, 0.0, size.0, size.1];
+                    let sub = &mut self.image_subs[used];
+                    if show_part(sub, &buffer, (at, src), size, bounds, alpha * a) {
+                        self.attached.push(buffer);
+                        used += 1;
+                    }
+                }
+            }
+        }
+        for sub in &mut self.image_subs[used..] {
+            sub.clear();
+        }
     }
 
     /// What `key`'s bar shows: buffers and where (`open`: its open
@@ -5351,6 +5691,8 @@ impl Column {
                 order.extend([&slot.sub, &slot.foot]);
             }
             if self.deck.open() == Some(card.key.as_str()) {
+                // The pictures, under the text.
+                order.extend(&self.image_subs);
                 order.extend([&self.text, &self.notice]);
                 order.extend(self.open_bar.subs());
             }

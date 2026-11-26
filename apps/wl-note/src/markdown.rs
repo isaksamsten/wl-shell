@@ -17,10 +17,18 @@
 //! hidden except on the active lines (the caret's and the selection's),
 //! where it shows faint. List markers and checkboxes are drawn in a
 //! marker column, with the text hanging beside them.
+//!
+//! **Image blocks** (`image_blocks`) are images alone in a paragraph of
+//! one line, outside lists and quotes: `![alt](dest)`, the program shows
+//! the picture there. Their source is faint, and shows only on the
+//! active line. An image in a line of text stays a link, and so does a
+//! remote one (`https://…`): a note never fetches anything. The alt text
+//! may end in a size, as Obsidian writes it: `|300` (wide) or `|300x200`
+//! (fitted in).
 
 use std::ops::Range;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use wl_shell_notes::Note;
@@ -129,10 +137,159 @@ enum Style {
     Link(u32),
 }
 
+/// The editor's source lines, styled.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Source {
+    pub lines: Vec<Line>,
+    /// Its links' destinations (`Span::link` indexes them).
+    pub links: Vec<String>,
+    /// Its image blocks (if asked for), in order.
+    pub images: Vec<ImageBlock>,
+}
+
+/// How large a picture is asked to be, after the `|` of its alt text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SizeSpec {
+    /// This wide (its height from its proportions).
+    Width(u32),
+    /// Fitted in this box.
+    Box(u32, u32),
+}
+
+/// An image alone in its paragraph: shown as a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageBlock {
+    /// Its line in the text.
+    pub line: usize,
+    /// Where it is, as written.
+    pub dest: String,
+    /// Its alt text, without the size.
+    pub alt: String,
+    pub size: Option<SizeSpec>,
+}
+
+/// The image blocks of `text`: images alone in a paragraph on one line,
+/// outside lists and block quotes, that aren't remote.
+pub fn image_blocks(text: &str) -> Vec<ImageBlock> {
+    let mut out = Vec::new();
+    // Lists and quotes the parser is in.
+    let mut nest = 0u32;
+    // The paragraph's range, and what is in it: the image, its alt
+    // text, and whether there is anything else.
+    let mut para: Option<Range<usize>> = None;
+    let mut image: Option<String> = None;
+    let mut images = 0;
+    let mut alt = String::new();
+    let mut depth = 0u32;
+    let mut other = false;
+    let options = Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    for (event, r) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Item | Tag::BlockQuote(_)) => nest += 1,
+            Event::End(TagEnd::Item | TagEnd::BlockQuote(_)) => nest = nest.saturating_sub(1),
+            Event::Start(Tag::Paragraph) if nest == 0 => {
+                para = Some(r);
+                (image, images, other, depth) = (None, 0, false, 0);
+                alt.clear();
+            }
+            Event::End(TagEnd::Paragraph) => {
+                let Some(p) = para.take() else { continue };
+                let one_line = !text[p.clone()].trim_end().contains('\n');
+                if let (Some(dest), 1, false, true) = (image.take(), images, other, one_line)
+                    && !remote(&dest)
+                {
+                    let (alt, size) = alt_size(&alt);
+                    out.push(ImageBlock {
+                        line: text[..p.start].matches('\n').count(),
+                        dest,
+                        alt,
+                        size,
+                    });
+                }
+            }
+            _ if para.is_none() => {}
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if depth == 0 {
+                    images += 1;
+                    image = Some(dest_url.to_string());
+                }
+                depth += 1;
+            }
+            Event::End(TagEnd::Image) => depth = depth.saturating_sub(1),
+            Event::Text(t) | Event::Code(t) if depth > 0 => alt.push_str(&t),
+            Event::SoftBreak | Event::HardBreak if depth > 0 => alt.push(' '),
+            Event::Text(t) if t.trim().is_empty() => {}
+            _ if depth > 0 => {}
+            _ => other = true,
+        }
+    }
+    out
+}
+
+/// Alt text and the size it ends in, if it does (`shot|300`,
+/// `|300x200`); else all of it is the alt text.
+pub fn alt_size(alt: &str) -> (String, Option<SizeSpec>) {
+    let number = |s: &str| {
+        (!s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+    };
+    let Some((name, spec)) = alt.rsplit_once('|') else {
+        return (alt.to_string(), None);
+    };
+    let spec = spec.trim();
+    let size = match spec.split_once('x') {
+        Some((w, h)) => number(w).zip(number(h)).map(|(w, h)| SizeSpec::Box(w, h)),
+        None => number(spec).map(SizeSpec::Width),
+    };
+    match size {
+        Some(size) => (name.trim_end().to_string(), Some(size)),
+        None => (alt.to_string(), None),
+    }
+}
+
+/// A URI's scheme, if `dest` has one (a drive letter isn't).
+fn scheme(dest: &str) -> Option<&str> {
+    let (s, _) = dest.split_once(':')?;
+    let ok = s.len() > 1
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (s.chars()).all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    ok.then_some(s)
+}
+
+/// Whether `dest` is somewhere else than this computer.
+pub fn remote(dest: &str) -> bool {
+    scheme(dest.trim()).is_some_and(|s| !s.eq_ignore_ascii_case("file"))
+}
+
+/// The file an image's `dest` is: a `file://` URI, an absolute path, or
+/// a path relative to `dir` (the note's folder). None if it is remote.
+pub fn image_path(dest: &str, dir: &Path) -> Option<PathBuf> {
+    let dest = dest.trim();
+    if scheme(dest).is_some() {
+        return wl_shell_render::files::uri_path(dest);
+    }
+    if dest.is_empty() {
+        return None;
+    }
+    let path = dir.join(dest);
+    // Escaped, as a URI's path is (`a%20b.png`), if it isn't there as is.
+    if !path.exists()
+        && dest.contains('%')
+        && let Some(decoded) =
+            wl_shell_render::files::uri_path(&format!("file://{}", path.display()))
+    {
+        return Some(decoded);
+    }
+    Some(path)
+}
+
 /// `text` (an editor's, with `\n` line breaks) as styled source lines,
-/// the lines in `active` showing their syntax; and its links'
-/// destinations (`Span::link` indexes them).
-pub fn source_lines(text: &str, active: Range<usize>) -> (Vec<Line>, Vec<String>) {
+/// the lines in `active` showing their syntax; its links' destinations;
+/// and, with `images`, its image blocks, whose lines show their source
+/// faint (the program shows the picture).
+pub fn source_lines(text: &str, active: Range<usize>, images: bool) -> Source {
     let mut styles: Vec<(Range<usize>, Style)> = Vec::new();
     let mut marks: Vec<Range<usize>> = Vec::new();
     let mut blocks: Vec<Range<usize>> = Vec::new();
@@ -198,11 +355,28 @@ pub fn source_lines(text: &str, active: Range<usize>) -> (Vec<Line>, Vec<String>
             _ => {}
         }
     }
+    let blocks_of_images = match images {
+        true => image_blocks(text),
+        false => Vec::new(),
+    };
     let mut lines = Vec::new();
     let mut start = 0;
     for (i, line) in text.split('\n').enumerate() {
         let range = start..start + line.len();
         start = range.end + 1;
+        if blocks_of_images.iter().any(|b| b.line == i) {
+            let ws = line.len() - line.trim_start().len();
+            lines.push(Line {
+                text: line.to_string(),
+                active: active.contains(&i),
+                spans: vec![Span {
+                    faint: true,
+                    ..Span::plain(ws..line.trim_end().len())
+                }],
+                ..Default::default()
+            });
+            continue;
+        }
         let code = blocks
             .iter()
             .any(|b| range.start >= b.start && range.start < b.end);
@@ -215,7 +389,11 @@ pub fn source_lines(text: &str, active: Range<usize>) -> (Vec<Line>, Vec<String>
             &marks,
         ));
     }
-    (lines, links)
+    Source {
+        lines,
+        links,
+        images: blocks_of_images,
+    }
 }
 
 /// One source line: `line`, at `range` of the text.
@@ -720,14 +898,82 @@ mod tests {
                 .map(|s| &line.text[s.range.clone()])
                 .collect()
         };
-        let (lines, links) = source_lines(source, 1..2);
+        let Source { lines, links, .. } = source_lines(source, 1..2, true);
         assert_eq!(visible(&lines[0]), "Heading");
         assert_eq!(visible(&lines[1]), "- [x] **done**");
         assert_eq!(visible(&lines[2]), "a link");
         assert_eq!(links, ["https://example.org"]);
-        let (lines, _) = source_lines(source, 2..3);
+        let lines = source_lines(source, 2..3, true).lines;
         assert_eq!(visible(&lines[1]), "done");
         assert_eq!(lines[1].marker, LineMarker::Task(true));
         assert_eq!(visible(&lines[2]), "[a *link*](https://example.org)");
+    }
+
+    #[test]
+    fn what_is_an_image_block() {
+        let text = "Here's the error:\n\n![](file:///tmp/a.png)\n\n  ![build log|300](.files/b.png)  \n\nSee ![](c.png) here.\n\n![](https://example.org/d.png)\n\n- ![](e.png)\n\n> ![](f.png)\n\n![a](g.png)\n![b](h.png)\n\n[![](i.png)](j)\n\n![](k.png)";
+        let blocks = image_blocks(text);
+        let found: Vec<_> = (blocks.iter())
+            .map(|b| (b.line, b.dest.as_str(), b.alt.as_str(), b.size))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                // Alone in its paragraph, whitespace aside.
+                (2, "file:///tmp/a.png", "", None),
+                (4, ".files/b.png", "build log", Some(SizeSpec::Width(300))),
+                // Last, without a line break after it.
+                (19, "k.png", "", None),
+            ]
+        );
+        // In text, remote, in a list or a quote, two in a paragraph, or
+        // in a link: links still.
+        let source = source_lines(text, 0..0, true);
+        assert_eq!(source.images.len(), 3);
+        assert!(source.links.contains(&"c.png".to_string()));
+        // Their lines show their source faint, and only that.
+        let line = &source.lines[4];
+        assert_eq!(line.spans.len(), 1);
+        assert!(line.spans[0].faint);
+        assert_eq!(
+            &line.text[line.spans[0].range.clone()],
+            "![build log|300](.files/b.png)"
+        );
+        // Not asked for: no image blocks.
+        assert!(source_lines(text, 0..0, false).images.is_empty());
+        // Where they are: a file URI, an absolute path, or relative to
+        // the note's folder; not remote.
+        let dir = Path::new("/notes");
+        assert_eq!(
+            image_path("file:///tmp/a%20b.png", dir),
+            Some(PathBuf::from("/tmp/a b.png"))
+        );
+        assert_eq!(
+            image_path("/tmp/x.png", dir),
+            Some(PathBuf::from("/tmp/x.png"))
+        );
+        assert_eq!(
+            image_path(".files/b.png", dir),
+            Some(PathBuf::from("/notes/.files/b.png"))
+        );
+        assert_eq!(image_path("https://example.org/d.png", dir), None);
+        assert!(remote("https://example.org/d.png") && !remote("file:///a") && !remote("a.png"));
+    }
+
+    #[test]
+    fn sizes_in_alt_text() {
+        assert_eq!(
+            alt_size("shot|300"),
+            ("shot".into(), Some(SizeSpec::Width(300)))
+        );
+        assert_eq!(
+            alt_size("|300x200"),
+            ("".into(), Some(SizeSpec::Box(300, 200)))
+        );
+        // Only what looks like a size is one.
+        assert_eq!(alt_size("a|b"), ("a|b".into(), None));
+        assert_eq!(alt_size("a|300x"), ("a|300x".into(), None));
+        assert_eq!(alt_size("a|0"), ("a|0".into(), None));
+        assert_eq!(alt_size("plain"), ("plain".into(), None));
     }
 }

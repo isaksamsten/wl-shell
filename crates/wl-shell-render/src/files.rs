@@ -229,7 +229,11 @@ fn thumb_text(thumb: &Path) -> Option<Vec<(String, String)>> {
     let file = std::fs::File::open(thumb).ok()?;
     let reader = png::Decoder::new(BufReader::new(file)).read_info().ok()?;
     let text = &reader.info().uncompressed_latin1_text;
-    Some(text.iter().map(|t| (t.keyword.clone(), t.text.clone())).collect())
+    Some(
+        text.iter()
+            .map(|t| (t.keyword.clone(), t.text.clone()))
+            .collect(),
+    )
 }
 
 /// A thumbnail's `Thumb::MTime`, if it has one.
@@ -260,6 +264,8 @@ fn decodable(path: &Path) -> Option<bool> {
 /// A preview of `path` fitted in `w`x`h` buffer pixels: a cached
 /// thumbnail (`large` first), else the image itself if it is one, which
 /// leaves a `large` thumbnail in the cache. None for anything else.
+/// A thumbnail smaller than the box is only grown to it when the image
+/// itself can't be read (a picture in a note is shown at its size).
 pub fn preview(path: &Path, w: u32, h: u32) -> Option<Image> {
     preview_in(thumbnail_dir().as_deref(), path, w, h, PREVIEW_MAX_BYTES)
 }
@@ -276,29 +282,64 @@ pub fn preview_in(
     let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let mtime = meta.modified().ok();
     let cached = cache.and_then(|dir| thumbnail_in(dir, path, mtime, &PREVIEW_SIZES));
-    if let Some(thumb) = cached
-        && let Ok(img) = decode(&std::fs::read(&thumb).unwrap_or_default())
-    {
-        // A thumbnail stands in for a larger image: it may grow.
-        return Some(fitted(img, w, h, true));
+    let readable = decodable(path).filter(|_| meta.len() <= max_bytes);
+    let thumb = cached
+        .as_ref()
+        .and_then(|thumb| decode(&std::fs::read(thumb).unwrap_or_default()).ok());
+    if let Some(img) = thumb.as_ref() {
+        let (iw, ih) = img.dimensions();
+        let grows = fit_box(iw, ih, w, h, true).0 > iw;
+        // A thumbnail stands in for a larger image: it may grow, unless
+        // the image itself is there to be read.
+        if !grows || readable.is_none() {
+            return Some(fitted(thumb.unwrap(), w, h, true));
+        }
     }
-    let svg = decodable(path)?;
-    if meta.len() > max_bytes {
-        return None;
-    }
+    let svg = readable?;
     let data = std::fs::read(path).ok()?;
     let img = match svg {
-        true => unpremultiply(render_svg(&data, LARGE).ok()?),
+        true => unpremultiply(render_svg(&data, LARGE.max(w).max(h)).ok()?),
         false => decode(&data).ok()?,
     };
-    // Not a thumbnail of a thumbnail.
-    if let Some(dir) = cache.filter(|dir| !path.starts_with(dir)) {
+    // Not a thumbnail of a thumbnail, nor one again.
+    if let Some(dir) = cache.filter(|dir| !path.starts_with(dir) && thumb.is_none()) {
         let thumb = shrunk(&img, LARGE);
         if let Err(e) = write_thumbnail(dir, path, mtime, meta.len(), &thumb) {
             wl_shell_log::warn!("thumbnail of {}: {e}", path.display());
         }
     }
     Some(fitted(img, w, h, false))
+}
+
+/// An image file's size in pixels, as it shows (turned as its EXIF
+/// says), from its header alone; an SVG's own size. None if it isn't an
+/// image this crate reads, or can't be read.
+pub fn dims(path: &Path) -> Option<(u32, u32)> {
+    use image::ImageDecoder;
+    if decodable(path)? {
+        use resvg::usvg;
+        let data = std::fs::read(path).ok()?;
+        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
+        let size = tree.size();
+        return Some((
+            size.width().round().max(1.0) as u32,
+            size.height().round().max(1.0) as u32,
+        ));
+    }
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(
+        decoder.orientation(),
+        Ok(image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH)
+    );
+    Some(if turned { (h, w) } else { (w, h) })
 }
 
 /// An image file's pixels, straight RGBA, turned as its EXIF says.
@@ -368,6 +409,26 @@ fn fitted(mut img: image::RgbaImage, w: u32, h: u32, grow: bool) -> Image {
         width: fw,
         height: fh,
         data,
+    }
+}
+
+/// `img` (a preview: premultiplied BGRA) grown to fit `w`x`h`, keeping
+/// its aspect; as it is if it fits already.
+pub fn grown(img: &Image, w: u32, h: u32) -> Image {
+    let (fw, fh) = fit_box(img.width, img.height, w, h, true);
+    if fw <= img.width || fh <= img.height {
+        return img.clone();
+    }
+    let Some(raw) = image::RgbaImage::from_raw(img.width, img.height, img.data.clone()) else {
+        return img.clone();
+    };
+    // Channels in any order scale alike; without overshoot, so they stay
+    // premultiplied.
+    let big = image::imageops::resize(&raw, fw, fh, image::imageops::FilterType::Triangle);
+    Image {
+        width: fw,
+        height: fh,
+        data: big.into_raw(),
     }
 }
 
@@ -720,7 +781,11 @@ mod tests {
             format!("{}.png", hex(&md5(file_uri(&file).as_bytes())))
         );
         let text = thumb_text(&thumb).unwrap();
-        let get = |k: &str| text.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        let get = |k: &str| {
+            text.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
         assert_eq!(get("Thumb::URI"), Some(file_uri(&file)));
         assert_eq!(thumb_mtime(&thumb), unix_secs(mtime));
         let made = image::open(&thumb).unwrap();
@@ -732,6 +797,13 @@ mod tests {
         assert_eq!((img.width, img.height), (20, 10));
         let made = image::open(cache.join("large").join(thumbnail_name(&small))).unwrap();
         assert_eq!((made.width(), made.height()), (20, 10));
+        // Larger than its thumbnail: read from the image, not grown.
+        let img = preview_in(Some(&cache), &file, 400, 400, PREVIEW_MAX_BYTES).unwrap();
+        assert_eq!((img.width, img.height), (400, 200));
+        // Sizes from the header.
+        assert_eq!(dims(&file), Some((400, 200)));
+        assert_eq!(dims(&small), Some((20, 10)));
+        assert_eq!(dims(&dir.join("gone.png")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -771,7 +843,10 @@ mod tests {
         // A thumbnail made of another version of the file.
         write(Some(mtime - std::time::Duration::from_secs(100)));
         assert!(preview_in(Some(&cache), &file, 64, 64, PREVIEW_MAX_BYTES).is_none());
-        assert_eq!(thumbnail_in(&cache, &file, Some(mtime), &PREVIEW_SIZES), None);
+        assert_eq!(
+            thumbnail_in(&cache, &file, Some(mtime), &PREVIEW_SIZES),
+            None
+        );
         // Of this one: used, and it may grow to the box.
         write(Some(mtime));
         assert_eq!(thumb_mtime(&large.join(thumbnail_name(&file))), Some(secs));
@@ -788,7 +863,10 @@ mod tests {
             .unwrap()
             .set_modified(mtime - std::time::Duration::from_secs(10))
             .unwrap();
-        assert_eq!(thumbnail_in(&cache, &file, Some(mtime), &PREVIEW_SIZES), None);
+        assert_eq!(
+            thumbnail_in(&cache, &file, Some(mtime), &PREVIEW_SIZES),
+            None
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

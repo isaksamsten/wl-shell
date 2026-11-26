@@ -219,6 +219,8 @@ pub struct SheetConfig {
     pub font: String,
     #[serde(deserialize_with = "de::font_size")]
     pub font_size: u32,
+    /// Show image blocks as pictures (else they are links).
+    pub images: bool,
 }
 
 impl Default for SheetConfig {
@@ -231,6 +233,7 @@ impl Default for SheetConfig {
             default_color: Color::Preset("yellow"),
             font: "sans-serif".into(),
             font_size: 13,
+            images: true,
         }
     }
 }

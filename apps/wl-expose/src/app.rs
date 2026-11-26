@@ -154,7 +154,8 @@ impl Expose {
             | Done::Sheet { .. }
             | Done::Tile { .. }
             | Done::ImageFetched { .. }
-            | Done::Preview { .. } => {}
+            | Done::Preview { .. }
+            | Done::Dims { .. } => {}
         }
     }
 
