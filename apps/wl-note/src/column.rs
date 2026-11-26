@@ -24,6 +24,13 @@
 //! - **Sheet, open:** straight, with the editable body drawn on the main
 //!   thread, and the bar's icons above the paper.
 //!
+//! A note's sheet is a larger sheet folded under along its bottom:
+//! a little of its folded part shows under a revealed or open sheet,
+//! drawn into a tilted paper, and on a strip of its own under
+//! an open one, which is shown as pieces of its paper (its top and its
+//! foot). The grip at the bottom of the margin fades in while the
+//! pointer is on the sheet, and resting on it loosens the fold.
+//!
 //! The file bar's icons are subsurfaces too (thumbnails or type icons,
 //! monochrome in the note's text color until hovered): the shelf button
 //! first, then the newest files, with the hovered one's name beside them,
@@ -124,6 +131,22 @@ const TAB_RADIUS: f64 = 7.0;
 const SHEET_RADIUS: f64 = 8.0;
 /// A label starts this far from its margin's top.
 const LABEL_PAD: f64 = 8.0;
+/// The grip's slot at the bottom of a note's margin, in line with the
+/// bar: the title and the crease end above it, and the light of the
+/// sheet too (the foot is flat paper).
+const FOOT_SLOT: f64 = 24.0;
+/// How much of the folded part shows under an open or revealed sheet,
+/// and how much with the pointer on the grip.
+const FOLD_EDGE: f64 = 2.0;
+const FOLD_LOOSE: f64 = 6.0;
+/// How much lighter the loosened folded part is (white over it).
+const FOLD_LIGHTEN: f64 = 0.2;
+/// How the folded part loosens, ms.
+const LOOSE_RESPONSE: f64 = 180.0;
+/// The grip fades in and out over this.
+const GRIP_FADE: Duration = Duration::from_millis(100);
+/// What the grip says it does.
+const UNFOLD_LABEL: &str = "Unfold (Ctrl+Shift+Enter)";
 /// Between a label's letters, ems.
 const LABEL_SPACING: f32 = 0.12;
 /// The font titles, labels and names are set in.
@@ -291,14 +314,22 @@ impl Style {
         text::line_height(self.font_size * NOTICE_SCALE) as f64
     }
 
-    /// A sheet's body's width: beside the margin.
-    fn body_w(&self) -> f64 {
-        self.metrics.sheet_width - self.metrics.header
+    /// A sheet's size, folded.
+    fn sheet(&self) -> Size {
+        Size {
+            w: self.metrics.sheet_width,
+            h: self.metrics.sheet_height,
+        }
     }
 
-    /// The width text wraps at on a sheet.
-    fn content_w(&self) -> f64 {
-        (self.body_w() - 2.0 * PAD_X).max(20.0)
+    /// The body's width of a sheet `w` wide: beside the margin.
+    fn body_w(&self, w: f64) -> f64 {
+        w - self.metrics.header
+    }
+
+    /// The width text wraps at on a sheet `w` wide.
+    fn content_w(&self, w: f64) -> f64 {
+        (self.body_w(w) - 2.0 * PAD_X).max(20.0)
     }
 
     /// The exclusive zone: the edge band, if reserved.
@@ -308,6 +339,13 @@ impl Style {
             false => 0,
         }
     }
+}
+
+/// A sheet's size, logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Size {
+    w: f64,
+    h: f64,
 }
 
 /// Whether the open note can be pinned to the context's window.
@@ -438,6 +476,9 @@ pub enum Timer {
 struct Slot {
     key: String,
     sub: Sub,
+    /// The open sheet's foot: its paper is shown as two pieces, `sub`
+    /// the top and this the foot (see `split`).
+    foot: Sub,
     /// Its marker, under a header as that fades into it or out of it.
     under: Sub,
     /// The paper shown, and its sheet.
@@ -481,6 +522,8 @@ enum BarHit {
     Pin,
     /// The camera: a screenshot onto the note.
     Screenshot,
+    /// The grip at the bottom of the margin, which unfolds the sheet.
+    Unfold,
 }
 
 /// Where the parts of a sheet's file bar are, on the surface.
@@ -497,6 +540,8 @@ struct BarLayout {
     pin: Option<Rect>,
     /// The camera, on an open sheet's bar and on the shelf's caption line.
     cameras: Vec<Rect>,
+    /// The grip: its slot (where it is hit) and its icon.
+    grip: Option<(Rect, Rect)>,
     hit_pad: f64,
     /// Where names go: from `name_x`, up to `name_end`, centered on
     /// `mid`.
@@ -531,6 +576,65 @@ impl ShelfView {
             key: key.into(),
             scroll: Scroll::default(),
             cursor: None,
+        }
+    }
+}
+
+/// The grip of the sheet the pointer is on (or was): it fades in while
+/// the pointer is on it, and out once it leaves.
+#[derive(Clone, Debug, PartialEq)]
+struct Grip {
+    key: String,
+    shown: bool,
+    /// Since then, from how much it showed.
+    since: Instant,
+    from: f64,
+}
+
+impl Grip {
+    /// How much it shows at `now`, 0 to 1.
+    fn alpha(&self, now: Instant) -> f64 {
+        let t = now.saturating_duration_since(self.since).as_secs_f64();
+        let t = (t / GRIP_FADE.as_secs_f64()).clamp(0.0, 1.0);
+        match self.shown {
+            true => self.from + (1.0 - self.from) * t,
+            false => self.from * (1.0 - t),
+        }
+    }
+
+    fn fading(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < GRIP_FADE
+    }
+
+    /// The pointer is on `key`'s sheet (or on none): the grip shown
+    /// follows, from how much it shows at `now`. Returns whether that
+    /// changed anything.
+    fn follow(grip: &mut Option<Grip>, key: Option<&str>, now: Instant) -> bool {
+        match (grip.as_mut(), key) {
+            (Some(g), Some(k)) if g.key == k => {
+                if g.shown {
+                    return false;
+                }
+                (g.from, g.since, g.shown) = (g.alpha(now), now, true);
+                true
+            }
+            (Some(g), None) => {
+                if !g.shown {
+                    return false;
+                }
+                (g.from, g.since, g.shown) = (g.alpha(now), now, false);
+                true
+            }
+            (_, Some(k)) => {
+                *grip = Some(Grip {
+                    key: k.into(),
+                    shown: true,
+                    since: now,
+                    from: 0.0,
+                });
+                true
+            }
+            (None, None) => false,
         }
     }
 }
@@ -787,6 +891,16 @@ pub struct Column {
     stow: Stow,
     /// Frame callbacks asked for and done.
     frames: (u64, u64),
+    /// The grip shown, and how loose the open sheet's fold is (0 to 1).
+    grip: Option<Grip>,
+    loose: Spring,
+    /// The open sheet's folded part, under it, and white over that, which
+    /// lightens it as it loosens.
+    fold: Sub,
+    fold_light: Sub,
+    /// Its buffer, and what it was drawn for (color, width, scale).
+    fold_shown: Option<((u32, i32, i32), WlBuffer)>,
+    white: WlBuffer,
 }
 
 /// Whether the column is out of the way of a screenshot: nothing of it
@@ -941,6 +1055,8 @@ impl Column {
         let parent = layer.wl_surface().clone();
         let sub = || Sub::new(&g, &parent, &no_input, &qh);
         let (plus, text, notice) = (sub(), sub(), sub());
+        let (fold, fold_light) = (sub(), sub());
+        let white = cache::color_buffer(&g, 0xffffffff, &qh)?;
         let row_slots = std::array::from_fn(|i| RowSlot {
             disc: sub(),
             glyph: sub(),
@@ -1046,6 +1162,12 @@ impl Column {
             retiring: false,
             stow: Stow::Shown,
             frames: (0, 0),
+            grip: None,
+            loose: Spring::new(0.0, LOOSE_RESPONSE),
+            fold,
+            fold_light,
+            fold_shown: None,
+            white,
         };
         column.ask_standard_icons();
         Ok(column)
@@ -1136,6 +1258,9 @@ impl Column {
         self.reveal_bar.clear();
         self.plus.clear();
         self.row_label.clear();
+        self.fold.clear();
+        self.fold_light.clear();
+        self.stale.extend(self.fold_shown.take().map(|(_, b)| b));
         for slot in &mut self.row_slots {
             slot.disc.clear();
             slot.glyph.clear();
@@ -1680,6 +1805,7 @@ impl Column {
         self.pointer = None;
         self.selecting = false;
         self.bar_hover = None;
+        Grip::follow(&mut self.grip, None, Instant::now());
         self.trash.clear();
         if let Some(st) = &mut self.drawer
             && st.hover.take().is_some()
@@ -1876,6 +2002,7 @@ impl Column {
         self.update_row_hover(core);
         let mut changed = self.leave_file_views(&on) || was_over_plus != (on == On::Plus);
         changed |= self.update_bar_hover(x, y);
+        changed |= Grip::follow(&mut self.grip, grip_key(&on), Instant::now());
         changed |= self.drawer.is_some() && self.update_drawer_hover(x, y);
         let before = (
             self.deck.level(),
@@ -2171,6 +2298,8 @@ impl Column {
         let note = self.notes.get(key)?;
         match hit {
             BarHit::File(_) => None,
+            // Unfolding comes with zoom (PLAN-zoom.md, step 4).
+            BarHit::Unfold => None,
             BarHit::RemoveFile(i) => {
                 Some(Act::RemoveFile(key.into(), note.files.get(i)?.path.clone()))
             }
@@ -2503,6 +2632,10 @@ impl Column {
         }
         let layout = self.bar_layout(&key)?;
         let near = |r: &Rect| r.outset(layout.hit_pad).contains(x, y);
+        // Before the margin it is at the bottom of.
+        if layout.grip.is_some_and(|(slot, _)| slot.contains(x, y)) {
+            return Some((key, BarHit::Unfold));
+        }
         if !layout.color.is_some_and(|r| r.contains(x, y))
             && let Some((color, _)) = layout.swatches.iter().rev().find(|(_, r)| r.contains(x, y))
         {
@@ -2566,7 +2699,8 @@ impl Column {
     }
 
     fn body_height(&self) -> i32 {
-        (self.style.metrics.sheet_height - PAD_Y - self.style.file_bar - self.notice_height())
+        let sheet = self.open_sheet();
+        (sheet.h - PAD_Y - self.style.file_bar - self.notice_height())
             .floor()
             .max(1.0) as i32
     }
@@ -2593,6 +2727,7 @@ impl Column {
     }
 
     fn layout_body(&mut self, style: &EditStyle) {
+        let width = self.style.content_w(self.open_sheet().w) as i32;
         let Some(draft) = &self.draft else { return };
         let mut fonts = self.fonts.borrow_mut();
         let Some(fonts) = fonts.as_mut() else { return };
@@ -2604,13 +2739,7 @@ impl Column {
         };
         let (lines, links) = markdown::source_lines(editor.text(), active);
         self.links = links;
-        fonts.edit_layout(
-            &mut self.layout,
-            lines,
-            style,
-            self.style.content_w() as i32,
-            self.scale,
-        );
+        fonts.edit_layout(&mut self.layout, lines, style, width, self.scale);
     }
 
     fn draw_body(&mut self) {
@@ -2802,6 +2931,8 @@ impl Column {
             self.named(&["builtin:shelf"]),
             self.named(&["builtin:back"]),
             self.named(&["builtin:screenshot"]),
+            self.named(&["builtin:unfold"]),
+            self.named(&["builtin:fold"]),
         ] {
             self.assets.named_icon(&key);
         }
@@ -3052,12 +3183,8 @@ impl Column {
     }
 
     /// The drawer's margin: its name, turned.
-    fn drawer_margin(&self, role: Role) -> paper::Margin {
+    fn drawer_margin(&self, role: Role, sheet: Size) -> paper::Margin {
         let m = &self.style.metrics;
-        let room = match role {
-            Role::Sheet => m.sheet_height,
-            _ => m.header_length * 0.7,
-        };
         let ink = self.drawer_ink();
         paper::Margin {
             width: m.header as i32,
@@ -3068,7 +3195,7 @@ impl Column {
                 style: self.style.small((ink & !0xff) | 0xc8),
                 spacing: LABEL_SPACING,
                 top: LABEL_PAD as i32,
-                len: (room - 2.0 * LABEL_PAD).max(8.0) as i32,
+                len: label_len(role, sheet.h, m.header_length, false),
             }),
         }
     }
@@ -3090,7 +3217,7 @@ impl Column {
         Rect::new(
             body.x + PAD_X,
             face.y + PAD_Y,
-            self.style.content_w(),
+            self.style.content_w(face.w),
             (face.h - 2.0 * PAD_Y).max(0.0),
         )
     }
@@ -3361,7 +3488,8 @@ impl Column {
     /// The filter as a field to draw.
     fn drawer_filter_field(&self) -> Option<Field> {
         let st = self.drawer.as_ref()?;
-        let width = drawer::field_width(self.style.content_w());
+        let sheet = self.sheet_of(drawer::KEY);
+        let width = drawer::field_width(self.style.content_w(sheet.w));
         Some(Field {
             text: st.filter.text.clone(),
             caret: self.focused.then_some(st.filter.caret),
@@ -3592,11 +3720,14 @@ impl Column {
     fn clear_all(&mut self) {
         for slot in &mut self.slots {
             slot.sub.clear();
+            slot.foot.clear();
             slot.under.clear();
         }
         for sub in (self.backdrops.iter_mut().flatten()).chain([
             &mut self.plus,
             &mut self.row_label,
+            &mut self.fold,
+            &mut self.fold_light,
             &mut self.text,
             &mut self.notice,
         ]) {
@@ -3635,7 +3766,8 @@ impl Column {
         for slot in &mut self.row_slots {
             slot.out.advance(dt);
         }
-        let moving = moving || self.row_moving();
+        self.loose.advance(dt);
+        let moving = moving || self.row_moving() || !self.loose.settled();
         if !moving {
             self.clock.stop();
         }
@@ -3655,11 +3787,17 @@ impl Column {
             return;
         }
         self.place_all();
+        let now = Instant::now();
         let animating_palette = [self.palette_since, self.due_since]
             .into_iter()
             .flatten()
             .any(|t| t.elapsed() < PALETTE_TIME);
-        let moving = self.deck.moving() || self.row_moving() || self.shelf_moving();
+        let fading = self.grip.as_ref().is_some_and(|g| g.fading(now));
+        let moving = self.deck.moving()
+            || self.row_moving()
+            || self.shelf_moving()
+            || !self.loose.settled()
+            || fading;
         if (moving || animating_palette) && !self.frame_pending {
             self.request_frame();
         }
@@ -3711,21 +3849,37 @@ impl Column {
         intersect(r, self.surface_rect())
     }
 
+    /// The size `card`'s sheet lays out at: its text, bar, shelf and
+    /// margin are placed for it.
+    fn sheet(&self, _card: &Card) -> Size {
+        self.style.sheet()
+    }
+
+    /// The same, of `key` (a sheet's, if it isn't shown).
+    fn sheet_of(&self, key: &str) -> Size {
+        match self.deck.cards().iter().find(|c| c.key == key) {
+            Some(card) => self.sheet(card),
+            None => self.style.sheet(),
+        }
+    }
+
+    /// The open card's sheet.
+    fn open_sheet(&self) -> Size {
+        self.deck
+            .open()
+            .map_or(self.style.sheet(), |k| self.sheet_of(k))
+    }
+
     /// Where a held note's sheet is, as on screen (without what reaches
     /// behind the edge).
     fn face(&self, key: &str) -> Option<Rect> {
         let card = self.deck.cards().iter().find(|c| c.key == key)?;
-        let m = &self.style.metrics;
-        let h = m.sheet_height;
-        Some(self.out_rect(self.out_now(card), m.sheet_width, Self::top(card), h))
+        let sheet = self.sheet(card);
+        Some(self.out_rect(self.out_now(card), sheet.w, Self::top(card), sheet.h))
     }
 
     fn margin_rect(&self, face: Rect) -> Rect {
-        let mw = self.style.metrics.header;
-        match self.style.edge {
-            Edge::Right => Rect::new(face.x, face.y, mw, face.h),
-            Edge::Left => Rect::new(face.right() - mw, face.y, mw, face.h),
-        }
+        margin_of(face, self.style.metrics.header, self.style.edge)
     }
 
     fn body_rect(&self, face: Rect) -> Rect {
@@ -3739,7 +3893,8 @@ impl Column {
     fn text_rect(&self, face: Rect) -> Rect {
         let body = self.body_rect(face);
         let h = (face.h - PAD_Y - self.style.file_bar).max(0.0);
-        Rect::new(body.x + PAD_X, face.y + PAD_Y, self.style.content_w(), h)
+        let w = self.style.content_w(face.w);
+        Rect::new(body.x + PAD_X, face.y + PAD_Y, w, h)
     }
 
     fn notice_rect(&self, face: Rect) -> Rect {
@@ -3839,7 +3994,8 @@ impl Column {
     fn bar_rect(&self, face: Rect) -> Rect {
         let body = self.body_rect(face);
         let h = self.style.file_bar;
-        Rect::new(body.x + PAD_X, face.bottom() - h, self.style.content_w(), h)
+        let w = self.style.content_w(face.w);
+        Rect::new(body.x + PAD_X, face.bottom() - h, w, h)
     }
 
     /// The edge bands (see `Deck::bands`).
@@ -3960,6 +4116,10 @@ impl Column {
             cameras: (camera.filter(|_| !picking).into_iter())
                 .chain(shelf_camera)
                 .collect(),
+            grip: {
+                let slot = grip_slot(self.margin_rect(face));
+                Some((slot, grip_icon(slot)))
+            },
             archive: if note.scratch { None } else { control(1) }.filter(|_| !picking),
             trash: control(if note.scratch { 1 } else { 2 }).filter(|_| !picking),
             color: color.filter(|_| !picking),
@@ -3986,6 +4146,9 @@ impl Column {
             for (_, r) in &mut layout.swatches {
                 *r = turn(*r);
             }
+            if let Some((slot, icon)) = &mut layout.grip {
+                (*slot, *icon) = (turn(*slot), turn(*icon));
+            }
             for r in &mut layout.cameras {
                 *r = turn(*r);
             }
@@ -3999,20 +4162,18 @@ impl Column {
     // -- papers --------------------------------------------------------------
 
     /// A note's margin: its title turned, and the crease. A sheet's
-    /// title may take the whole margin, so as the sheet comes down from
-    /// its header the title comes down with it.
-    fn margin(&self, key: &str, role: Role) -> Option<paper::Margin> {
-        if key == drawer::KEY {
-            return Some(self.drawer_margin(role));
+    /// title may take the whole margin above the grip, so as the sheet
+    /// comes down from its header the title comes down with it, and it is
+    /// cut in the same place revealed and open.
+    fn margin(&self, card: &Card, role: Role) -> Option<paper::Margin> {
+        let sheet = self.sheet(card);
+        if card.key == drawer::KEY {
+            return Some(self.drawer_margin(role, sheet));
         }
-        let note = self.notes.get(key)?;
+        let note = self.notes.get(&card.key)?;
         let m = &self.style.metrics;
-        let room = match role {
-            Role::Sheet => m.sheet_height,
-            _ => m.header_length * 0.7,
-        };
         // On an accent color the text is whatever reads on that.
-        let text = note.accent.map_or(note.text, Config::ink_on);
+        let text = margin_ink(note);
         let ink = (text & !0xff) | 0xc8;
         Some(paper::Margin {
             width: m.header as i32,
@@ -4023,7 +4184,7 @@ impl Column {
                 style: self.style.small(ink),
                 spacing: LABEL_SPACING,
                 top: LABEL_PAD as i32,
-                len: (room - 2.0 * LABEL_PAD).max(8.0) as i32,
+                len: label_len(role, sheet.h, m.header_length, true),
             }),
         })
     }
@@ -4046,6 +4207,8 @@ impl Column {
             shadow: None,
             scale: self.scale,
             content: None,
+            foot: 0,
+            fold: 0,
         };
         match role {
             Role::Marker => base,
@@ -4054,7 +4217,7 @@ impl Column {
                 h: m.header_length.round() as i32,
                 sliver: false,
                 radius: TAB_RADIUS,
-                margin: self.margin(&card.key, role),
+                margin: self.margin(card, role),
                 shadow: match role {
                     Role::Lifted => self.style.lifted,
                     _ => self.style.shadow,
@@ -4064,6 +4227,7 @@ impl Column {
             Role::Sheet => {
                 let note = self.notes.get(&card.key);
                 let open = self.deck.open() == Some(card.key.as_str());
+                let sheet = self.sheet(card);
                 let footer = note.is_some_and(|n| {
                     n.pin != Pin::Locked || !n.files.is_empty() || n.due.is_some()
                 });
@@ -4078,7 +4242,7 @@ impl Column {
                 let content = note
                     .filter(|_| !open && !self.showing_files(&card.key))
                     .map(|n| {
-                        let clip = m.sheet_height - PAD_Y - bar.max(PAD_Y);
+                        let clip = sheet.h - PAD_Y - bar.max(PAD_Y);
                         let line = text::line_height(self.style.font_size) as f64;
                         let x = match self.style.edge {
                             Edge::Right => m.header + PAD_X,
@@ -4088,7 +4252,7 @@ impl Column {
                             doc: Doc {
                                 blocks: n.content.blocks.clone(),
                                 style: self.style.doc_style(n.text),
-                                width: self.style.content_w() as i32,
+                                width: self.style.content_w(sheet.w) as i32,
                                 max_height: (clip + 2.0 * line) as i32,
                                 scale: self.scale,
                             },
@@ -4097,16 +4261,19 @@ impl Column {
                             clip: Some(clip as i32),
                         }
                     });
+                let (foot, fold) = fold_of(&card.key, open);
                 Paper {
-                    w: (m.sheet_width + BEHIND).round() as i32,
-                    h: m.sheet_height.round() as i32,
+                    w: (sheet.w + BEHIND).round() as i32,
+                    h: sheet.h.round() as i32,
                     tilt: if open { 0.0 } else { card.look.tilt },
                     sliver: false,
                     radius: SHEET_RADIUS,
-                    margin: self.margin(&card.key, Role::Sheet),
+                    margin: self.margin(card, Role::Sheet),
                     bar: bar as i32,
                     shadow: self.style.lifted,
                     content,
+                    foot,
+                    fold,
                     ..base
                 }
             }
@@ -4121,14 +4288,18 @@ impl Column {
         let scale = self.scale as f64;
         let cards: Vec<Card> = self.deck.cards().to_vec();
         self.slots.retain(|s| cards.iter().any(|c| c.key == s.key));
+        // The open sheet's paper, color and alpha, for its folded part.
+        let mut fold = None;
         for card in &cards {
             if !self.slots.iter().any(|s| s.key == card.key) {
                 let (g, parent) = (&self.g, self.layer.wl_surface());
                 let under = Sub::new(g, parent, &self.no_input, &self.qh);
                 let sub = Sub::new(g, parent, &self.no_input, &self.qh);
+                let foot = Sub::new(g, parent, &self.no_input, &self.qh);
                 self.slots.push(Slot {
                     key: card.key.clone(),
                     sub,
+                    foot,
                     under,
                     shown: None,
                     paper: Rect::default(),
@@ -4164,6 +4335,7 @@ impl Column {
             }
             let Some((p, _)) = &self.slots[i].shown else {
                 self.slots[i].sub.clear();
+                self.slots[i].foot.clear();
                 self.slots[i].under.clear();
                 self.slots[i].hit = None;
                 continue;
@@ -4180,19 +4352,29 @@ impl Column {
             // there are the ones faded into. (A lifted header differs from
             // a header only by its shadow.)
             let m = &self.style.metrics;
+            let sheet = self.sheet(card);
             let lifted = self.style.lifted != self.style.shadow && p.shadow == self.style.lifted;
             let shown_role = match () {
                 _ if p.sliver => Role::Marker,
-                _ if p.w == (m.sheet_width + BEHIND).round() as i32 => Role::Sheet,
+                _ if p.radius == SHEET_RADIUS => Role::Sheet,
                 _ if lifted => Role::Lifted,
                 _ => Role::Header,
             };
             let (lower, from, to) = match shown_role {
-                Role::Sheet => (Role::Lifted, m.header + LIFT + 0.5, m.sheet_width),
+                Role::Sheet => (Role::Lifted, m.header + LIFT + 0.5, sheet.w),
                 Role::Lifted => (Role::Header, m.header + 0.5, m.header + LIFT),
                 _ => (Role::Marker, m.marker_width + 0.5, m.header),
             };
             let fading = shown_role != Role::Marker && !crumpling && to > from;
+            // The open sheet, straight, is shown as pieces of its paper:
+            // its top and its foot (the flap between them comes with
+            // unfolding), with its folded part on a strip of its own.
+            let pieces = self.deck.open() == Some(card.key.as_str())
+                && !crumpling
+                && shown_role == Role::Sheet
+                && p.foot > 0
+                && p.fold == 0;
+            let paper_color = p.color;
             let fade = match fading {
                 true => ((card.out.value - from) / ((to - from) * PAPER_FADE)).clamp(0.0, 1.0),
                 false => 1.0,
@@ -4258,13 +4440,25 @@ impl Column {
             let placed = clip(image, size, None, surface);
             match placed {
                 Some((rect, src)) if card.presence.value > 0.0 && alpha > 0.0 => {
-                    slot.sub.show(&sheet.shape.buffer);
-                    slot.sub.crop(src);
-                    slot.sub.place(IRect::round(rect));
-                    slot.sub.set_alpha(alpha);
-                    slot.sub.commit();
+                    if pieces {
+                        let [top, foot] = split(image, size, paper.y + ph - FOOT_SLOT);
+                        let buffer = &sheet.shape.buffer;
+                        show_part(&mut slot.sub, buffer, top, size, surface, alpha);
+                        show_part(&mut slot.foot, buffer, foot, size, surface, alpha);
+                        fold = Some((paper, paper_color, alpha));
+                    } else {
+                        slot.sub.show(&sheet.shape.buffer);
+                        slot.sub.crop(src);
+                        slot.sub.place(IRect::round(rect));
+                        slot.sub.set_alpha(alpha);
+                        slot.sub.commit();
+                        slot.foot.clear();
+                    }
                 }
-                _ => slot.sub.clear(),
+                _ => {
+                    slot.sub.clear();
+                    slot.foot.clear();
+                }
             }
             match under {
                 Some((s, (rect, src))) if card.presence.value > 0.0 => {
@@ -4277,6 +4471,7 @@ impl Column {
             }
         }
 
+        self.place_fold(fold);
         self.place_plus();
         self.place_row();
         self.place_backdrops();
@@ -4290,6 +4485,7 @@ impl Column {
                 self.kick();
             }
             self.update_bar_hover(x, y);
+            Grip::follow(&mut self.grip, grip_key(&on), Instant::now());
             if self.drawer.is_some() {
                 self.update_drawer_hover(x, y);
             }
@@ -4387,6 +4583,66 @@ impl Column {
             self.attached.push(buffer.clone());
         }
     }
+
+    /// The open sheet's folded part (`plan`: its paper, color and alpha),
+    /// under it: `FOLD_EDGE` of it shows, and `FOLD_LOOSE`, lighter, with
+    /// the pointer on the grip.
+    fn place_fold(&mut self, plan: Option<(Rect, u32, f64)>) {
+        let loosened = matches!(
+            &self.bar_hover,
+            Some((k, BarHit::Unfold)) if self.deck.open() == Some(k.as_str())
+        );
+        let plan = plan.filter(|(_, _, alpha)| *alpha > 0.0);
+        self.loose
+            .retarget(if loosened && plan.is_some() { 1.0 } else { 0.0 });
+        let Some((paper, color, alpha)) = plan else {
+            self.fold.clear();
+            self.fold_light.clear();
+            return;
+        };
+        let loose = self.loose.value.clamp(0.0, 1.0);
+        // Whole pixels: subsurfaces are placed on them.
+        let shown = lerp(FOLD_EDGE, FOLD_LOOSE, loose).round();
+        let rect = fold_rect(paper, shown);
+        let w = rect.w.round().max(1.0) as i32;
+        let key = (color, w, self.scale);
+        if self.fold_shown.as_ref().is_none_or(|(k, _)| *k != key) {
+            let image = paper::fold_edge(color, w, FOLD_LOOSE as i32, self.scale);
+            match shm_buffer(&self.g, &image, &self.qh) {
+                Ok(buffer) => {
+                    let old = self.fold_shown.replace((key, buffer));
+                    self.stale.extend(old.map(|(_, b)| b));
+                }
+                Err(e) => warn!("fold buffer: {e}"),
+            }
+        }
+        let surface = self.surface_rect();
+        let Some((_, buffer)) = &self.fold_shown else {
+            self.fold.clear();
+            self.fold_light.clear();
+            return;
+        };
+        // Its top `shown` rows: the hairline under the sheet, and the
+        // folded part below it.
+        let s = self.scale as f64;
+        let size = (w as f64 * s, FOLD_LOOSE * s);
+        let rect = Rect::new(rect.x, rect.y, w as f64, shown);
+        let part = (rect, [0.0, 0.0, size.0, shown * s]);
+        if !show_part(&mut self.fold, buffer, part, size, surface, alpha) {
+            self.fold_light.clear();
+            return;
+        }
+        self.attached.push(buffer.clone());
+        let light = FOLD_LIGHTEN * loose * alpha;
+        match intersect(rect, surface) {
+            Some(r) if light > 0.0 => {
+                self.fold_light.crop(None);
+                self.fold_light.present(Some(&self.white), r, light);
+            }
+            _ => self.fold_light.clear(),
+        }
+    }
+
     /// The `+` button: out from header level on, in the screen's bottom
     /// corner, centered on the headers' width.
     fn place_plus(&mut self) {
@@ -4727,9 +4983,15 @@ impl Column {
         if !straight {
             return 0.0;
         }
-        let m = &self.style.metrics;
-        let t = ((card.out.value - m.header) / (m.sheet_width - m.header)).clamp(0.0, 1.0);
+        let t = self.out_t(card);
         t * t * card.presence.value.clamp(0.0, 1.0)
+    }
+
+    /// How far `card` is out from its header to its sheet, 0 to 1.
+    fn out_t(&self, card: &Card) -> f64 {
+        let header = self.style.metrics.header;
+        let w = self.sheet(card).w;
+        ((card.out.value - header) / (w - header)).clamp(0.0, 1.0)
     }
 
     /// The open note's text, notice and bar.
@@ -4779,13 +5041,13 @@ impl Column {
                 let shown = (self.slots.iter().find(|s| s.key == key))
                     .and_then(|s| s.shown.as_ref())
                     .is_some_and(|(p, _)| *p == self.paper(card, Role::Sheet));
-                let m = &self.style.metrics;
-                let t = ((card.out.value - m.header) / (m.sheet_width - m.header)).clamp(0.0, 1.0);
+                let t = self.out_t(card);
                 if shown { t * t } else { 0.0 }
             }
         };
         let note = self.notes.get(key)?;
         let (ink, files, pin) = (note.text, note.files.clone(), note.pin.clone());
+        let margin_ink = margin_ink(note);
         let (current, paper) = (note.color, note.paper);
         let due = note.due.clone();
         let grid = self.showing_files(key);
@@ -4903,6 +5165,18 @@ impl Column {
             let icon = self.archive_icon();
             plan.archive = Some((self.icon_buffer(&icon, tint), rect, a));
         }
+        // The grip, in the margin's ink, while the pointer is on the sheet.
+        let grip = self.grip.as_ref().filter(|g| g.key == key);
+        let grip_alpha = grip.map_or(0.0, |g| g.alpha(Instant::now()));
+        if let Some((_, rect)) = layout.grip
+            && grip_alpha > 0.0
+        {
+            let lit = hover == Some(BarHit::Unfold);
+            let icon = self.named(&["builtin:unfold"]);
+            let a = grip_alpha * if lit { 1.0 } else { 0.7 };
+            plan.icons
+                .push((self.icon_buffer(&icon, Some(margin_ink)), rect, a));
+        }
         for &rect in &layout.cameras {
             let a = if hover == Some(BarHit::Screenshot) {
                 1.0
@@ -4979,6 +5253,7 @@ impl Column {
             )),
             Some(BarHit::Archive) => Some((ARCHIVE_LABEL.to_string(), false)),
             Some(BarHit::Screenshot) => Some(("Add a screenshot".into(), false)),
+            Some(BarHit::Unfold) => Some((UNFOLD_LABEL.into(), false)),
             Some(BarHit::Pin) => Some((pin_label(&pin), false)),
             _ => None,
         };
@@ -5066,8 +5341,14 @@ impl Column {
         let mut order: Vec<&Sub> = self.backdrops.iter().flatten().collect();
         order.push(&self.plus);
         for card in self.deck.paint_order() {
+            let open = self.deck.open() == Some(card.key.as_str());
             if let Some(slot) = self.slots.iter().find(|s| s.key == card.key) {
-                order.extend([&slot.under, &slot.sub]);
+                order.push(&slot.under);
+                // The open sheet's folded part, under it.
+                if open {
+                    order.extend([&self.fold, &self.fold_light]);
+                }
+                order.extend([&slot.sub, &slot.foot]);
             }
             if self.deck.open() == Some(card.key.as_str()) {
                 order.extend([&self.text, &self.notice]);
@@ -5350,6 +5631,51 @@ fn place_image(
     Some(image.buffer.clone())
 }
 
+/// `image`, a buffer `size` pixels, cut along the edge at `y`: the part
+/// above and the part below, each with the part of the buffer it shows.
+fn split(image: Rect, size: (f64, f64), y: f64) -> [(Rect, [f64; 4]); 2] {
+    let y = y.clamp(image.y, image.bottom());
+    let k = size.1 / image.h.max(f64::EPSILON);
+    let (above, below) = (y - image.y, image.bottom() - y);
+    [
+        (
+            Rect::new(image.x, image.y, image.w, above),
+            [0.0, 0.0, size.0, above * k],
+        ),
+        (
+            Rect::new(image.x, y, image.w, below),
+            [0.0, above * k, size.0, below * k],
+        ),
+    ]
+}
+
+/// Show the part `src` of `buffer` (`size` pixels) at `rect`, cut to
+/// `bounds`, with `alpha`; or nothing, if none of it is in them. Returns
+/// whether it shows.
+fn show_part(
+    sub: &mut Sub,
+    buffer: &WlBuffer,
+    (rect, src): (Rect, [f64; 4]),
+    size: (f64, f64),
+    bounds: Rect,
+    alpha: f64,
+) -> bool {
+    match clip(rect, size, Some(src), bounds) {
+        Some((rect, src)) if alpha > 0.0 => {
+            sub.show(buffer);
+            sub.crop(src);
+            sub.place(IRect::round(rect));
+            sub.set_alpha(alpha);
+            sub.commit();
+            true
+        }
+        _ => {
+            sub.clear();
+            false
+        }
+    }
+}
+
 /// Where a type icon stands in a shelf item's box: on its bottom.
 fn shelf_icon(b: Rect) -> Rect {
     let (cx, size) = (b.center().0, SHELF_ICON);
@@ -5365,6 +5691,74 @@ fn shelf_camera(caption: Rect) -> Rect {
 fn remove_rect(icon: Rect) -> Rect {
     let size = (icon.w * 0.65).min(12.0);
     Rect::new(icon.right() - size, icon.y, size, size)
+}
+
+/// The note whose grip shows with the pointer on `on`: the sheet's it is
+/// on (a drawer has none).
+fn grip_key(on: &On) -> Option<&str> {
+    match on {
+        On::Sheet(k) if k != drawer::KEY => Some(k),
+        _ => None,
+    }
+}
+
+/// Where a sheet's margin is, of its `face`: `header` wide, on the side
+/// that comes out.
+fn margin_of(face: Rect, header: f64, edge: Edge) -> Rect {
+    match edge {
+        Edge::Right => Rect::new(face.x, face.y, header, face.h),
+        Edge::Left => Rect::new(face.right() - header, face.y, header, face.h),
+    }
+}
+
+/// The grip's slot: the bottom of the `margin`, where it is hit.
+fn grip_slot(margin: Rect) -> Rect {
+    let h = FOOT_SLOT.min(margin.h);
+    Rect::new(margin.x, margin.bottom() - h, margin.w, h)
+}
+
+/// The grip's icon, centered in its slot.
+fn grip_icon(slot: Rect) -> Rect {
+    let (cx, cy) = slot.center();
+    let size = ICON.min(slot.w).min(slot.h);
+    Rect::new(cx - size / 2.0, cy - size / 2.0, size, size)
+}
+
+/// Where the folded part shows under a straight sheet whose paper is
+/// at `paper` (reaching behind the edge): inset by the corner radius at
+/// both ends, `shown` below the paper's bottom.
+fn fold_rect(paper: Rect, shown: f64) -> Rect {
+    let w = (paper.w - 2.0 * SHEET_RADIUS).max(0.0);
+    Rect::new(paper.x + SHEET_RADIUS, paper.bottom(), w, shown)
+}
+
+/// A sheet's foot and how much of its folded part its paper shows, of
+/// the note `key`: none on drawers (they don't fold), and an open
+/// sheet's folded part is a strip of its own (`fold_rect`), so that it
+/// loosens.
+fn fold_of(key: &str, open: bool) -> (i32, i32) {
+    match (key == drawer::KEY, open) {
+        (true, _) => (0, 0),
+        (false, true) => (FOOT_SLOT as i32, 0),
+        (false, false) => (FOOT_SLOT as i32, FOLD_EDGE as i32),
+    }
+}
+
+/// How long a margin's label may be, in `role`, of a sheet `sheet_h`
+/// high (or a header `header_length` long). A sheet with a grip keeps
+/// the foot free for it.
+fn label_len(role: Role, sheet_h: f64, header_length: f64, grip: bool) -> i32 {
+    let len = match (role, grip) {
+        (Role::Sheet, true) => sheet_h - LABEL_PAD - FOOT_SLOT,
+        (Role::Sheet, false) => sheet_h - 2.0 * LABEL_PAD,
+        _ => header_length * 0.7 - 2.0 * LABEL_PAD,
+    };
+    len.max(8.0) as i32
+}
+
+/// The ink of a note's margin: its text's, or what reads on its accent.
+fn margin_ink(note: &NoteView) -> u32 {
+    note.accent.map_or(note.text, Config::ink_on)
 }
 
 /// What a due choice says in the row.
@@ -5450,6 +5844,7 @@ impl Drop for Column {
         }
         self.viewport.destroy();
         self.transparent.destroy();
+        self.white.destroy();
     }
 }
 
@@ -5496,5 +5891,124 @@ mod tests {
             "Unpin (show everywhere)"
         );
         assert!(pin_label(&Pin::Unpinned("firefox".into())).starts_with("Pin to firefox"));
+    }
+
+    /// A sheet's face, out 300 from the right or the left edge of a
+    /// surface 400 wide.
+    fn face(edge: Edge) -> Rect {
+        match edge {
+            Edge::Right => Rect::new(100.0, 50.0, 300.0, 220.0),
+            Edge::Left => Rect::new(0.0, 50.0, 300.0, 220.0),
+        }
+    }
+
+    #[test]
+    fn the_grip_is_at_the_bottom_of_the_margin() {
+        let header = 28.0;
+        for (edge, x) in [(Edge::Right, 100.0), (Edge::Left, 272.0)] {
+            let margin = margin_of(face(edge), header, edge);
+            assert_eq!(margin, Rect::new(x, 50.0, header, 220.0), "{edge:?}");
+            let slot = grip_slot(margin);
+            // The whole width of the margin, in line with the bar.
+            assert_eq!(slot, Rect::new(x, 270.0 - FOOT_SLOT, header, FOOT_SLOT));
+            let icon = grip_icon(slot);
+            assert_eq!((icon.w, icon.h), (ICON, ICON));
+            assert_eq!(icon.center(), slot.center());
+            // Not on the body.
+            let body_x = match edge {
+                Edge::Right => 140.0,
+                Edge::Left => 260.0,
+            };
+            assert!(!slot.contains(body_x, 260.0));
+            assert!(slot.contains(x + 1.0, 269.0) && !slot.contains(x + 1.0, 240.0));
+        }
+    }
+
+    #[test]
+    fn the_folded_part_is_inset_under_the_paper() {
+        for edge in [Edge::Right, Edge::Left] {
+            // The paper reaches behind the edge.
+            let f = face(edge);
+            let paper = match edge {
+                Edge::Right => Rect::new(f.x, f.y, f.w + BEHIND, f.h),
+                Edge::Left => Rect::new(f.x - BEHIND, f.y, f.w + BEHIND, f.h),
+            };
+            let r = fold_rect(paper, FOLD_EDGE);
+            assert_eq!(r.y, paper.bottom());
+            assert_eq!(r.h, FOLD_EDGE);
+            assert_eq!(r.x, paper.x + SHEET_RADIUS, "{edge:?}");
+            assert_eq!(r.right(), paper.right() - SHEET_RADIUS, "{edge:?}");
+            // Inset on the side that comes out; behind the edge on the
+            // other.
+            match edge {
+                Edge::Right => assert!(r.x > f.x && r.right() > 400.0),
+                Edge::Left => assert!(r.right() < f.right() && r.x < 0.0),
+            }
+            assert_eq!(fold_rect(paper, FOLD_LOOSE).h, FOLD_LOOSE);
+        }
+    }
+
+    #[test]
+    fn no_fold_on_drawers() {
+        assert_eq!(fold_of(drawer::KEY, false), (0, 0));
+        assert_eq!(fold_of(drawer::KEY, true), (0, 0));
+        // A revealed sheet's folded part is drawn into its paper; an open
+        // one's is a strip of its own.
+        let foot = FOOT_SLOT as i32;
+        assert_eq!(fold_of("a.md", false), (foot, FOLD_EDGE as i32));
+        assert_eq!(fold_of("a.md", true), (foot, 0));
+    }
+
+    #[test]
+    fn labels_end_above_the_grip() {
+        let len = label_len(Role::Sheet, 220.0, 100.0, true);
+        assert_eq!(len as f64, 220.0 - LABEL_PAD - FOOT_SLOT);
+        // The same however the sheet is out (a revealed or an open sheet
+        // take their margin's label from its role and size alone).
+        assert_eq!(len, label_len(Role::Sheet, 220.0, 100.0, true));
+        // A drawer has no grip; headers are as they were.
+        assert_eq!(label_len(Role::Sheet, 220.0, 100.0, false), 204);
+        assert_eq!(label_len(Role::Header, 220.0, 100.0, true), 54);
+        assert_eq!(label_len(Role::Lifted, 220.0, 100.0, false), 54);
+    }
+
+    #[test]
+    fn splitting_a_paper_at_its_foot() {
+        let image = Rect::new(10.0, 20.0, 50.0, 100.0);
+        let [(top, ts), (foot, fs)] = split(image, (100.0, 200.0), 90.0);
+        assert_eq!(top, Rect::new(10.0, 20.0, 50.0, 70.0));
+        assert_eq!(foot, Rect::new(10.0, 90.0, 50.0, 30.0));
+        assert_eq!(ts, [0.0, 0.0, 100.0, 140.0]);
+        assert_eq!(fs, [0.0, 140.0, 100.0, 60.0]);
+        // Outside the image: all of it is one piece.
+        let [(top, _), (foot, _)] = split(image, (100.0, 200.0), 500.0);
+        assert_eq!((top, foot.h), (image, 0.0));
+    }
+
+    #[test]
+    fn the_grip_fades_in_and_out() {
+        let t0 = Instant::now();
+        let mut grip = None;
+        assert!(!Grip::follow(&mut grip, None, t0));
+        assert!(Grip::follow(&mut grip, Some("a"), t0));
+        let g = grip.clone().unwrap();
+        assert_eq!(g.alpha(t0), 0.0);
+        assert_eq!(g.alpha(t0 + GRIP_FADE / 2), 0.5);
+        assert_eq!(g.alpha(t0 + GRIP_FADE), 1.0);
+        // Still on it: nothing changes.
+        assert!(!Grip::follow(&mut grip, Some("a"), t0 + GRIP_FADE / 2));
+        // Off it halfway: out from where it was.
+        let t1 = t0 + GRIP_FADE / 2;
+        assert!(Grip::follow(&mut grip, None, t1));
+        let g = grip.clone().unwrap();
+        assert_eq!(g.alpha(t1), 0.5);
+        assert_eq!(g.alpha(t1 + GRIP_FADE), 0.0);
+        // Onto another sheet: its own, from nothing.
+        assert!(Grip::follow(&mut grip, Some("b"), t1));
+        assert_eq!(grip.as_ref().unwrap().key, "b");
+        assert_eq!(grip.as_ref().unwrap().alpha(t1), 0.0);
+        assert_eq!(grip_key(&On::Sheet(drawer::KEY.into())), None);
+        assert_eq!(grip_key(&On::Sheet("b".into())), Some("b"));
+        assert_eq!(grip_key(&On::Margin("b".into())), None);
     }
 }

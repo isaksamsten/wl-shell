@@ -340,6 +340,8 @@ fn find(name: &str, size: u32, theme: &str) -> Option<Image> {
         "builtin:shelf" => Some(include_bytes!("../assets/shelf.svg")),
         "builtin:back" => Some(include_bytes!("../assets/back.svg")),
         "builtin:screenshot" => Some(include_bytes!("../assets/screenshot.svg")),
+        "builtin:unfold" => Some(include_bytes!("../assets/unfold.svg")),
+        "builtin:fold" => Some(include_bytes!("../assets/fold.svg")),
         "builtin:note-undo" => Some(include_bytes!("../assets/note-undo.svg")),
         "builtin:note-window" => Some(include_bytes!("../assets/note-window.svg")),
         "builtin:note-global" => Some(include_bytes!("../assets/note-global.svg")),
@@ -1128,6 +1130,8 @@ mod tests {
             let shelf = find("builtin:shelf", size, "nonexistent-theme").unwrap();
             let back = find("builtin:back", size, "nonexistent-theme").unwrap();
             let screenshot = find("builtin:screenshot", size, "nonexistent-theme").unwrap();
+            let unfold = find("builtin:unfold", size, "nonexistent-theme").unwrap();
+            let fold = find("builtin:fold", size, "nonexistent-theme").unwrap();
             for icon in [
                 &pin,
                 &unpin,
@@ -1138,11 +1142,14 @@ mod tests {
                 &shelf,
                 &back,
                 &screenshot,
+                &unfold,
+                &fold,
             ] {
                 assert_eq!((icon.width, icon.height), (size, size));
                 assert!(icon.data.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
             }
             assert_ne!(pin.data, unpin.data);
+            assert_ne!(unfold.data, fold.data);
         }
     }
 

@@ -23,6 +23,12 @@
 //! may carry `content`: a document (doc.rs) drawn onto it, as a note's
 //! text is, cut with a fade at `clip`.
 //!
+//! A note's sheet is a larger sheet folded under along its bottom edge:
+//! its `foot` (where the grip is) is flat paper, the light ending above
+//! it, and its folded part may show a little below it (`fold`), darker,
+//! with a hairline shadow where the sheet lies on it. A straight sheet's
+//! folded part is a strip of its own (`fold_edge`), so it can loosen.
+//!
 //! Subsurfaces can't rotate, so a sheet's small tilt is drawn into it,
 //! its content and label included.
 
@@ -77,6 +83,14 @@ pub struct Paper {
     pub scale: i32,
     /// Drawn onto the sheet.
     pub content: Option<Content>,
+    /// The bottom this high is the sheet's foot: the light from above
+    /// ends above it (the foot is flat paper), and so does the margin's
+    /// crease. 0: the light reaches the bottom.
+    pub foot: i32,
+    /// The folded part under the sheet shows this far below its bottom
+    /// (0: none): the paper a little darker, inset by the corners'
+    /// radius, with a hairline shadow where the sheet lies on it.
+    pub fold: i32,
 }
 
 /// A sheet's margin.
@@ -138,6 +152,12 @@ const TILE: usize = 128;
 const LIGHT: f64 = 0.06;
 /// How much darker a sliver is.
 const EDGE_ON: f64 = 0.1;
+/// How much darker a sheet's folded part is (it faces away from the
+/// light), and the hairline shadow where the sheet lies on it, over
+/// this many logical pixels.
+const FOLD_DARK: f64 = 0.12;
+const FOLD_SHADOW: f64 = 0.35;
+const FOLD_HAIRLINE: f32 = 1.5;
 /// The fades that cut content and labels, logical pixels.
 const CONTENT_FADE: u32 = 28;
 const LABEL_FADE: u32 = 12;
@@ -151,14 +171,15 @@ impl Paper {
         (self.w.min(self.h) as f32 * 0.12).clamp(5.0, 12.0)
     }
 
-    /// The margins the tilt needs around the sheet, logical pixels.
+    /// The margins the tilt needs around the sheet, logical pixels (and
+    /// around its folded part, below it).
     fn tilt_pad(&self) -> (i32, i32) {
         let t = self.tilt.to_radians().abs();
-        let (w, h) = (self.w as f64, self.h as f64);
+        let (w, h) = (self.w as f64, self.h as f64 + 2.0 * self.fold.max(0) as f64);
         let bw = w * t.cos() + h * t.sin();
         let bh = w * t.sin() + h * t.cos();
         let pad = |b: f64, s: f64| ((b - s) / 2.0).max(0.0).ceil() as i32 + 1;
-        (pad(bw, w), pad(bh, h))
+        (pad(bw, w), pad(bh, self.h as f64))
     }
 
     /// The shadow as `shadow::icon` takes it: moved away from the edge.
@@ -278,7 +299,16 @@ fn draw(
         true => shade(p.accent.unwrap_or(p.color), -EDGE_ON),
         false => p.color,
     };
-    let paint = sheet_paint(base, h);
+    // The folded part, under the sheet: from a little above its bottom
+    // (out of sight under it) to `fold` below.
+    if p.fold > 0 && !p.sliver {
+        let fold = p.fold as f32;
+        if let Some(strip) = SkRect::from_xywh(r, h - 1.0, (w - 2.0 * r).max(0.0), fold + 1.0) {
+            pixmap.fill_rect(strip, &fold_paint(base, h), xf, None);
+        }
+    }
+    let light = (h - p.foot.max(0) as f32).max(1.0);
+    let paint = sheet_paint(base, light);
     pixmap.fill_path(&outline, &paint, FillRule::Winding, xf, None);
 
     // The margin in the accent color, over the paper's. (Sheet
@@ -288,7 +318,7 @@ fn draw(
         && let Some(mut mask) = Mask::new(bw, bh)
     {
         mask.fill_path(&PathBuilder::from_rect(strip), FillRule::Winding, true, xf);
-        let paint = sheet_paint(accent, h);
+        let paint = sheet_paint(accent, light);
         pixmap.fill_path(&outline, &paint, FillRule::Winding, xf, Some(&mask));
     }
 
@@ -337,8 +367,12 @@ fn draw(
                 Edge::Left => from,
             };
             let mut pb = PathBuilder::new();
+            let end = match p.foot {
+                0 => h - r.max(c).max(4.0),
+                foot => h - foot as f32,
+            };
             pb.move_to(x, r.max(4.0));
-            pb.line_to(x, h - r.max(c).max(4.0));
+            pb.line_to(x, end);
             if let Some(path) = pb.finish() {
                 let stroke = Stroke {
                     width: 1.0,
@@ -375,8 +409,8 @@ fn draw(
     }
 }
 
-/// The fill of a sheet `h` high in `base`: a slight vertical gradient,
-/// lighter at the top.
+/// The fill of a sheet in `base`: a slight vertical gradient, lighter at
+/// the top, over `h` from it (flat below).
 fn sheet_paint(base: u32, h: f32) -> Paint<'static> {
     let stops = vec![
         GradientStop::new(0.0, color(shade(base, LIGHT))),
@@ -396,6 +430,62 @@ fn sheet_paint(base: u32, h: f32) -> Paint<'static> {
             ..Paint::default()
         },
         None => solid(base),
+    }
+}
+
+/// The fill of a sheet's folded part in `base`, under its bottom at
+/// `y`: darker (it faces away from the light), and darker still in a
+/// hairline at `y`, where the sheet lies on it.
+fn fold_paint(base: u32, y: f32) -> Paint<'static> {
+    let stops = vec![
+        GradientStop::new(0.0, color(shade(base, -FOLD_SHADOW))),
+        GradientStop::new(1.0, color(shade(base, -FOLD_DARK))),
+    ];
+    let fill = LinearGradient::new(
+        Point::from_xy(0.0, y),
+        Point::from_xy(0.0, y + FOLD_HAIRLINE),
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    );
+    match fill {
+        Some(shader) => Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        },
+        None => solid(shade(base, -FOLD_DARK)),
+    }
+}
+
+/// The folded part of a straight sheet in `color`, as a strip of its
+/// own `w`x`h` logical pixels at `scale`, to show under the sheet: its
+/// top row lies at the sheet's bottom (the hairline shadow), and as much
+/// of it is shown as the fold is loose.
+pub fn fold_edge(color: u32, w: i32, h: i32, scale: i32) -> Image {
+    let s = scale.max(1);
+    let (bw, bh) = ((w.max(1) * s) as u32, (h.max(1) * s) as u32);
+    let blank = Image {
+        width: bw,
+        height: bh,
+        data: vec![0; (bw * bh * 4) as usize],
+    };
+    let Some(mut pixmap) = Pixmap::new(bw, bh) else {
+        return blank;
+    };
+    let xf = Transform::from_scale(s as f32, s as f32);
+    if let Some(strip) = SkRect::from_xywh(0.0, 0.0, w.max(1) as f32, h.max(1) as f32) {
+        pixmap.fill_rect(strip, &fold_paint(color, 0.0), xf, None);
+    }
+    grain(&mut pixmap);
+    let mut data = Vec::with_capacity(blank.data.len());
+    for px in pixmap.data().as_chunks::<4>().0 {
+        data.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    Image {
+        width: bw,
+        height: bh,
+        data,
     }
 }
 
@@ -834,7 +924,85 @@ mod tests {
             shadow: None,
             scale: 1,
             content: None,
+            foot: 0,
+            fold: 0,
         }
+    }
+
+    /// The sum of a pixel's color channels.
+    fn sum(px: [u8; 4]) -> u32 {
+        px[..3].iter().map(|&c| c as u32).sum()
+    }
+
+    #[test]
+    fn the_folded_part_shows_under_the_sheet() {
+        for edge in [Edge::Right, Edge::Left] {
+            let flat = Paper {
+                radius: 8.0,
+                curl: false,
+                edge,
+                ..paper()
+            };
+            let folded = Paper { fold: 2, ..flat.clone() };
+            let r = render(&folded);
+            // The sheet is where it was; the folded part is below it.
+            assert_eq!(r.rect.h + 2 * r.rect.y, 60);
+            assert!(r.rect.y <= -3);
+            assert_eq!(at(&r, 1, 60, 60)[3], 255, "{edge:?}");
+            assert_eq!(at(&r, 1, 60, 61)[3], 255, "{edge:?}");
+            assert_eq!(at(&r, 1, 60, 62)[3], 0, "{edge:?}");
+            // Darker than the sheet, darkest under its bottom.
+            let row = |y| (20..100).map(|x| sum(at(&r, 1, x, y))).sum::<u32>();
+            assert!(row(61) < row(58), "{edge:?}");
+            assert!(row(60) < row(61), "{edge:?}");
+            // Inset by the corners' radius at both ends.
+            for x in [0, 4, 115, 119] {
+                assert_eq!(at(&r, 1, x, 61)[3], 0, "{edge:?} {x}");
+            }
+            assert_eq!(at(&r, 1, 9, 61)[3], 255, "{edge:?}");
+            assert_eq!(at(&r, 1, 110, 61)[3], 255, "{edge:?}");
+            // Nothing below a sheet without one: the buffer ends a pixel
+            // below it.
+            let r = render(&flat);
+            assert_eq!(r.rect.y, -1);
+            assert_eq!(at(&r, 1, 60, 60)[3], 0);
+        }
+    }
+
+    #[test]
+    fn the_light_ends_above_the_foot() {
+        let lit = render(&Paper {
+            curl: false,
+            ..paper()
+        });
+        let footed = render(&Paper {
+            curl: false,
+            foot: 20,
+            ..paper()
+        });
+        let row = |r: &Rendered, y| (10..110).map(|x| sum(at(r, 1, x, y))).sum::<u32>() / 100;
+        // Lit from above, down to the foot.
+        assert!(row(&footed, 5) > row(&footed, 38) + 4);
+        // Flat paper in the foot (but for the grain).
+        assert!(row(&footed, 42).abs_diff(row(&footed, 58)) <= 2);
+        assert!(row(&lit, 42) > row(&lit, 58) + 2);
+    }
+
+    #[test]
+    fn the_folded_strip() {
+        let strip = fold_edge(0xfff3a0ff, 100, 6, 2);
+        assert_eq!((strip.width, strip.height), (200, 12));
+        let px = |x: u32, y: u32| {
+            let i = ((y * strip.width + x) * 4) as usize;
+            [strip.data[i], strip.data[i + 1], strip.data[i + 2], strip.data[i + 3]]
+        };
+        let row = |y| (0..200).map(|x| sum(px(x, y))).sum::<u32>() / 200;
+        assert!((0..12).all(|y| (0..200).all(|x| px(x, y)[3] == 255)));
+        // The hairline shadow on top, then the paper, darker than the sheet.
+        assert!(row(0) < row(6));
+        let sheet = render(&paper());
+        let sheet_row = (10..110).map(|x| sum(at(&sheet, 1, x, 57))).sum::<u32>() / 100;
+        assert!(row(8) < sheet_row);
     }
 
     /// The BGRA pixel at sheet coordinates (`x`, `y`), logical pixels.
