@@ -189,6 +189,9 @@ pub struct Metrics {
     pub group_gap: f64,
     /// The groups' backdrops stay at header level.
     pub backdrop_headers: bool,
+    /// A zoomed sheet's size.
+    pub zoom_width: f64,
+    pub zoom_height: f64,
 }
 
 /// The layouts of the notes along an edge.
@@ -424,6 +427,10 @@ pub struct Deck {
     hover: Option<String>,
     revealed: Option<String>,
     open: Option<String>,
+    /// The open note is zoomed.
+    zoomed: bool,
+    /// The note zoomed, or shrinking back from it.
+    zooming: Option<String>,
     /// A sheet was revealed since the column came out: margins reveal at
     /// once.
     browsing: bool,
@@ -448,6 +455,8 @@ impl Deck {
             hover: None,
             revealed: None,
             open: None,
+            zoomed: false,
+            zooming: None,
             browsing: false,
             drag: None,
             plus: Spring::new(0.0, response),
@@ -514,6 +523,7 @@ impl Deck {
             .chain(self.open.iter_mut())
             .chain(self.revealed.iter_mut())
             .chain(self.hover.iter_mut())
+            .chain(self.zooming.iter_mut())
         {
             if key == from {
                 to.clone_into(key);
@@ -573,15 +583,31 @@ impl Deck {
         }
     }
 
-    /// A sheet's center `y`, moved onto the output (centered on it if it
-    /// is too short).
-    fn fit(&self, y: f64) -> f64 {
-        let (h, pad) = (self.metrics.sheet_height, self.metrics.padding);
+    /// The center `y` of a sheet `h` long, moved onto the output
+    /// (centered on it if it is too short).
+    fn fit(&self, y: f64, h: f64) -> f64 {
+        let pad = self.metrics.padding;
         let (lo, hi) = (pad + h / 2.0, self.length - pad - h / 2.0);
         match lo <= hi {
             true => y.clamp(lo, hi),
             false => self.length / 2.0,
         }
+    }
+
+    /// Whether `key` is the open note, zoomed.
+    fn is_zoomed(&self, key: &str) -> bool {
+        self.zoomed && self.open.as_deref() == Some(key)
+    }
+
+    /// How far out and how long a zoomed sheet is: at least a sheet, and
+    /// no longer than the output less the padding.
+    pub fn zoom_size(&self) -> (f64, f64) {
+        let m = &self.metrics;
+        let room = self.length - 2.0 * m.padding;
+        (
+            m.zoom_width.max(m.sheet_width),
+            m.zoom_height.min(room).max(m.sheet_height),
+        )
     }
 
     /// Where the cards that stay center along the edge, in the column's
@@ -660,7 +686,12 @@ impl Deck {
                 .max(m.padding);
             for i in 0..n {
                 places.push(match held[i] {
-                    true => self.fit(top + h / 2.0),
+                    // A zoomed sheet keeps its center, and its sheet's
+                    // room in the column: it lies over its neighbors.
+                    true if self.is_zoomed(&cards[i].key) => {
+                        self.fit(top + h / 2.0, self.zoom_size().1)
+                    }
+                    true => self.fit(top + h / 2.0, h),
                     false => top + l / 2.0,
                 });
                 if i + 1 < n {
@@ -688,7 +719,10 @@ impl Deck {
         let mut places = self.places().into_iter();
         let targets: Vec<(f64, f64, Option<f64>)> = (self.cards.iter())
             .map(|c| {
-                let (out, len) = self.size(self.role(&c.key));
+                let (out, len) = match self.is_zoomed(&c.key) {
+                    true => self.zoom_size(),
+                    false => self.size(self.role(&c.key)),
+                };
                 let y = if c.leaving { None } else { places.next() };
                 (out, len, y)
             })
@@ -804,6 +838,9 @@ impl Deck {
     /// Open `key` (before its card exists, too): it stays out until
     /// closed.
     pub fn open_note(&mut self, key: &str) {
+        if self.open.as_deref() != Some(key) {
+            self.zoomed = false;
+        }
         self.open = Some(key.to_string());
         if self.revealed.as_deref() == Some(key) {
             self.revealed = None;
@@ -815,9 +852,37 @@ impl Deck {
     }
 
     pub fn close(&mut self) {
+        self.zoomed = false;
         if self.open.take().is_some() {
             self.retarget();
         }
+    }
+
+    /// Whether the open note is zoomed.
+    pub fn zoomed(&self) -> bool {
+        self.zoomed && self.open.is_some()
+    }
+
+    /// The note that is zoomed, or on its way back from it: its sheet is
+    /// larger than a sheet.
+    pub fn zooming(&self) -> Option<&str> {
+        self.zooming.as_deref()
+    }
+
+    /// Zoom the open note, or zoom it back (`on`): it grows out to
+    /// `zoom_width` × `zoom_height` around its center, over the notes
+    /// near it, and shrinks back. Returns whether that changed anything
+    /// (only an open note zooms).
+    pub fn set_zoom(&mut self, on: bool) -> bool {
+        if self.open.is_none() || self.zoomed == on {
+            return false;
+        }
+        self.zoomed = on;
+        if on {
+            self.zooming = self.open.clone();
+        }
+        self.retarget();
+        true
     }
 
     /// Hide `key`: as it leaves (once the program stops showing it), it
@@ -1082,6 +1147,7 @@ impl Deck {
             _ if self.dragging() == Some(c.key.as_str()) => 3,
             _ if self.revealed.as_deref() == Some(c.key.as_str()) => 2,
             _ if self.open.as_deref() == Some(c.key.as_str()) => 1,
+            _ if self.zooming.as_deref() == Some(c.key.as_str()) => 1,
             _ => 0,
         };
         let mut order: Vec<&Card> = self.cards.iter().collect();
@@ -1289,7 +1355,24 @@ impl Deck {
             }
         }
         self.try_close_up();
+        self.end_zoom();
         self.moving()
+    }
+
+    /// Done zooming back: the card that was zoomed is a sheet's size (or
+    /// smaller, or gone).
+    fn end_zoom(&mut self) {
+        let Some(key) = &self.zooming else { return };
+        if self.zoomed && self.open.as_ref() == Some(key) {
+            return;
+        }
+        let m = &self.metrics;
+        let back = |c: &Card| {
+            c.leaving || (c.out.value <= m.sheet_width + 0.5 && c.len.value <= m.sheet_height + 0.5)
+        };
+        if self.cards.iter().find(|c| c.key == *key).is_none_or(back) {
+            self.zooming = None;
+        }
     }
 
     /// Whether anything moves (or waits to).
@@ -1333,6 +1416,8 @@ mod tests {
         plus: 22.0,
         group_gap: 8.0,
         backdrop_headers: false,
+        zoom_width: 600.0,
+        zoom_height: 560.0,
     };
 
     fn item(key: &str) -> Item {
@@ -2288,5 +2373,81 @@ mod tests {
         d.set(items(&["b"]));
         d.pulse("a");
         assert_eq!(card(&d, "a").out.velocity, 0.0);
+    }
+
+    #[test]
+    fn zooming_grows_the_open_sheet_around_its_center() {
+        let mut d = deck(&["a", "b", "c"]);
+        // Only an open note zooms.
+        assert!(!d.set_zoom(true));
+        d.point(margin("b"));
+        d.open_note("b");
+        settle(&mut d);
+        let (y, a, c) = (
+            card(&d, "b").y.value,
+            card(&d, "a").y.value,
+            card(&d, "c").y.value,
+        );
+        assert!(!d.set_zoom(false));
+        assert!(d.set_zoom(true));
+        assert!(!d.set_zoom(true));
+        assert!(d.zoomed());
+        assert_eq!(d.zooming(), Some("b"));
+        settle(&mut d);
+        let b = card(&d, "b");
+        assert_eq!((b.out.value, b.len.value), (M.zoom_width, M.zoom_height));
+        // Out in all directions: the same center, and the others stay
+        // where they were, under it.
+        assert_eq!(b.y.value, y);
+        assert_eq!((card(&d, "a").y.value, card(&d, "c").y.value), (a, c));
+        assert_eq!(d.paint_order().last().unwrap().key, "b");
+        // And back in.
+        assert!(d.set_zoom(false));
+        assert_eq!(d.zooming(), Some("b"));
+        settle(&mut d);
+        let b = card(&d, "b");
+        assert_eq!((b.out.value, b.len.value), (M.sheet_width, M.sheet_height));
+        assert_eq!((b.y.value, d.zooming()), (y, None));
+    }
+
+    #[test]
+    fn a_zoomed_sheet_stays_on_the_output() {
+        for (length, zoomed) in [(600.0, M.zoom_height), (400.0, 400.0 - 2.0 * M.padding)] {
+            let mut d = deck(&["a", "b", "c"]);
+            d.resize(length);
+            d.point(margin("a"));
+            d.open_note("a");
+            d.set_zoom(true);
+            settle(&mut d);
+            let a = card(&d, "a");
+            // As long as it fits, and on the output.
+            assert_eq!(a.len.value, zoomed);
+            assert!(a.y.value - a.len.value / 2.0 >= M.padding, "{length}");
+            assert!(
+                a.y.value + a.len.value / 2.0 <= length - M.padding,
+                "{length}"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_or_opening_another_note_ends_the_zoom() {
+        let mut d = deck(&["a", "b"]);
+        d.open_note("a");
+        d.set_zoom(true);
+        settle(&mut d);
+        d.open_note("b");
+        assert!(!d.zoomed());
+        // It shrinks back as it goes; still zooming until it is a
+        // sheet's size or smaller.
+        assert_eq!(d.zooming(), Some("a"));
+        settle(&mut d);
+        assert_eq!(d.zooming(), None);
+        d.set_zoom(true);
+        d.close();
+        assert!(!d.zoomed());
+        settle(&mut d);
+        assert_eq!(d.zooming(), None);
+        assert_eq!(card(&d, "b").out.value, M.marker_width);
     }
 }

@@ -1649,6 +1649,17 @@ impl WlNote {
                     warn!("screenshot: {e}");
                 }
             }
+            // Zooming a note that isn't open opens it, zoomed.
+            Act::Zoom(key) => {
+                if self.columns[i].open_key() != Some(key.as_str()) {
+                    self.open_in(core, i, &key);
+                }
+                if let Some(column) = self.columns.get_mut(i)
+                    && column.open_key() == Some(key.as_str())
+                {
+                    column.toggle_zoom();
+                }
+            }
             Act::Row(Button::Screenshot) => {
                 let app = self.window().map(|w| w.app_id.clone());
                 if let Err(e) = self.start_screenshot(core, ShotTarget::New(app)) {

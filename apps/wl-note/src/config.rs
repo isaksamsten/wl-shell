@@ -207,6 +207,12 @@ pub struct SheetConfig {
     pub width: u32,
     #[serde(deserialize_with = "sheet_height")]
     pub height: u32,
+    /// A zoomed sheet's size: at least the sheet's, and no longer than
+    /// the output less the column's padding.
+    #[serde(deserialize_with = "sheet_width")]
+    pub zoom_width: u32,
+    #[serde(deserialize_with = "sheet_height")]
+    pub zoom_height: u32,
     /// The bar of file icons along a sheet's bottom.
     #[serde(deserialize_with = "file_bar")]
     pub file_bar: u32,
@@ -228,6 +234,8 @@ impl Default for SheetConfig {
         Self {
             width: 300,
             height: 220,
+            zoom_width: 600,
+            zoom_height: 560,
             file_bar: 24,
             tilt: 1.5,
             default_color: Color::Preset("yellow"),

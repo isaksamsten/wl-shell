@@ -25,6 +25,8 @@ response = 150                     # Spring response in milliseconds
 [sheet]
 width = 300                        # Pixels, including the margin
 height = 220
+zoom-width = 600                   # A zoomed note
+zoom-height = 560
 file-bar = 24                      # Height in pixels
 tilt = 1.5                         # Maximum degrees; 0 for straight notes
 font = "sans-serif"

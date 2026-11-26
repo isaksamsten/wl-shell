@@ -24,12 +24,14 @@
 //! - **Sheet, open:** straight, with the editable body drawn on the main
 //!   thread, and the bar's icons above the paper.
 //!
-//! A note's sheet is a larger sheet folded under along its bottom:
-//! a little of its folded part shows under a revealed or open sheet,
-//! drawn into a tilted paper, and on a strip of its own under
-//! an open one, which is shown as pieces of its paper (its top and its
-//! foot). The grip at the bottom of the margin fades in while the
-//! pointer is on the sheet, and resting on it loosens the fold.
+//! The open note zooms (deck.rs): its sheet grows out in all directions
+//! to `zoom-width` × `zoom-height`, over its neighbors, and shrinks back.
+//! Its paper is drawn once at the zoomed size and shown as two pieces of
+//! it, its top and its foot, cut to the sheet's length as that grows, so
+//! nothing is ever stretched; the text is laid out at the zoomed size
+//! from the start, and cut to the sheet. The zoom button at the bottom
+//! of the margin fades in while the pointer is on an open or revealed
+//! sheet.
 //!
 //! The file bar's icons are subsurfaces too (thumbnails or type icons,
 //! monochrome in the note's text color until hovered): the shelf button
@@ -142,22 +144,16 @@ const TAB_RADIUS: f64 = 7.0;
 const SHEET_RADIUS: f64 = 8.0;
 /// A label starts this far from its margin's top.
 const LABEL_PAD: f64 = 8.0;
-/// The grip's slot at the bottom of a note's margin, in line with the
-/// bar: the title and the crease end above it, and the light of the
-/// sheet too (the foot is flat paper).
+/// The zoom button's slot at the bottom of a note's margin, in line with
+/// the bar: the title and the crease end above it, and so does the light
+/// of the sheet (the foot is flat paper, so a zoomed sheet's foot is the
+/// same as the sheet's).
 const FOOT_SLOT: f64 = 24.0;
-/// How much of the folded part shows under an open or revealed sheet,
-/// and how much with the pointer on the grip.
-const FOLD_EDGE: f64 = 2.0;
-const FOLD_LOOSE: f64 = 6.0;
-/// How much lighter the loosened folded part is (white over it).
-const FOLD_LIGHTEN: f64 = 0.2;
-/// How the folded part loosens, ms.
-const LOOSE_RESPONSE: f64 = 180.0;
-/// The grip fades in and out over this.
-const GRIP_FADE: Duration = Duration::from_millis(100);
-/// What the grip says it does.
-const UNFOLD_LABEL: &str = "Unfold (Ctrl+Shift+Enter)";
+/// The zoom button fades in and out over this.
+const ZOOM_FADE: Duration = Duration::from_millis(100);
+/// What the zoom button says it does.
+const ZOOM_LABEL: &str = "Enlarge";
+const UNZOOM_LABEL: &str = "Shrink";
 /// Between a label's letters, ems.
 const LABEL_SPACING: f32 = 0.12;
 /// The font titles, labels and names are set in.
@@ -272,6 +268,8 @@ impl Style {
                 plus: 22.0,
                 group_gap: config.column.group_gap as f64,
                 backdrop_headers: config.column.group_backdrop_headers,
+                zoom_width: config.sheet.zoom_width as f64,
+                zoom_height: config.sheet.zoom_height as f64,
             },
             marker_radius: config.column.marker_radius as f64,
             reserve_band: config.column.reserve_edge_band,
@@ -303,10 +301,12 @@ impl Style {
         self.edge != new.edge || self.layer != new.layer
     }
 
-    /// The surface's width: a sheet and its shadow.
+    /// The surface's width: a zoomed sheet and its shadow, so zooming
+    /// never resizes it either.
     fn width(&self) -> u32 {
         let reach = (self.lifted.or(self.shadow)).map_or(0, |s| s.pad()) as f64;
-        (self.metrics.sheet_width + 2.0 * reach + 16.0).ceil() as u32
+        let w = self.metrics.sheet_width.max(self.metrics.zoom_width);
+        (w + 2.0 * reach + 16.0).ceil() as u32
     }
 
     fn doc_style(&self, color: u32) -> DocStyle {
@@ -494,6 +494,8 @@ pub enum Act {
     RemoveFile(String, PathBuf),
     /// Take a screenshot onto this note.
     Screenshot(String),
+    /// Zoom this note, opening it, or zoom it back.
+    Zoom(String),
     /// This note was dropped at this slot of these notes (the group it
     /// lands in, in order).
     Reorder(String, Vec<String>, usize),
@@ -515,8 +517,8 @@ pub enum Timer {
 struct Slot {
     key: String,
     sub: Sub,
-    /// The open sheet's foot: its paper is shown as two pieces, `sub`
-    /// the top and this the foot (see `split`).
+    /// A zoomed sheet's foot: its paper is shown as two pieces, `sub`
+    /// the top and this the foot (see `zoom_pieces`).
     foot: Sub,
     /// Its marker, under a header as that fades into it or out of it.
     under: Sub,
@@ -573,8 +575,8 @@ enum BarHit {
     Pin,
     /// The camera: a screenshot onto the note.
     Screenshot,
-    /// The grip at the bottom of the margin, which unfolds the sheet.
-    Unfold,
+    /// The zoom button at the bottom of the margin.
+    Zoom,
 }
 
 /// Where the parts of a sheet's file bar are, on the surface.
@@ -591,8 +593,8 @@ struct BarLayout {
     pin: Option<Rect>,
     /// The camera, on an open sheet's bar and on the shelf's caption line.
     cameras: Vec<Rect>,
-    /// The grip: its slot (where it is hit) and its icon.
-    grip: Option<(Rect, Rect)>,
+    /// The zoom button: its slot (where it is hit) and its icon.
+    zoom: Option<(Rect, Rect)>,
     hit_pad: f64,
     /// Where names go: from `name_x`, up to `name_end`, centered on
     /// `mid`.
@@ -631,10 +633,10 @@ impl ShelfView {
     }
 }
 
-/// The grip of the sheet the pointer is on (or was): it fades in while
-/// the pointer is on it, and out once it leaves.
+/// The zoom button of the sheet the pointer is on (or was): it fades in
+/// while the pointer is on it, and out once it leaves.
 #[derive(Clone, Debug, PartialEq)]
-struct Grip {
+struct ZoomButton {
     key: String,
     shown: bool,
     /// Since then, from how much it showed.
@@ -642,11 +644,11 @@ struct Grip {
     from: f64,
 }
 
-impl Grip {
+impl ZoomButton {
     /// How much it shows at `now`, 0 to 1.
     fn alpha(&self, now: Instant) -> f64 {
         let t = now.saturating_duration_since(self.since).as_secs_f64();
-        let t = (t / GRIP_FADE.as_secs_f64()).clamp(0.0, 1.0);
+        let t = (t / ZOOM_FADE.as_secs_f64()).clamp(0.0, 1.0);
         match self.shown {
             true => self.from + (1.0 - self.from) * t,
             false => self.from * (1.0 - t),
@@ -654,14 +656,14 @@ impl Grip {
     }
 
     fn fading(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) < GRIP_FADE
+        now.saturating_duration_since(self.since) < ZOOM_FADE
     }
 
-    /// The pointer is on `key`'s sheet (or on none): the grip shown
+    /// The pointer is on `key`'s sheet (or on none): the button shown
     /// follows, from how much it shows at `now`. Returns whether that
     /// changed anything.
-    fn follow(grip: &mut Option<Grip>, key: Option<&str>, now: Instant) -> bool {
-        match (grip.as_mut(), key) {
+    fn follow(button: &mut Option<ZoomButton>, key: Option<&str>, now: Instant) -> bool {
+        match (button.as_mut(), key) {
             (Some(g), Some(k)) if g.key == k => {
                 if g.shown {
                     return false;
@@ -677,7 +679,7 @@ impl Grip {
                 true
             }
             (_, Some(k)) => {
-                *grip = Some(Grip {
+                *button = Some(ZoomButton {
                     key: k.into(),
                     shown: true,
                     since: now,
@@ -951,16 +953,12 @@ pub struct Column {
     stow: Stow,
     /// Frame callbacks asked for and done.
     frames: (u64, u64),
-    /// The grip shown, and how loose the open sheet's fold is (0 to 1).
-    grip: Option<Grip>,
-    loose: Spring,
-    /// The open sheet's folded part, under it, and white over that, which
-    /// lightens it as it loosens.
-    fold: Sub,
-    fold_light: Sub,
-    /// Its buffer, and what it was drawn for (color, width, scale).
-    fold_shown: Option<((u32, i32, i32), WlBuffer)>,
-    white: WlBuffer,
+    /// The zoom button shown.
+    zoom_button: Option<ZoomButton>,
+    /// The open note's text was laid out for a sheet this size.
+    laid_for: Option<Size>,
+    /// Zooming this note waits for its zoomed paper.
+    zoom_pending: Option<String>,
 }
 
 /// Whether the column is out of the way of a screenshot: nothing of it
@@ -1115,8 +1113,6 @@ impl Column {
         let parent = layer.wl_surface().clone();
         let sub = || Sub::new(&g, &parent, &no_input, &qh);
         let (plus, text, notice) = (sub(), sub(), sub());
-        let (fold, fold_light) = (sub(), sub());
-        let white = cache::color_buffer(&g, 0xffffffff, &qh)?;
         let row_slots = std::array::from_fn(|i| RowSlot {
             disc: sub(),
             glyph: sub(),
@@ -1227,12 +1223,9 @@ impl Column {
             retiring: false,
             stow: Stow::Shown,
             frames: (0, 0),
-            grip: None,
-            loose: Spring::new(0.0, LOOSE_RESPONSE),
-            fold,
-            fold_light,
-            fold_shown: None,
-            white,
+            zoom_button: None,
+            laid_for: None,
+            zoom_pending: None,
         };
         column.ask_standard_icons();
         Ok(column)
@@ -1253,6 +1246,42 @@ impl Column {
     /// The open note, if any.
     pub fn open_key(&self) -> Option<&str> {
         self.deck.open().filter(|k| *k != drawer::KEY)
+    }
+
+    /// Zoom the open note, or zoom it back (a drawer doesn't zoom). It
+    /// starts growing once its zoomed paper is drawn (`start_zoom`), so
+    /// it never grows showing its small one.
+    pub fn toggle_zoom(&mut self) {
+        let Some(key) = self.open_key().map(String::from) else {
+            return;
+        };
+        if self.deck.zoomed() {
+            self.deck.set_zoom(false);
+        } else if self.zoom_pending.take().is_none() {
+            self.zoom_pending = Some(key);
+        }
+        self.kick();
+    }
+
+    /// Start the zoom asked for, once the open note's zoomed paper is
+    /// ready (it is asked for meanwhile). It is given up if the note
+    /// closed.
+    fn start_zoom(&mut self) {
+        let Some(key) = &self.zoom_pending else {
+            return;
+        };
+        if self.open_key() != Some(key.as_str()) {
+            self.zoom_pending = None;
+            return;
+        }
+        let Some(card) = self.deck.cards().iter().find(|c| c.key == *key) else {
+            return;
+        };
+        let paper = self.sheet_paper(card, self.zoom_sheet());
+        if self.papers.borrow_mut().get(&paper).is_some() {
+            self.zoom_pending = None;
+            self.deck.set_zoom(true);
+        }
     }
 
     /// Retiring, and its notes are gone (or were never shown): it can go.
@@ -1323,9 +1352,6 @@ impl Column {
         self.reveal_bar.clear();
         self.plus.clear();
         self.row_label.clear();
-        self.fold.clear();
-        self.fold_light.clear();
-        self.stale.extend(self.fold_shown.take().map(|(_, b)| b));
         for slot in &mut self.row_slots {
             slot.disc.clear();
             slot.glyph.clear();
@@ -1705,6 +1731,10 @@ impl Column {
                 self.kick();
             }
             Keysym::Escape => return vec![Act::Close],
+            Keysym::Return | Keysym::KP_Enter if mods.ctrl && mods.shift => {
+                return vec![Act::Zoom(key)];
+            }
+            Keysym::F11 => return vec![Act::Zoom(key)],
             Keysym::Return | Keysym::KP_Enter if mods.ctrl => return vec![Act::Close],
             Keysym::e | Keysym::E if mods.ctrl => return vec![Act::Edit(key)],
             Keysym::s | Keysym::S if mods.ctrl => return vec![Act::Save],
@@ -1885,7 +1915,7 @@ impl Column {
         self.pointer = None;
         self.selecting = false;
         self.bar_hover = None;
-        Grip::follow(&mut self.grip, None, Instant::now());
+        ZoomButton::follow(&mut self.zoom_button, None, Instant::now());
         self.trash.clear();
         if let Some(st) = &mut self.drawer
             && st.hover.take().is_some()
@@ -2082,7 +2112,7 @@ impl Column {
         self.update_row_hover(core);
         let mut changed = self.leave_file_views(&on) || was_over_plus != (on == On::Plus);
         changed |= self.update_bar_hover(x, y);
-        changed |= Grip::follow(&mut self.grip, grip_key(&on), Instant::now());
+        changed |= ZoomButton::follow(&mut self.zoom_button, zoom_key(&on), Instant::now());
         changed |= self.drawer.is_some() && self.update_drawer_hover(x, y);
         let before = (
             self.deck.level(),
@@ -2416,8 +2446,7 @@ impl Column {
         let note = self.notes.get(key)?;
         match hit {
             BarHit::File(_) => None,
-            // Unfolding comes with zoom (PLAN-zoom.md, step 4).
-            BarHit::Unfold => None,
+            BarHit::Zoom => Some(Act::Zoom(key.to_string())),
             BarHit::RemoveFile(i) => {
                 Some(Act::RemoveFile(key.into(), note.files.get(i)?.path.clone()))
             }
@@ -2751,8 +2780,8 @@ impl Column {
         let layout = self.bar_layout(&key)?;
         let near = |r: &Rect| r.outset(layout.hit_pad).contains(x, y);
         // Before the margin it is at the bottom of.
-        if layout.grip.is_some_and(|(slot, _)| slot.contains(x, y)) {
-            return Some((key, BarHit::Unfold));
+        if layout.zoom.is_some_and(|(slot, _)| slot.contains(x, y)) {
+            return Some((key, BarHit::Zoom));
         }
         if !layout.color.is_some_and(|r| r.contains(x, y))
             && let Some((color, _)) = layout.swatches.iter().rev().find(|(_, r)| r.contains(x, y))
@@ -2972,6 +3001,12 @@ impl Column {
         let Some(style) = self.edit_style() else {
             return;
         };
+        // Zooming lays it out again, at the zoomed size (and back).
+        let size = self.open_sheet();
+        if self.laid_for != Some(size) {
+            self.laid_for = Some(size);
+            self.body_dirty = true;
+        }
         if self.body_dirty {
             self.layout_body(&style);
         }
@@ -3168,8 +3203,8 @@ impl Column {
             self.named(&["builtin:shelf"]),
             self.named(&["builtin:back"]),
             self.named(&["builtin:screenshot"]),
-            self.named(&["builtin:unfold"]),
-            self.named(&["builtin:fold"]),
+            self.named(&["builtin:zoom-in"]),
+            self.named(&["builtin:zoom-out"]),
         ] {
             self.assets.named_icon(&key);
         }
@@ -3432,7 +3467,7 @@ impl Column {
                 style: self.style.small((ink & !0xff) | 0xc8),
                 spacing: LABEL_SPACING,
                 top: LABEL_PAD as i32,
-                len: label_len(role, sheet.h, m.header_length, false),
+                len: label_len(role, sheet.h, m.header_length, 0.0),
             }),
         }
     }
@@ -3963,8 +3998,6 @@ impl Column {
         for sub in (self.backdrops.iter_mut().flatten()).chain([
             &mut self.plus,
             &mut self.row_label,
-            &mut self.fold,
-            &mut self.fold_light,
             &mut self.text,
             &mut self.notice,
         ]) {
@@ -4006,8 +4039,7 @@ impl Column {
         for slot in &mut self.row_slots {
             slot.out.advance(dt);
         }
-        self.loose.advance(dt);
-        let moving = moving || self.row_moving() || !self.loose.settled();
+        let moving = moving || self.row_moving();
         if !moving {
             self.clock.stop();
         }
@@ -4032,11 +4064,10 @@ impl Column {
             .into_iter()
             .flatten()
             .any(|t| t.elapsed() < PALETTE_TIME);
-        let fading = self.grip.as_ref().is_some_and(|g| g.fading(now));
+        let fading = self.zoom_button.as_ref().is_some_and(|g| g.fading(now));
         let moving = self.deck.moving()
             || self.row_moving()
             || self.shelf_moving()
-            || !self.loose.settled()
             || fading
             || (self.image_arrived.values())
                 .any(|t| now.saturating_duration_since(*t) < IMAGE_FADE);
@@ -4092,9 +4123,34 @@ impl Column {
     }
 
     /// The size `card`'s sheet lays out at: its text, bar, shelf and
-    /// margin are placed for it.
-    fn sheet(&self, _card: &Card) -> Size {
-        self.style.sheet()
+    /// margin are placed for it. Zoomed (or on the way back from it), the
+    /// zoomed size.
+    fn sheet(&self, card: &Card) -> Size {
+        match self.deck.zooming() == Some(card.key.as_str()) {
+            true => self.zoom_sheet(),
+            false => self.style.sheet(),
+        }
+    }
+
+    /// A zoomed sheet's size.
+    fn zoom_sheet(&self) -> Size {
+        let (w, h) = self.deck.zoom_size();
+        Size { w, h }
+    }
+
+    /// Whether `key` is the open note, zoomed.
+    fn zoomed(&self, key: &str) -> bool {
+        self.deck.zoomed() && self.deck.open() == Some(key)
+    }
+
+    /// How long `card`'s sheet shows: a zooming one as long as the card
+    /// is (it grows and shrinks with it), else its whole length.
+    fn shown_len(&self, card: &Card) -> f64 {
+        let sheet = self.sheet(card);
+        match self.deck.zooming() == Some(card.key.as_str()) {
+            true => (card.len.value).clamp(self.style.metrics.sheet_height, sheet.h),
+            false => sheet.h,
+        }
     }
 
     /// The same, of `key` (a sheet's, if it isn't shown).
@@ -4116,8 +4172,8 @@ impl Column {
     /// behind the edge).
     fn face(&self, key: &str) -> Option<Rect> {
         let card = self.deck.cards().iter().find(|c| c.key == key)?;
-        let sheet = self.sheet(card);
-        Some(self.out_rect(self.out_now(card), sheet.w, Self::top(card), sheet.h))
+        let (w, h) = (self.sheet(card).w, self.shown_len(card));
+        Some(self.out_rect(self.out_now(card), w, Self::top(card), h))
     }
 
     fn margin_rect(&self, face: Rect) -> Rect {
@@ -4358,9 +4414,9 @@ impl Column {
             cameras: (camera.filter(|_| !picking).into_iter())
                 .chain(shelf_camera)
                 .collect(),
-            grip: {
-                let slot = grip_slot(self.margin_rect(face));
-                Some((slot, grip_icon(slot)))
+            zoom: {
+                let slot = zoom_slot(self.margin_rect(face));
+                Some((slot, zoom_icon(slot)))
             },
             archive: if note.scratch { None } else { control(1) }.filter(|_| !picking),
             trash: control(if note.scratch { 1 } else { 2 }).filter(|_| !picking),
@@ -4388,7 +4444,7 @@ impl Column {
             for (_, r) in &mut layout.swatches {
                 *r = turn(*r);
             }
-            if let Some((slot, icon)) = &mut layout.grip {
+            if let Some((slot, icon)) = &mut layout.zoom {
                 (*slot, *icon) = (turn(*slot), turn(*icon));
             }
             for r in &mut layout.cameras {
@@ -4404,11 +4460,12 @@ impl Column {
     // -- papers --------------------------------------------------------------
 
     /// A note's margin: its title turned, and the crease. A sheet's
-    /// title may take the whole margin above the grip, so as the sheet
-    /// comes down from its header the title comes down with it, and it is
-    /// cut in the same place revealed and open.
+    /// title may take the whole margin above its foot (the zoom button),
+    /// so as the sheet comes down from its header the title comes down
+    /// with it, and it is cut in the same place revealed, open and zoomed.
     fn margin(&self, card: &Card, role: Role) -> Option<paper::Margin> {
-        let sheet = self.sheet(card);
+        // Its title is as long zoomed as not, so the sheets match.
+        let sheet = self.style.sheet();
         if card.key == drawer::KEY {
             return Some(self.drawer_margin(role, sheet));
         }
@@ -4426,7 +4483,7 @@ impl Column {
                 style: self.style.small(ink),
                 spacing: LABEL_SPACING,
                 top: LABEL_PAD as i32,
-                len: label_len(role, sheet.h, m.header_length, true),
+                len: label_len(role, sheet.h, m.header_length, self.foot()),
             }),
         })
     }
@@ -4449,8 +4506,7 @@ impl Column {
             shadow: None,
             scale: self.scale,
             content: None,
-            foot: 0,
-            fold: 0,
+            light: 0,
         };
         match role {
             Role::Marker => base,
@@ -4466,72 +4522,82 @@ impl Column {
                 },
                 ..base
             },
-            Role::Sheet => {
-                let note = self.notes.get(&card.key);
-                let open = self.deck.open() == Some(card.key.as_str());
-                let sheet = self.sheet(card);
-                let footer = note.is_some_and(|n| {
-                    n.pin != Pin::Locked || !n.files.is_empty() || n.due.is_some()
-                });
-                let drawer = card.key == drawer::KEY;
-                let bar = if drawer {
-                    0.0
-                } else if open || footer {
-                    self.style.file_bar
-                } else {
-                    0.0
-                };
-                let content = note
-                    .filter(|_| !open && !self.showing_files(&card.key))
-                    .map(|n| {
-                        let clip = sheet.h - PAD_Y - bar.max(PAD_Y);
-                        let line = text::line_height(self.style.font_size) as f64;
-                        let x = match self.style.edge {
-                            Edge::Right => m.header + PAD_X,
-                            Edge::Left => BEHIND + PAD_X,
-                        };
-                        paper::Content {
-                            doc: Doc {
-                                blocks: n.content.blocks.clone(),
-                                style: self.style.doc_style(n.text),
-                                width: self.style.content_w(sheet.w) as i32,
-                                max_height: (clip + 2.0 * line) as i32,
-                                scale: self.scale,
-                            },
-                            x: x as i32,
-                            y: PAD_Y as i32,
-                            clip: Some(clip as i32),
-                        }
-                    });
-                let (foot, fold) = fold_of(&card.key, open);
-                Paper {
-                    w: (sheet.w + BEHIND).round() as i32,
-                    h: sheet.h.round() as i32,
-                    tilt: if open { 0.0 } else { card.look.tilt },
-                    sliver: false,
-                    radius: SHEET_RADIUS,
-                    margin: self.margin(card, Role::Sheet),
-                    bar: bar as i32,
-                    shadow: self.style.lifted,
-                    content,
-                    foot,
-                    fold,
-                    ..base
-                }
-            }
+            Role::Sheet => self.sheet_paper(card, self.sheet(card)),
         }
+    }
+
+    /// The paper of `card`'s sheet, `sheet` large.
+    fn sheet_paper(&self, card: &Card, sheet: Size) -> Paper {
+        let m = &self.style.metrics;
+        let note = self.notes.get(&card.key);
+        let open = self.deck.open() == Some(card.key.as_str());
+        let footer =
+            note.is_some_and(|n| n.pin != Pin::Locked || !n.files.is_empty() || n.due.is_some());
+        let drawer = card.key == drawer::KEY;
+        let bar = if drawer {
+            0.0
+        } else if open || footer {
+            self.style.file_bar
+        } else {
+            0.0
+        };
+        let content = note
+            .filter(|_| !open && !self.showing_files(&card.key))
+            .map(|n| {
+                let clip = sheet.h - PAD_Y - bar.max(PAD_Y);
+                let line = text::line_height(self.style.font_size) as f64;
+                let x = match self.style.edge {
+                    Edge::Right => m.header + PAD_X,
+                    Edge::Left => BEHIND + PAD_X,
+                };
+                paper::Content {
+                    doc: Doc {
+                        blocks: n.content.blocks.clone(),
+                        style: self.style.doc_style(n.text),
+                        width: self.style.content_w(sheet.w) as i32,
+                        max_height: (clip + 2.0 * line) as i32,
+                        scale: self.scale,
+                    },
+                    x: x as i32,
+                    y: PAD_Y as i32,
+                    clip: Some(clip as i32),
+                }
+            });
+        Paper {
+            w: (sheet.w + BEHIND).round() as i32,
+            h: sheet.h.round() as i32,
+            tilt: if open { 0.0 } else { card.look.tilt },
+            sliver: false,
+            radius: SHEET_RADIUS,
+            margin: self.margin(card, Role::Sheet),
+            bar: bar as i32,
+            shadow: self.style.lifted,
+            content,
+            // The light ends above the foot, as far down a zoomed sheet
+            // as a sheet, so their tops and feet are the same paper.
+            light: match drawer {
+                true => 0,
+                false => (m.sheet_height - self.foot()).round().max(1.0) as i32,
+            },
+            ..self.paper(card, Role::Marker)
+        }
+    }
+
+    /// How high a note's foot is: the zoom button's slot, and the bar.
+    /// The title, the crease and the light end above it.
+    fn foot(&self) -> f64 {
+        FOOT_SLOT.max(self.style.file_bar)
     }
 
     // -- the scene ---------------------------------------------------------
 
     fn place_all(&mut self) {
+        self.start_zoom();
         self.attached.clear();
         let surface = self.surface_rect();
         let scale = self.scale as f64;
         let cards: Vec<Card> = self.deck.cards().to_vec();
         self.slots.retain(|s| cards.iter().any(|c| c.key == s.key));
-        // The open sheet's paper, color and alpha, for its folded part.
-        let mut fold = None;
         for card in &cards {
             if !self.slots.iter().any(|s| s.key == card.key) {
                 let (g, parent) = (&self.g, self.layer.wl_surface());
@@ -4564,6 +4630,14 @@ impl Column {
                 let sheet = self.paper(card, Role::Sheet);
                 self.papers.borrow_mut().get(&sheet);
             }
+            // And the open note's zoomed paper, for the zoom button.
+            if self.deck.open() == Some(card.key.as_str())
+                && card.key != drawer::KEY
+                && self.deck.zooming().is_none()
+            {
+                let zoomed = self.sheet_paper(card, self.zoom_sheet());
+                self.papers.borrow_mut().get(&zoomed);
+            }
             let reach = self.reach();
             let width = self.width as f64;
             let edge = self.style.edge;
@@ -4594,7 +4668,6 @@ impl Column {
             // there are the ones faded into. (A lifted header differs from
             // a header only by its shadow.)
             let m = &self.style.metrics;
-            let sheet = self.sheet(card);
             let lifted = self.style.lifted != self.style.shadow && p.shadow == self.style.lifted;
             let shown_role = match () {
                 _ if p.sliver => Role::Marker,
@@ -4603,20 +4676,19 @@ impl Column {
                 _ => Role::Header,
             };
             let (lower, from, to) = match shown_role {
-                Role::Sheet => (Role::Lifted, m.header + LIFT + 0.5, sheet.w),
+                Role::Sheet => (Role::Lifted, m.header + LIFT + 0.5, m.sheet_width),
                 Role::Lifted => (Role::Header, m.header + 0.5, m.header + LIFT),
                 _ => (Role::Marker, m.marker_width + 0.5, m.header),
             };
             let fading = shown_role != Role::Marker && !crumpling && to > from;
-            // The open sheet, straight, is shown as pieces of its paper:
-            // its top and its foot (the flap between them comes with
-            // unfolding), with its folded part on a strip of its own.
-            let pieces = self.deck.open() == Some(card.key.as_str())
-                && !crumpling
-                && shown_role == Role::Sheet
-                && p.foot > 0
-                && p.fold == 0;
-            let paper_color = p.color;
+            // A zoomed sheet's paper (larger than a sheet) is shown as two
+            // pieces: its top, as long as the card less the foot, and its
+            // foot below that, so it grows and shrinks with the card.
+            let pieces = !crumpling && shown_role == Role::Sheet && ph > m.sheet_height.round();
+            let len = match pieces {
+                true => card.len.value.clamp(m.sheet_height, ph),
+                false => ph,
+            };
             let fade = match fading {
                 true => ((card.out.value - from) / ((to - from) * PAPER_FADE)).clamp(0.0, 1.0),
                 false => 1.0,
@@ -4649,10 +4721,11 @@ impl Column {
             };
             let top = Self::top(card);
             let paper = match edge {
-                Edge::Right => Rect::new(width - o, top, pw, ph),
-                Edge::Left => Rect::new(o - pw, top, pw, ph),
+                Edge::Right => Rect::new(width - o, top, pw, len),
+                Edge::Left => Rect::new(o - pw, top, pw, len),
             };
-            let hit = self.hit_rect(card, top, ph).filter(|_| card.present());
+            let hit = self.hit_rect(card, top, len).filter(|_| card.present());
+            let foot = self.foot();
             let slot = &mut self.slots[i];
             slot.paper = paper;
             slot.hit = hit;
@@ -4683,11 +4756,11 @@ impl Column {
             match placed {
                 Some((rect, src)) if card.presence.value > 0.0 && alpha > 0.0 => {
                     if pieces {
-                        let [top, foot] = split(image, size, paper.y + ph - FOOT_SLOT);
+                        let cut = paper.y + len - foot;
+                        let [top, foot] = zoom_pieces(image, size, cut, ph - len);
                         let buffer = &sheet.shape.buffer;
                         show_part(&mut slot.sub, buffer, top, size, surface, alpha);
                         show_part(&mut slot.foot, buffer, foot, size, surface, alpha);
-                        fold = Some((paper, paper_color, alpha));
                     } else {
                         slot.sub.show(&sheet.shape.buffer);
                         slot.sub.crop(src);
@@ -4713,7 +4786,6 @@ impl Column {
             }
         }
 
-        self.place_fold(fold);
         self.place_plus();
         self.place_row();
         self.place_backdrops();
@@ -4727,7 +4799,7 @@ impl Column {
                 self.kick();
             }
             self.update_bar_hover(x, y);
-            Grip::follow(&mut self.grip, grip_key(&on), Instant::now());
+            ZoomButton::follow(&mut self.zoom_button, zoom_key(&on), Instant::now());
             if self.drawer.is_some() {
                 self.update_drawer_hover(x, y);
             }
@@ -4823,65 +4895,6 @@ impl Column {
                 }
             }
             self.attached.push(buffer.clone());
-        }
-    }
-
-    /// The open sheet's folded part (`plan`: its paper, color and alpha),
-    /// under it: `FOLD_EDGE` of it shows, and `FOLD_LOOSE`, lighter, with
-    /// the pointer on the grip.
-    fn place_fold(&mut self, plan: Option<(Rect, u32, f64)>) {
-        let loosened = matches!(
-            &self.bar_hover,
-            Some((k, BarHit::Unfold)) if self.deck.open() == Some(k.as_str())
-        );
-        let plan = plan.filter(|(_, _, alpha)| *alpha > 0.0);
-        self.loose
-            .retarget(if loosened && plan.is_some() { 1.0 } else { 0.0 });
-        let Some((paper, color, alpha)) = plan else {
-            self.fold.clear();
-            self.fold_light.clear();
-            return;
-        };
-        let loose = self.loose.value.clamp(0.0, 1.0);
-        // Whole pixels: subsurfaces are placed on them.
-        let shown = lerp(FOLD_EDGE, FOLD_LOOSE, loose).round();
-        let rect = fold_rect(paper, shown);
-        let w = rect.w.round().max(1.0) as i32;
-        let key = (color, w, self.scale);
-        if self.fold_shown.as_ref().is_none_or(|(k, _)| *k != key) {
-            let image = paper::fold_edge(color, w, FOLD_LOOSE as i32, self.scale);
-            match shm_buffer(&self.g, &image, &self.qh) {
-                Ok(buffer) => {
-                    let old = self.fold_shown.replace((key, buffer));
-                    self.stale.extend(old.map(|(_, b)| b));
-                }
-                Err(e) => warn!("fold buffer: {e}"),
-            }
-        }
-        let surface = self.surface_rect();
-        let Some((_, buffer)) = &self.fold_shown else {
-            self.fold.clear();
-            self.fold_light.clear();
-            return;
-        };
-        // Its top `shown` rows: the hairline under the sheet, and the
-        // folded part below it.
-        let s = self.scale as f64;
-        let size = (w as f64 * s, FOLD_LOOSE * s);
-        let rect = Rect::new(rect.x, rect.y, w as f64, shown);
-        let part = (rect, [0.0, 0.0, size.0, shown * s]);
-        if !show_part(&mut self.fold, buffer, part, size, surface, alpha) {
-            self.fold_light.clear();
-            return;
-        }
-        self.attached.push(buffer.clone());
-        let light = FOLD_LIGHTEN * loose * alpha;
-        match intersect(rect, surface) {
-            Some(r) if light > 0.0 => {
-                self.fold_light.crop(None);
-                self.fold_light.present(Some(&self.white), r, light);
-            }
-            _ => self.fold_light.clear(),
         }
     }
 
@@ -5214,14 +5227,18 @@ impl Column {
     }
 
     /// How much the open note's parts on top of its paper show: once its
-    /// straight sheet is shown, as it comes out.
+    /// straight sheet is shown (zoomed or not), as it comes out.
     fn open_alpha(&self, key: &str) -> f64 {
         let Some(card) = self.deck.cards().iter().find(|c| c.key == key) else {
             return 0.0;
         };
         let straight = (self.slots.iter().find(|s| s.key == key))
             .and_then(|s| s.shown.as_ref())
-            .is_some_and(|(p, _)| *p == self.paper(card, Role::Sheet));
+            .is_some_and(|(p, _)| {
+                *p == self.paper(card, Role::Sheet)
+                    || *p == self.sheet_paper(card, self.style.sheet())
+                    || *p == self.sheet_paper(card, self.zoom_sheet())
+            });
         if !straight {
             return 0.0;
         }
@@ -5229,11 +5246,11 @@ impl Column {
         t * t * card.presence.value.clamp(0.0, 1.0)
     }
 
-    /// How far `card` is out from its header to its sheet, 0 to 1.
+    /// How far `card` is out from its header to its sheet, 0 to 1 (a
+    /// zoomed one is all the way out).
     fn out_t(&self, card: &Card) -> f64 {
-        let header = self.style.metrics.header;
-        let w = self.sheet(card).w;
-        ((card.out.value - header) / (w - header)).clamp(0.0, 1.0)
+        let m = &self.style.metrics;
+        ((card.out.value - m.header) / (m.sheet_width - m.header)).clamp(0.0, 1.0)
     }
 
     /// The open note's text, notice and bar.
@@ -5505,15 +5522,19 @@ impl Column {
             let icon = self.archive_icon();
             plan.archive = Some((self.icon_buffer(&icon, tint), rect, a));
         }
-        // The grip, in the margin's ink, while the pointer is on the sheet.
-        let grip = self.grip.as_ref().filter(|g| g.key == key);
-        let grip_alpha = grip.map_or(0.0, |g| g.alpha(Instant::now()));
-        if let Some((_, rect)) = layout.grip
-            && grip_alpha > 0.0
+        // The zoom button, in the margin's ink, while the pointer is on
+        // the sheet.
+        let button = self.zoom_button.as_ref().filter(|g| g.key == key);
+        let button_alpha = button.map_or(0.0, |g| g.alpha(Instant::now()));
+        if let Some((_, rect)) = layout.zoom
+            && button_alpha > 0.0
         {
-            let lit = hover == Some(BarHit::Unfold);
-            let icon = self.named(&["builtin:unfold"]);
-            let a = grip_alpha * if lit { 1.0 } else { 0.7 };
+            let lit = hover == Some(BarHit::Zoom);
+            let icon = self.named(&[match self.zoomed(key) {
+                true => "builtin:zoom-out",
+                false => "builtin:zoom-in",
+            }]);
+            let a = button_alpha * if lit { 1.0 } else { 0.7 };
             plan.icons
                 .push((self.icon_buffer(&icon, Some(margin_ink)), rect, a));
         }
@@ -5547,6 +5568,10 @@ impl Column {
             let text = shelf::details(&bar::name(&f.path), size, mtime, &Local);
             (text, !exists)
         });
+        let zoom_label = match self.zoomed(key) {
+            true => UNZOOM_LABEL,
+            false => ZOOM_LABEL,
+        };
         let name = match hover {
             _ if details.is_some() => details,
             Some(BarHit::File(i)) => files.get(i).map(|f| (bar::name(&f.path), !f.path.exists())),
@@ -5593,7 +5618,7 @@ impl Column {
             )),
             Some(BarHit::Archive) => Some((ARCHIVE_LABEL.to_string(), false)),
             Some(BarHit::Screenshot) => Some(("Add a screenshot".into(), false)),
-            Some(BarHit::Unfold) => Some((UNFOLD_LABEL.into(), false)),
+            Some(BarHit::Zoom) => Some((zoom_label.into(), false)),
             Some(BarHit::Pin) => Some((pin_label(&pin), false)),
             _ => None,
         };
@@ -5681,14 +5706,8 @@ impl Column {
         let mut order: Vec<&Sub> = self.backdrops.iter().flatten().collect();
         order.push(&self.plus);
         for card in self.deck.paint_order() {
-            let open = self.deck.open() == Some(card.key.as_str());
             if let Some(slot) = self.slots.iter().find(|s| s.key == card.key) {
-                order.push(&slot.under);
-                // The open sheet's folded part, under it.
-                if open {
-                    order.extend([&self.fold, &self.fold_light]);
-                }
-                order.extend([&slot.sub, &slot.foot]);
+                order.extend([&slot.under, &slot.sub, &slot.foot]);
             }
             if self.deck.open() == Some(card.key.as_str()) {
                 // The pictures, under the text.
@@ -5991,6 +6010,17 @@ fn split(image: Rect, size: (f64, f64), y: f64) -> [(Rect, [f64; 4]); 2] {
     ]
 }
 
+/// A zoomed paper's `image` (a buffer `size` pixels) shown shorter by
+/// `drop`: its top down to `cut`, and its foot (what is below `cut +
+/// drop`) moved up under it, each with the part of the buffer it shows.
+fn zoom_pieces(image: Rect, size: (f64, f64), cut: f64, drop: f64) -> [(Rect, [f64; 4]); 2] {
+    let drop = drop.max(0.0);
+    let [top, _] = split(image, size, cut);
+    let [_, (foot, src)] = split(image, size, cut + drop);
+    let moved = Rect::new(foot.x, foot.y - drop, foot.w, foot.h);
+    [top, (moved, src)]
+}
+
 /// Show the part `src` of `buffer` (`size` pixels) at `rect`, cut to
 /// `bounds`, with `alpha`; or nothing, if none of it is in them. Returns
 /// whether it shows.
@@ -6035,9 +6065,9 @@ fn remove_rect(icon: Rect) -> Rect {
     Rect::new(icon.right() - size, icon.y, size, size)
 }
 
-/// The note whose grip shows with the pointer on `on`: the sheet's it is
-/// on (a drawer has none).
-fn grip_key(on: &On) -> Option<&str> {
+/// The note whose zoom button shows with the pointer on `on`: the
+/// sheet's it is on (a drawer has none).
+fn zoom_key(on: &On) -> Option<&str> {
     match on {
         On::Sheet(k) if k != drawer::KEY => Some(k),
         _ => None,
@@ -6053,45 +6083,25 @@ fn margin_of(face: Rect, header: f64, edge: Edge) -> Rect {
     }
 }
 
-/// The grip's slot: the bottom of the `margin`, where it is hit.
-fn grip_slot(margin: Rect) -> Rect {
+/// The zoom button's slot: the bottom of the `margin`, where it is hit.
+fn zoom_slot(margin: Rect) -> Rect {
     let h = FOOT_SLOT.min(margin.h);
     Rect::new(margin.x, margin.bottom() - h, margin.w, h)
 }
 
-/// The grip's icon, centered in its slot.
-fn grip_icon(slot: Rect) -> Rect {
+/// The zoom button's icon, centered in its slot.
+fn zoom_icon(slot: Rect) -> Rect {
     let (cx, cy) = slot.center();
     let size = ICON.min(slot.w).min(slot.h);
     Rect::new(cx - size / 2.0, cy - size / 2.0, size, size)
 }
 
-/// Where the folded part shows under a straight sheet whose paper is
-/// at `paper` (reaching behind the edge): inset by the corner radius at
-/// both ends, `shown` below the paper's bottom.
-fn fold_rect(paper: Rect, shown: f64) -> Rect {
-    let w = (paper.w - 2.0 * SHEET_RADIUS).max(0.0);
-    Rect::new(paper.x + SHEET_RADIUS, paper.bottom(), w, shown)
-}
-
-/// A sheet's foot and how much of its folded part its paper shows, of
-/// the note `key`: none on drawers (they don't fold), and an open
-/// sheet's folded part is a strip of its own (`fold_rect`), so that it
-/// loosens.
-fn fold_of(key: &str, open: bool) -> (i32, i32) {
-    match (key == drawer::KEY, open) {
-        (true, _) => (0, 0),
-        (false, true) => (FOOT_SLOT as i32, 0),
-        (false, false) => (FOOT_SLOT as i32, FOLD_EDGE as i32),
-    }
-}
-
 /// How long a margin's label may be, in `role`, of a sheet `sheet_h`
-/// high (or a header `header_length` long). A sheet with a grip keeps
-/// the foot free for it.
-fn label_len(role: Role, sheet_h: f64, header_length: f64, grip: bool) -> i32 {
-    let len = match (role, grip) {
-        (Role::Sheet, true) => sheet_h - LABEL_PAD - FOOT_SLOT,
+/// high (or a header `header_length` long). A note's sheet keeps its
+/// `foot` free (for the zoom button); 0 for none.
+fn label_len(role: Role, sheet_h: f64, header_length: f64, foot: f64) -> i32 {
+    let len = match (role, foot > 0.0) {
+        (Role::Sheet, true) => sheet_h - LABEL_PAD - foot,
         (Role::Sheet, false) => sheet_h - 2.0 * LABEL_PAD,
         _ => header_length * 0.7 - 2.0 * LABEL_PAD,
     };
@@ -6186,7 +6196,6 @@ impl Drop for Column {
         }
         self.viewport.destroy();
         self.transparent.destroy();
-        self.white.destroy();
     }
 }
 
@@ -6245,15 +6254,15 @@ mod tests {
     }
 
     #[test]
-    fn the_grip_is_at_the_bottom_of_the_margin() {
+    fn the_zoom_button_is_at_the_bottom_of_the_margin() {
         let header = 28.0;
         for (edge, x) in [(Edge::Right, 100.0), (Edge::Left, 272.0)] {
             let margin = margin_of(face(edge), header, edge);
             assert_eq!(margin, Rect::new(x, 50.0, header, 220.0), "{edge:?}");
-            let slot = grip_slot(margin);
+            let slot = zoom_slot(margin);
             // The whole width of the margin, in line with the bar.
             assert_eq!(slot, Rect::new(x, 270.0 - FOOT_SLOT, header, FOOT_SLOT));
-            let icon = grip_icon(slot);
+            let icon = zoom_icon(slot);
             assert_eq!((icon.w, icon.h), (ICON, ICON));
             assert_eq!(icon.center(), slot.center());
             // Not on the body.
@@ -6267,51 +6276,13 @@ mod tests {
     }
 
     #[test]
-    fn the_folded_part_is_inset_under_the_paper() {
-        for edge in [Edge::Right, Edge::Left] {
-            // The paper reaches behind the edge.
-            let f = face(edge);
-            let paper = match edge {
-                Edge::Right => Rect::new(f.x, f.y, f.w + BEHIND, f.h),
-                Edge::Left => Rect::new(f.x - BEHIND, f.y, f.w + BEHIND, f.h),
-            };
-            let r = fold_rect(paper, FOLD_EDGE);
-            assert_eq!(r.y, paper.bottom());
-            assert_eq!(r.h, FOLD_EDGE);
-            assert_eq!(r.x, paper.x + SHEET_RADIUS, "{edge:?}");
-            assert_eq!(r.right(), paper.right() - SHEET_RADIUS, "{edge:?}");
-            // Inset on the side that comes out; behind the edge on the
-            // other.
-            match edge {
-                Edge::Right => assert!(r.x > f.x && r.right() > 400.0),
-                Edge::Left => assert!(r.right() < f.right() && r.x < 0.0),
-            }
-            assert_eq!(fold_rect(paper, FOLD_LOOSE).h, FOLD_LOOSE);
-        }
-    }
-
-    #[test]
-    fn no_fold_on_drawers() {
-        assert_eq!(fold_of(drawer::KEY, false), (0, 0));
-        assert_eq!(fold_of(drawer::KEY, true), (0, 0));
-        // A revealed sheet's folded part is drawn into its paper; an open
-        // one's is a strip of its own.
-        let foot = FOOT_SLOT as i32;
-        assert_eq!(fold_of("a.md", false), (foot, FOLD_EDGE as i32));
-        assert_eq!(fold_of("a.md", true), (foot, 0));
-    }
-
-    #[test]
-    fn labels_end_above_the_grip() {
-        let len = label_len(Role::Sheet, 220.0, 100.0, true);
+    fn labels_end_above_the_foot() {
+        let len = label_len(Role::Sheet, 220.0, 100.0, FOOT_SLOT);
         assert_eq!(len as f64, 220.0 - LABEL_PAD - FOOT_SLOT);
-        // The same however the sheet is out (a revealed or an open sheet
-        // take their margin's label from its role and size alone).
-        assert_eq!(len, label_len(Role::Sheet, 220.0, 100.0, true));
-        // A drawer has no grip; headers are as they were.
-        assert_eq!(label_len(Role::Sheet, 220.0, 100.0, false), 204);
-        assert_eq!(label_len(Role::Header, 220.0, 100.0, true), 54);
-        assert_eq!(label_len(Role::Lifted, 220.0, 100.0, false), 54);
+        // A drawer has no zoom button; headers are as they were.
+        assert_eq!(label_len(Role::Sheet, 220.0, 100.0, 0.0), 204);
+        assert_eq!(label_len(Role::Header, 220.0, 100.0, FOOT_SLOT), 54);
+        assert_eq!(label_len(Role::Lifted, 220.0, 100.0, 0.0), 54);
     }
 
     #[test]
@@ -6328,29 +6299,51 @@ mod tests {
     }
 
     #[test]
-    fn the_grip_fades_in_and_out() {
+    fn a_zooming_paper_is_its_top_and_its_foot() {
+        // A zoomed paper 100 long at 2x, shown 60 long: its top 40 and
+        // its foot's 20 under that.
+        let image = Rect::new(10.0, 20.0, 50.0, 100.0);
+        let [(top, ts), (foot, fs)] = zoom_pieces(image, (100.0, 200.0), 60.0, 40.0);
+        assert_eq!(top, Rect::new(10.0, 20.0, 50.0, 40.0));
+        assert_eq!(ts, [0.0, 0.0, 100.0, 80.0]);
+        assert_eq!(foot, Rect::new(10.0, 60.0, 50.0, 20.0));
+        assert_eq!(fs, [0.0, 160.0, 100.0, 40.0]);
+        // They meet, and add up to what shows.
+        assert_eq!(top.bottom(), foot.y);
+        assert_eq!(foot.bottom() - top.y, 60.0);
+        // At its whole length, the paper as it is.
+        let [(top, _), (foot, fs)] = zoom_pieces(image, (100.0, 200.0), 100.0, 0.0);
+        assert_eq!((top.h + foot.h, foot.y, fs[1]), (100.0, 100.0, 160.0));
+    }
+
+    #[test]
+    fn the_zoom_button_fades_in_and_out() {
         let t0 = Instant::now();
-        let mut grip = None;
-        assert!(!Grip::follow(&mut grip, None, t0));
-        assert!(Grip::follow(&mut grip, Some("a"), t0));
-        let g = grip.clone().unwrap();
+        let mut button = None;
+        assert!(!ZoomButton::follow(&mut button, None, t0));
+        assert!(ZoomButton::follow(&mut button, Some("a"), t0));
+        let g = button.clone().unwrap();
         assert_eq!(g.alpha(t0), 0.0);
-        assert_eq!(g.alpha(t0 + GRIP_FADE / 2), 0.5);
-        assert_eq!(g.alpha(t0 + GRIP_FADE), 1.0);
+        assert_eq!(g.alpha(t0 + ZOOM_FADE / 2), 0.5);
+        assert_eq!(g.alpha(t0 + ZOOM_FADE), 1.0);
         // Still on it: nothing changes.
-        assert!(!Grip::follow(&mut grip, Some("a"), t0 + GRIP_FADE / 2));
+        assert!(!ZoomButton::follow(
+            &mut button,
+            Some("a"),
+            t0 + ZOOM_FADE / 2
+        ));
         // Off it halfway: out from where it was.
-        let t1 = t0 + GRIP_FADE / 2;
-        assert!(Grip::follow(&mut grip, None, t1));
-        let g = grip.clone().unwrap();
+        let t1 = t0 + ZOOM_FADE / 2;
+        assert!(ZoomButton::follow(&mut button, None, t1));
+        let g = button.clone().unwrap();
         assert_eq!(g.alpha(t1), 0.5);
-        assert_eq!(g.alpha(t1 + GRIP_FADE), 0.0);
+        assert_eq!(g.alpha(t1 + ZOOM_FADE), 0.0);
         // Onto another sheet: its own, from nothing.
-        assert!(Grip::follow(&mut grip, Some("b"), t1));
-        assert_eq!(grip.as_ref().unwrap().key, "b");
-        assert_eq!(grip.as_ref().unwrap().alpha(t1), 0.0);
-        assert_eq!(grip_key(&On::Sheet(drawer::KEY.into())), None);
-        assert_eq!(grip_key(&On::Sheet("b".into())), Some("b"));
-        assert_eq!(grip_key(&On::Margin("b".into())), None);
+        assert!(ZoomButton::follow(&mut button, Some("b"), t1));
+        assert_eq!(button.as_ref().unwrap().key, "b");
+        assert_eq!(button.as_ref().unwrap().alpha(t1), 0.0);
+        assert_eq!(zoom_key(&On::Sheet(drawer::KEY.into())), None);
+        assert_eq!(zoom_key(&On::Sheet("b".into())), Some("b"));
+        assert_eq!(zoom_key(&On::Margin("b".into())), None);
     }
 }
