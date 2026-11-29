@@ -415,6 +415,7 @@ pub struct Shown {
     pub text: u32,
     /// The stash's existing files, oldest first.
     pub files: Vec<FileLink>,
+    pub stash_undo: Option<bar::StashUndo>,
     /// The files of its image blocks.
     pub images: Vec<FileLink>,
     /// Its folder, which relative paths in it are from.
@@ -437,6 +438,7 @@ struct NoteView {
     content: Rc<Content>,
     text: u32,
     files: Vec<FileLink>,
+    stash_undo: Option<bar::StashUndo>,
     images: Vec<FileLink>,
     dir: PathBuf,
     pin: Pin,
@@ -477,6 +479,9 @@ pub enum Act {
     KeepAt(String, Group, Vec<String>, usize),
     /// Open this file.
     File(PathBuf),
+    /// Remove the selected paths, or the whole stash after Select All.
+    RemoveFiles(String, Option<Vec<PathBuf>>),
+    UndoFiles(String, u64),
     /// Pin this note to the context's app (or, with true, its window).
     Pin(String, bool),
     /// Unpin it from the context's window.
@@ -561,6 +566,8 @@ struct Sized {
 enum BarHit {
     /// The n-th file's icon.
     File(usize),
+    RemoveFile(usize),
+    UndoFiles,
     /// The shelf button (the back button, on the shelf).
     Shelf,
     Color,
@@ -594,6 +601,7 @@ struct BarLayout {
     cameras: Vec<Rect>,
     /// The zoom button: its slot (where it is hit) and its icon.
     zoom: Option<(Rect, Rect)>,
+    stash_undo: Option<Rect>,
     hit_pad: f64,
     /// Where names go: from `name_x`, up to `name_end`, centered on
     /// `mid`.
@@ -630,6 +638,12 @@ impl ShelfView {
             cursor: None,
         }
     }
+}
+
+struct FileSelection {
+    key: String,
+    paths: HashSet<PathBuf>,
+    all: bool,
 }
 
 /// The zoom button of the sheet the pointer is on (or was): it fades in
@@ -908,7 +922,7 @@ pub struct Column {
     lines: Vec<(LineKey, Option<Sized>)>,
     /// What the bars hover.
     bar_hover: Option<(String, BarHit)>,
-    selected_files: Option<(String, HashSet<PathBuf>)>,
+    selected_files: Option<FileSelection>,
     file_press: Option<FilePress>,
     dragged_file_note: Option<String>,
     trash: bar::Trash,
@@ -1428,6 +1442,7 @@ impl Column {
                     content: n.content.clone(),
                     text: n.text,
                     files: n.files.clone(),
+                    stash_undo: n.stash_undo,
                     images: n.images.clone(),
                     dir: n.dir.clone(),
                     pin: n.pin.clone(),
@@ -1463,15 +1478,24 @@ impl Column {
                 .ne(old.iter().map(|f| &f.path))
             {
                 view.cursor = None;
+                // These hits index the old stash. Don't let a new item
+                // inherit a visible remove target after files shift.
+                if self.bar_hover.as_ref().is_some_and(|(key, hit)| {
+                    *key == view.key && matches!(hit, BarHit::File(_) | BarHit::RemoveFile(_))
+                }) {
+                    self.bar_hover = None;
+                }
+                self.lifted = self.lifted.take().filter(|(key, ..)| *key != view.key);
+                self.settling = self.settling.take().filter(|(key, ..)| *key != view.key);
             }
         }
-        if let Some((key, set)) = &mut self.selected_files {
-            set.retain(|path| {
+        if let Some(selection) = &mut self.selected_files {
+            selection.paths.retain(|path| {
                 self.notes
-                    .get(key)
+                    .get(&selection.key)
                     .is_some_and(|n| n.files.iter().any(|f| &f.path == path))
             });
-            if set.is_empty() {
+            if selection.paths.is_empty() {
                 self.selected_files = None;
             }
         }
@@ -2072,10 +2096,10 @@ impl Column {
             return;
         };
         let paths: Vec<_> = match &self.selected_files {
-            Some((key, set)) if *key == p.key && set.contains(&p.path) => note
+            Some(s) if s.key == p.key && s.paths.contains(&p.path) => note
                 .files
                 .iter()
-                .filter(|f| set.contains(&f.path) && f.path.exists())
+                .filter(|f| s.paths.contains(&f.path) && f.path.exists())
                 .map(|f| f.path.clone())
                 .collect(),
             _ if p.path.exists() => vec![p.path.clone()],
@@ -2116,12 +2140,17 @@ impl Column {
         }
         let act = if p.ctrl {
             if p.path.exists() {
-                if !self.selected_files.as_ref().is_some_and(|(k, _)| *k == key) {
-                    self.selected_files = Some((key, HashSet::new()));
+                if !self.selected_files.as_ref().is_some_and(|s| s.key == key) {
+                    self.selected_files = Some(FileSelection {
+                        key,
+                        paths: HashSet::new(),
+                        all: false,
+                    });
                 }
-                let (_, set) = self.selected_files.as_mut().unwrap();
-                if !set.remove(&p.path) {
-                    set.insert(p.path);
+                let selection = self.selected_files.as_mut().unwrap();
+                selection.all = false;
+                if !selection.paths.remove(&p.path) {
+                    selection.paths.insert(p.path);
                 }
             }
             None
@@ -2262,8 +2291,10 @@ impl Column {
             self.kick();
         }
         let hit = self.bar_hover.clone();
-        if !matches!(hit, Some((_, BarHit::File(_) | BarHit::Shelf)))
-            && self.selected_files.take().is_some()
+        if !matches!(
+            hit,
+            Some((_, BarHit::File(_) | BarHit::RemoveFile(_) | BarHit::Shelf))
+        ) && self.selected_files.take().is_some()
         {
             self.kick();
         }
@@ -2275,7 +2306,9 @@ impl Column {
             self.palette_since = None;
             self.due_since = None;
             self.kick();
-            return Vec::new();
+            if !matches!(hit, Some((_, BarHit::UndoFiles))) {
+                return Vec::new();
+            }
         }
         let open = self.deck.open().map(String::from);
         let mut acts = Vec::new();
@@ -2479,10 +2512,16 @@ impl Column {
         let note = self.notes.get(key)?;
         match hit {
             BarHit::File(_) => None,
+            BarHit::RemoveFile(i) => {
+                let path = note.files.get(i)?.path.clone();
+                Some(Act::RemoveFiles(key.into(), Some(vec![path])))
+            }
+            BarHit::UndoFiles => Some(Act::UndoFiles(key.into(), note.stash_undo?.id)),
             BarHit::Zoom => Some(Act::Zoom(key.to_string())),
             BarHit::Shelf => {
                 let i = self.view_index(key);
                 self.all_files[i] = (!self.showing_files(key)).then(|| ShelfView::new(key));
+                self.selected_files = None;
                 self.lifted = None;
                 self.settling = None;
                 self.kick();
@@ -2562,7 +2601,9 @@ impl Column {
         }
         // A shelf item rises under the pointer, the one left settles.
         let item = |h: &Option<(String, BarHit)>| match h {
-            Some((k, BarHit::File(i))) if self.showing_files(k) => Some((k.clone(), *i)),
+            Some((k, BarHit::File(i) | BarHit::RemoveFile(i))) if self.showing_files(k) => {
+                Some((k.clone(), *i))
+            }
             _ => None,
         };
         let (old, new) = (item(&self.bar_hover), item(&next));
@@ -2619,10 +2660,10 @@ impl Column {
             .iter_mut()
             .zip([self.deck.open(), self.deck.revealed()])
         {
-            if view.as_ref().is_some_and(|v| {
-                Some(v.key.as_str()) != key
-                    || self.notes.get(&v.key).is_none_or(|n| n.files.is_empty())
-            }) {
+            if view
+                .as_ref()
+                .is_some_and(|v| Some(v.key.as_str()) != key || !self.notes.contains_key(&v.key))
+            {
                 *view = None;
             }
         }
@@ -2680,16 +2721,43 @@ impl Column {
     /// rest then has it: Escape goes back to the text).
     fn shelf_key(&mut self, key: &str, event: &KeyEvent, mods: &Modifiers) -> Option<Vec<Act>> {
         let shelf = self.shelf_layout(key)?;
-        let files = self.notes.get(key)?.files.clone();
+        let note = self.notes.get(key)?;
+        let locked = note.pin == Pin::Locked;
+        let files = &note.files;
         let count = files.len();
         let now = Instant::now();
         let view = self.all_files[0].as_mut()?;
         let step = match event.keysym {
             Keysym::a | Keysym::A if mods.ctrl => {
-                let all = files.iter().map(|f| f.path.clone()).collect();
-                self.selected_files = Some((key.into(), all));
+                let paths = files.iter().map(|f| f.path.clone()).collect();
+                self.selected_files = Some(FileSelection {
+                    key: key.into(),
+                    paths,
+                    all: true,
+                });
                 self.kick();
                 return Some(Vec::new());
+            }
+            Keysym::Delete | Keysym::KP_Delete | Keysym::BackSpace => {
+                if locked {
+                    return Some(Vec::new());
+                }
+                let selected = self.selected_files.as_ref().filter(|s| s.key == key);
+                if selected.is_some_and(|s| s.all) {
+                    return Some(vec![Act::RemoveFiles(key.into(), None)]);
+                }
+                let paths: Vec<_> = if let Some(s) = selected.filter(|s| !s.paths.is_empty()) {
+                    s.paths.iter().cloned().collect()
+                } else {
+                    view.cursor
+                        .and_then(|order| count.checked_sub(order + 1))
+                        .and_then(|i| files.get(i))
+                        .map(|f| f.path.clone())
+                        .into_iter()
+                        .collect()
+                };
+                let act = (!paths.is_empty()).then(|| Act::RemoveFiles(key.into(), Some(paths)));
+                return Some(act.into_iter().collect());
             }
             Keysym::Return | Keysym::KP_Enter if !mods.ctrl => {
                 let file = view.cursor.and_then(|order| {
@@ -2728,6 +2796,7 @@ impl Column {
             Keysym::Down | Keysym::KP_Down => shelf::Move::Down,
             _ => return None,
         };
+        self.selected_files = None;
         view.cursor = shelf::step(view.cursor, step, shelf.columns, count);
         if let Some(order) = view.cursor {
             let row = view.scroll.row.min(shelf.last_row);
@@ -2745,18 +2814,26 @@ impl Column {
         (tilt, slot.map_or((0.0, 0.0), |s| s.paper.center()))
     }
 
-    /// The index of the shelf item of `key` at (`x`, `y`).
-    fn shelf_at(&self, key: &str, x: f64, y: f64) -> Option<usize> {
+    /// The item of `key` at (`x`, `y`), or its remove button.
+    fn shelf_at(&self, key: &str, x: f64, y: f64) -> Option<BarHit> {
         let shelf = self.shelf_layout(key)?;
         let (tilt, center) = self.sheet_turn(key);
         let (x, y) = rotate((x, y), center, -tilt);
         if !shelf.rows.contains(x, y) {
             return None;
         }
-        shelf
-            .items
-            .into_iter()
-            .find_map(|(i, b, l)| (b.contains(x, y) || l.contains(x, y)).then_some(i))
+        let unlocked = self.notes.get(key)?.pin != Pin::Locked;
+        shelf.items.into_iter().find_map(|(i, b, l)| {
+            if !b.contains(x, y) && !l.contains(x, y) {
+                return None;
+            }
+            let hovering = matches!(&self.bar_hover, Some((k, BarHit::File(j) | BarHit::RemoveFile(j))) if k == key && *j == i);
+            Some(if unlocked && hovering && shelf_remove(b).contains(x, y) {
+                BarHit::RemoveFile(i)
+            } else {
+                BarHit::File(i)
+            })
+        })
     }
 
     /// What the pointer at (`x`, `y`) is on, topmost first.
@@ -2824,7 +2901,10 @@ impl Column {
         if layout.cameras.iter().any(near) {
             return Some((key, BarHit::Screenshot));
         }
-        self.shelf_at(&key, x, y).map(|i| (key, BarHit::File(i)))
+        if layout.stash_undo.is_some_and(|r| r.contains(x, y)) {
+            return Some((key, BarHit::UndoFiles));
+        }
+        self.shelf_at(&key, x, y).map(|hit| (key, hit))
     }
 
     fn scroll_by(&mut self, d: f64) {
@@ -4326,7 +4406,7 @@ impl Column {
         let bar = self.bar_rect(face);
         let mid = bar.y + bar.h / 2.0;
         let preview_palette = !open && note.pin != Pin::Locked;
-        let has_details = !note.files.is_empty() || note.due.is_some();
+        let has_details = !note.files.is_empty() || note.due.is_some() || note.stash_undo.is_some();
         let grid = self.showing_files(key);
         let camera = open && self.row_available.screenshot;
         // A hovered sheet has the camera too, at the bar's end, for a
@@ -4416,9 +4496,17 @@ impl Column {
             .then(|| self.shelf_layout(key))
             .flatten()
             .map(|shelf| shelf_camera(shelf.caption));
-        let shelf = (count > 0 && !palette_open && !picking)
+        let shelf = ((grid || count > 0) && !palette_open && !picking)
             .then(|| (if grid { 0 } else { count }, slot(0)));
-        let used = usize::from(count > 0);
+        let name_x = bar.x + if shelf.is_some() { pitch } else { 0.0 };
+        let stash_undo = note.stash_undo.map(|undo| {
+            let wanted = (undo.label().chars().count() as f64 * 6.0 + 12.0).min(bar.w);
+            if file_end - name_x >= wanted && swatches.is_empty() && !picking {
+                Rect::new(name_x, bar.y, wanted, bar.h)
+            } else {
+                Rect::new(bar.right() - wanted, bar.y - bar.h - 3.0, wanted, bar.h)
+            }
+        });
         let mut layout = BarLayout {
             shelf,
             // The due row takes the whole bar: the controls step aside.
@@ -4433,11 +4521,12 @@ impl Column {
             archive: if note.scratch { None } else { control(1) }.filter(|_| !picking),
             trash: control(if note.scratch { 1 } else { 2 }).filter(|_| !picking),
             color: color.filter(|_| !picking),
+            stash_undo,
             swatches,
             clock: clock.filter(|_| !picking),
             due_row,
             hit_pad: (pitch - size) / 2.0,
-            name_x: bar.x + used as f64 * pitch,
+            name_x,
             name_end: file_end,
             mid,
         };
@@ -4460,6 +4549,9 @@ impl Column {
                 (*slot, *icon) = (turn(*slot), turn(*icon));
             }
             for r in &mut layout.cameras {
+                *r = turn(*r);
+            }
+            if let Some(r) = &mut layout.stash_undo {
                 *r = turn(*r);
             }
             let (x, mid) = rotate((layout.name_x, layout.mid), (cx, cy), tilt);
@@ -5419,6 +5511,7 @@ impl Column {
         let margin_ink = margin_ink(note);
         let (current, paper) = (note.color, note.paper);
         let due = note.due.clone();
+        let stash_undo = note.stash_undo;
         let grid = self.showing_files(key);
         let armed = open && self.trash.armed(Instant::now());
         let hover = (self.bar_hover.as_ref())
@@ -5584,6 +5677,7 @@ impl Column {
         let name = match hover {
             _ if details.is_some() => details,
             Some(BarHit::File(i)) => files.get(i).map(|f| bar::name(&f.path)),
+            Some(BarHit::RemoveFile(_)) => Some("Remove from stash".into()),
             Some(BarHit::Shelf) if grid => Some("Back to note".into()),
             Some(BarHit::Shelf) => Some(format!("All files ({})", files.len())),
             Some(BarHit::Color) => Some(
@@ -5627,7 +5721,24 @@ impl Column {
             Some(BarHit::Pin) => Some(pin_label(&pin)),
             _ => None,
         };
-        if let Some(text) = name {
+        if let (Some(undo), Some(rect)) = (stash_undo, layout.stash_undo) {
+            let color = if hover == Some(BarHit::UndoFiles) {
+                ink
+            } else {
+                (ink & !0xff) | 0xc0
+            };
+            if let Some(l) = self.line(LineKey {
+                text: undo.label(),
+                color,
+                width: rect.w as i32,
+                strike: false,
+                tooltip: false,
+                badge: false,
+            }) {
+                let r = Rect::new(rect.x, rect.center().1 - l.h / 2.0, l.w, l.h);
+                plan.name = Some((l.buffer, r));
+            }
+        } else if let Some(text) = name {
             let control = matches!(
                 hover,
                 Some(
@@ -5668,6 +5779,7 @@ impl Column {
         }
         // With nothing hovered, the due time, beside the controls.
         if plan.name.is_none()
+            && layout.stash_undo.is_none()
             && let Some(d) = &due
             && !grid
             && (!open || layout.swatches.is_empty())
@@ -5763,6 +5875,12 @@ impl Column {
             return;
         };
         let (ink, files) = (note.text, note.files.clone());
+        let unlocked = note.pin != Pin::Locked;
+        let hovered = self
+            .bar_hover
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, h)| *h);
         let count = files.len();
         let s = self.scale as f64;
         let (tilt, center) = self.sheet_turn(key);
@@ -5812,7 +5930,7 @@ impl Column {
                 continue;
             };
             let selected = (self.selected_files.as_ref())
-                .is_some_and(|(k, set)| k == key && set.contains(&f.path));
+                .is_some_and(|s| s.key == key && s.paths.contains(&f.path));
             let lift = self.lift_of(key, i, now);
             let dy = -shelf::LIFT * lift;
             // The selection, and the keyboard's item, behind it.
@@ -5871,6 +5989,25 @@ impl Column {
             if let Some(line) = self.line(label) {
                 let r = Rect::new(l.x + (l.w - line.w) / 2.0, l.y, line.w, line.h);
                 piece(plan, &line, turn(r), rows, 1.0);
+            }
+            if unlocked
+                && matches!(hovered, Some(BarHit::File(j) | BarHit::RemoveFile(j)) if i == j)
+            {
+                let r = shelf_remove(b);
+                let tint = if hovered == Some(BarHit::RemoveFile(i)) {
+                    TRASH_RED
+                } else {
+                    ink
+                };
+                let icon = self.named(&["builtin:close"]);
+                if let Some(buffer) = self.icon_buffer(&icon, Some(tint)) {
+                    let image = Sized {
+                        buffer,
+                        w: ICON,
+                        h: ICON,
+                    };
+                    piece(plan, &image, turn(r), rows, 1.0);
+                }
             }
         }
     }
@@ -6036,6 +6173,11 @@ fn show_part(
 fn shelf_icon(b: Rect) -> Rect {
     let (cx, size) = (b.center().0, SHELF_ICON);
     Rect::new(cx - size / 2.0, b.bottom() - size, size, size)
+}
+
+/// A stationary hit target in the corner, even while the preview lifts.
+fn shelf_remove(b: Rect) -> Rect {
+    Rect::new(b.right() - ICON, b.y, ICON, ICON)
 }
 
 /// Where the shelf's camera is: at its caption line's end.

@@ -28,6 +28,7 @@ mod row;
 mod scratch;
 mod select;
 mod shelf;
+mod stash;
 mod template;
 
 use std::io::Read;

@@ -111,7 +111,7 @@ use crate::outputs::{self, Whereabouts};
 use crate::papers::Papers;
 use crate::row::{self, Available, Button};
 use crate::select::{Outcome, Phase, Screenshot, Target as ShotTarget};
-use crate::{bar, create, files, find, list, reorder, scratch, select, template};
+use crate::{bar, create, files, find, list, reorder, scratch, select, stash, template};
 
 /// Windows whose output is remembered at most: the stream may report
 /// windows the toplevel list never announces, so not all are forgotten.
@@ -188,7 +188,29 @@ struct Trash {
     command: String,
 }
 
+struct PendingStashRemoval {
+    note: PathBuf,
+    root: PathBuf,
+    deadline: Instant,
+    removal: stash::Removal,
+    owned: Vec<Trash>,
+}
+
 impl Trash {
+    fn new(path: PathBuf, template: &str) -> std::io::Result<Self> {
+        if !spawn::uses(template, "paths") {
+            return Err(std::io::Error::other("expected {paths}"));
+        }
+        let identity = Self::identity(&path)?;
+        // A standalone shell argument also works for non-UTF-8 paths.
+        let command = spawn::fill(template, &[("paths", "\"$1\"")]);
+        Ok(Self {
+            path,
+            identity,
+            command,
+        })
+    }
+
     fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path)?;
@@ -198,7 +220,7 @@ impl Trash {
     fn spawn(&self) -> std::io::Result<std::process::Child> {
         if Self::identity(&self.path)? != self.identity {
             return Err(std::io::Error::other(
-                "note was replaced while waiting to trash it",
+                "file was replaced while waiting to trash it",
             ));
         }
         std::process::Command::new("sh")
@@ -246,6 +268,8 @@ pub struct WlNote {
     trash_pending: HashSet<PathBuf>,
     undo: row::Undo<Removal>,
     undo_timer: Option<RegistrationToken>,
+    stash_removals: HashMap<u64, PendingStashRemoval>,
+    next_stash_removal: u64,
     /// The order and the hidden notes.
     state: State,
     /// Where they are kept; None: nowhere (no `$HOME`), so only for now.
@@ -322,6 +346,8 @@ impl WlNote {
             trash_pending: HashSet::new(),
             undo: row::Undo::new(),
             undo_timer: None,
+            stash_removals: HashMap::new(),
+            next_stash_removal: 0,
             state: State::default(),
             state_dir: None,
             state_touched: false,
@@ -1280,6 +1306,7 @@ impl WlNote {
         let dir = self.path(&key);
         let dir = dir.parent().unwrap_or(self.index.dir()).to_path_buf();
         let files = Self::stash_files(&dir, &note.meta.files);
+        let stash_undo = self.stash_undo(&self.path(&key));
         let content = Content::of_note(note, &list::name(path));
         // The pictures' files, so their sizes are known by the time the
         // note opens.
@@ -1323,6 +1350,7 @@ impl WlNote {
             content: Rc::new(content),
             text: self.config.text_color(color),
             files,
+            stash_undo,
             images,
             dir,
             pin,
@@ -1599,6 +1627,8 @@ impl WlNote {
             }
             Act::Paste(serial) => self.paste_editor(core, from, serial),
             Act::File(path) => self.open_path(core, &path.to_string_lossy()),
+            Act::RemoveFiles(key, paths) => self.remove_stash_files(core, &key, paths.as_deref()),
+            Act::UndoFiles(key, id) => self.undo_stash_removal(&key, id),
             Act::Edit(key) => {
                 self.save_draft(i, false);
                 self.edit(core, &key);
@@ -1784,21 +1814,9 @@ impl WlNote {
         if self.trash_pending.contains(&path) {
             return None;
         }
-        let template = &self.config.files.trash_command;
-        if !spawn::uses(template, "paths") {
-            warn!("files.trash-command: expected {{paths}}");
-            return None;
-        }
-        let identity = Trash::identity(&path)
-            .inspect_err(|e| warn!("{}: {e}", path.display()))
-            .ok()?;
-        // Pass the path as a standalone shell argument, including when
-        // its filename is not UTF-8.
-        Some(Trash {
-            path,
-            identity,
-            command: spawn::fill(template, &[("paths", "\"$1\"")]),
-        })
+        Trash::new(path.clone(), &self.config.files.trash_command)
+            .inspect_err(|e| warn!("files.trash-command: {}: {e}", path.display()))
+            .ok()
     }
 
     fn run_trash(&mut self, core: &Core<Self>, trash: Trash) {
@@ -2642,11 +2660,17 @@ impl WlNote {
         Ok(())
     }
 
-    /// Add files to the on-disk frontmatter, not to the body editor.
-    fn add_to_stash(&mut self, key: &str, paths: &[PathBuf]) -> Result<(), String> {
+    /// Change only the on-disk frontmatter, retaining the open body draft.
+    fn edit_stash<T>(
+        &mut self,
+        key: &str,
+        edit: impl FnOnce(&mut Note, &Path, &Path) -> Result<T, String>,
+    ) -> Result<T, String> {
         let path = self.path(key);
         if self.detached_drafts.contains_key(&path) {
-            return Err("reopen the note to resolve its unsaved draft before adding to it".into());
+            return Err(
+                "reopen the note to resolve its unsaved draft before changing its stash".into(),
+            );
         }
         let mut note = Self::read_drop_note(&path)?;
         let open = self
@@ -2658,11 +2682,15 @@ impl WlNote {
             if draft.dirty() && draft.base().body() != note.body() {
                 draft.observe(Some(note.text()));
                 self.columns[i].draft_changed();
-                return Err("resolve the note's unsaved changes before adding files".into());
+                return Err("resolve the note's unsaved changes before changing its stash".into());
             }
         }
         let root = self.index.dir();
-        files::add_to_stash(&mut note, root, path.parent().unwrap_or(root), paths)?;
+        let before = note.text().to_owned();
+        let result = edit(&mut note, root, path.parent().unwrap_or(root))?;
+        if note.text() == before {
+            return Ok(result);
+        }
         wl_shell_notes::write_atomic(&path, note.text())
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(i) = open {
@@ -2675,8 +2703,172 @@ impl WlNote {
             }
         }
         self.touch_note(&path);
+        Ok(result)
+    }
+
+    fn add_to_stash(&mut self, key: &str, paths: &[PathBuf]) -> Result<(), String> {
+        self.edit_stash(key, |note, root, dir| {
+            files::add_to_stash(note, root, dir, paths)
+        })?;
         for column in &mut self.columns {
             column.stash_added(key);
+        }
+        Ok(())
+    }
+
+    fn stash_undo(&self, path: &Path) -> Option<bar::StashUndo> {
+        let now = Instant::now();
+        self.stash_removals
+            .iter()
+            .filter(|(_, p)| p.note == path && now < p.deadline)
+            .max_by_key(|(id, _)| *id)
+            .map(|(&id, p)| bar::StashUndo {
+                id,
+                count: p.removal.removed.len(),
+            })
+    }
+
+    fn remove_stash_files(&mut self, core: &Core<Self>, key: &str, selected: Option<&[PathBuf]>) {
+        let pending = match self.detach_stash_files(key, selected) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return,
+            Err(e) => return warn!("{}: {e}", self.path(key).display()),
+        };
+        self.next_stash_removal += 1;
+        let id = self.next_stash_removal;
+        if let Err(e) = core.timer(stash::UNDO_TIME, move |app, _| {
+            app.expire_stash_removal(id, Instant::now())
+        }) {
+            // Without an undo window, leave the files on disk.
+            return warn!("stash undo timer: {e}");
+        }
+        self.stash_removals.insert(id, pending);
+        self.dirty = true;
+    }
+
+    fn detach_stash_files(
+        &mut self,
+        key: &str,
+        selected: Option<&[PathBuf]>,
+    ) -> Result<Option<PendingStashRemoval>, String> {
+        let note = self.path(key);
+        let removal = self.edit_stash(key, |note, _, dir| {
+            stash::Removal::take(note, dir, selected)
+        })?;
+        if removal.removed.is_empty() {
+            return Ok(None);
+        }
+        let root = self.index.dir().to_path_buf();
+        let dir = note.parent().unwrap_or(&root);
+        let paths: HashSet<_> = removal
+            .removed
+            .iter()
+            .filter_map(|p| stash::owned_path(&root, &dir.join(p)))
+            .collect();
+        let owned = paths
+            .into_iter()
+            .filter_map(|path| {
+                Trash::new(path.clone(), &self.config.files.trash_command)
+                    .inspect_err(|e| warn!("files.trash-command: {}: {e}", path.display()))
+                    .ok()
+            })
+            .collect();
+        Ok(Some(PendingStashRemoval {
+            note,
+            root,
+            deadline: Instant::now() + stash::UNDO_TIME,
+            removal,
+            owned,
+        }))
+    }
+
+    fn undo_stash_removal(&mut self, key: &str, id: u64) {
+        let path = self.path(key);
+        let Some(pending) = self.stash_removals.remove(&id) else {
+            return;
+        };
+        if pending.note != path || Instant::now() >= pending.deadline {
+            self.stash_removals.insert(id, pending);
+            return;
+        }
+        if let Err(e) = self.edit_stash(key, |note, _, _| pending.removal.restore(note)) {
+            warn!("{}: cannot undo stash removal: {e}", path.display());
+            self.stash_removals.insert(id, pending);
+        }
+        self.dirty = true;
+    }
+
+    fn expire_stash_removal(&mut self, id: u64, now: Instant) {
+        if !self
+            .stash_removals
+            .get(&id)
+            .is_some_and(|p| now >= p.deadline)
+        {
+            return;
+        }
+        let Some(pending) = self.stash_removals.remove(&id) else {
+            return;
+        };
+        self.dirty = true;
+        if pending.root != self.index.dir() || pending.owned.is_empty() {
+            return;
+        }
+        let mut candidates: HashSet<_> = pending.owned.iter().map(|t| t.path.clone()).collect();
+        // A later removal of the same file can still be undone. Its own
+        // timer will check again if it expires without an undo.
+        for other in self.stash_removals.values() {
+            for trash in &other.owned {
+                candidates.remove(&trash.path);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        if let Err(e) = self.keep_stash_refs(&mut candidates) {
+            return warn!("keeping removed stash files: {e}");
+        }
+        for trash in pending.owned {
+            if !candidates.contains(&trash.path)
+                || stash::owned_path(&pending.root, &trash.path).as_ref() != Some(&trash.path)
+            {
+                continue;
+            }
+            match trash.spawn() {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        if let Err(e) = child.wait().and_then(trash_status) {
+                            warn!("files.trash-command: {}: {e}", trash.path.display());
+                        }
+                    });
+                }
+                Err(e) => warn!("files.trash-command: {}: {e}", trash.path.display()),
+            }
+        }
+    }
+
+    fn keep_stash_refs(&self, candidates: &mut HashSet<PathBuf>) -> Result<(), String> {
+        stash::keep_index_refs(self.index.dir(), candidates)?;
+        for index in std::iter::once(&self.templates).chain(self.scratch.as_ref()) {
+            if candidates.is_empty() {
+                break;
+            }
+            let dir = index.dir();
+            if dir
+                .try_exists()
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+            {
+                stash::keep_index_refs(dir, candidates)?;
+            }
+        }
+        // An unsaved body can have a new link too, even in a detached draft.
+        let open = self.columns.iter().filter_map(|c| c.draft.as_ref());
+        for draft in open
+            .chain(self.detached_drafts.values())
+            .filter(|d| d.dirty())
+        {
+            let path = self.path(&draft.key);
+            let dir = path.parent().unwrap_or(self.index.dir());
+            stash::keep_body_refs(draft.editor.text(), dir, candidates);
         }
         Ok(())
     }
@@ -3321,6 +3513,69 @@ mod tests {
         app.index = Index::load(dir.join("notes")).0;
         app.state.hidden.set(hidden.iter().map(PathBuf::from));
         app
+    }
+
+    #[test]
+    fn stash_undo_cancels_trash_and_expiry_only_trashes_unreferenced_owned_files() {
+        let dir = TempDir::new("stash-trash");
+        let root = dir.0.join("notes");
+        let store = root.join(".files");
+        let trash = dir.0.join("trash");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir(&trash).unwrap();
+        let shot = store.join("a shot.png");
+        let shared = store.join("shared.png");
+        let external = dir.0.join("external.png");
+        for path in [&shot, &shared, &external] {
+            std::fs::write(path, "image").unwrap();
+        }
+        let note = root.join("a.md");
+        let mut original = Note::parse("# Body\n");
+        original
+            .add_files(&[
+                ".files/a shot.png".into(),
+                ".files/shared.png".into(),
+                external.clone(),
+            ])
+            .unwrap();
+        std::fs::write(&note, original.text()).unwrap();
+        let mut app = app_with_hidden(&dir.0, &["b.md"]);
+        app.config.files.trash_command =
+            format!("mv -- {{paths}} {}", spawn::quote(&trash.to_string_lossy()));
+
+        let pending = app.detach_stash_files("a.md", None).unwrap().unwrap();
+        let deadline = pending.deadline;
+        app.stash_removals.insert(1, pending);
+        assert!(WlNote::read_drop_note(&note).unwrap().meta.files.is_empty());
+        app.expire_stash_removal(1, deadline - Duration::from_millis(1));
+        assert!(shot.exists());
+        assert_eq!(app.stash_undo(&note).unwrap().count, 3);
+        app.undo_stash_removal("a.md", 1);
+        app.expire_stash_removal(1, deadline);
+        assert!(shot.exists());
+        assert_eq!(
+            WlNote::read_drop_note(&note).unwrap().meta.files,
+            original.meta.files
+        );
+
+        let pending = app.detach_stash_files("a.md", None).unwrap().unwrap();
+        let deadline = pending.deadline;
+        app.stash_removals.insert(2, pending);
+        // A link written after removal (and not in the running index).
+        std::fs::write(root.join("b.md"), "![Shared](.files/shared.png)\n").unwrap();
+        app.expire_stash_removal(2, deadline);
+        let end = Instant::now() + Duration::from_secs(3);
+        while !trash.join("a shot.png").exists() {
+            assert!(
+                Instant::now() < end,
+                "trash command did not move the screenshot"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!shot.exists());
+        assert!(shared.exists());
+        assert!(external.exists());
+        assert_eq!(WlNote::read_drop_note(&note).unwrap().body(), "# Body\n");
     }
 
     fn focus(app: &mut WlNote, app_id: &str) {

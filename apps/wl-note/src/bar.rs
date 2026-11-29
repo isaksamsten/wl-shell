@@ -23,6 +23,19 @@ pub fn name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[derive(Clone, Copy)]
+pub struct StashUndo {
+    pub id: u64,
+    pub count: usize,
+}
+
+impl StashUndo {
+    pub fn label(self) -> String {
+        let noun = if self.count == 1 { "file" } else { "files" };
+        format!("Removed {} {noun} · Undo", self.count)
+    }
+}
+
 pub const TRASH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The deadline applies only while the same trash button is hovered.

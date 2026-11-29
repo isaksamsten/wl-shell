@@ -353,7 +353,8 @@ impl Note {
         self.set_files(&files)
     }
 
-    fn set_files(&mut self, files: &[PathBuf]) -> Result<(), String> {
+    /// Replace the stash with this ordered list, leaving the body alone.
+    pub fn set_files(&mut self, files: &[PathBuf]) -> Result<(), String> {
         self.edit(|doc| {
             let old = doc
                 .get("files")
