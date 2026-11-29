@@ -1231,7 +1231,7 @@ impl WlNote {
     fn stash_files(dir: &Path, paths: &[PathBuf]) -> Vec<FileLink> {
         paths
             .iter()
-            .map(|p| FileLink::of(dir.join(p)))
+            .map(|p| FileLink::in_stash(dir, p))
             .filter(|f| f.exists)
             .collect()
     }

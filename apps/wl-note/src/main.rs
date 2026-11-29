@@ -5,6 +5,7 @@ mod alarm;
 mod app;
 mod bar;
 mod column;
+mod complete;
 mod config;
 mod context;
 mod create;

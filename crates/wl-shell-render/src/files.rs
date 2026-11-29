@@ -255,10 +255,15 @@ const LARGE: u32 = 256;
 fn decodable(path: &Path) -> Option<bool> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "jpe" | "webp" => Some(false),
+        "png" | "jpg" | "jpeg" | "jpe" | "webp" | "gif" => Some(false),
         "svg" => Some(true),
         _ => None,
     }
+}
+
+/// Whether the file's name has an extension this renderer previews directly.
+pub fn is_preview_image(path: &Path) -> bool {
+    decodable(path).is_some()
 }
 
 /// A preview of `path` fitted in `w`x`h` buffer pixels: a cached
@@ -805,6 +810,18 @@ mod tests {
         assert_eq!(dims(&small), Some((20, 10)));
         assert_eq!(dims(&dir.join("gone.png")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gifs_can_be_shown_inline_and_previewed() {
+        let dir = temp("gif-preview");
+        let file = dir.join("animation.gif");
+        solid(20, 10, [0, 255, 0, 255]).save(&file).unwrap();
+        assert!(is_preview_image(&file));
+        assert_eq!(dims(&file), Some((20, 10)));
+        let img = preview_in(None, &file, 16, 16, PREVIEW_MAX_BYTES).unwrap();
+        assert_eq!((img.width, img.height), (16, 8));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

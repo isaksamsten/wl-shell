@@ -118,6 +118,7 @@ use wl_shell_ui::{IRect, Rect, Sub, cache, lerp};
 
 use crate::app::WlNote;
 use crate::bar;
+use crate::complete;
 use crate::config::{ColumnLayout, Config, Edge, NoteLayer};
 use crate::deck::{Card, Deck, Group, Item, LIFT, Look, Metrics, On, Role};
 use crate::draft::Draft;
@@ -163,6 +164,8 @@ const NOTICE_SCALE: f64 = 1.15;
 /// File bar icons and the gap between them.
 const ICON: f64 = 16.0;
 const ICON_GAP: f64 = 8.0;
+const COMPLETION_ROW: f64 = 24.0;
+const COMPLETION_ROWS: usize = 6;
 const ROW_ICON: u32 = 14;
 const ROW_COUNT_ICON: u32 = 10;
 const TRASH_RED: u32 = 0xcb3535ff;
@@ -387,6 +390,8 @@ pub enum Pin {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileLink {
     pub path: PathBuf,
+    /// For a relative stash entry, its spelling in frontmatter.
+    relative: Option<PathBuf>,
     pub exists: bool,
     /// Its size, if it is a file, and when it was last modified.
     pub size: Option<u64>,
@@ -402,7 +407,18 @@ impl FileLink {
             size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
             mtime: meta.and_then(|m| m.modified().ok()),
             path,
+            relative: None,
         }
+    }
+
+    pub fn in_stash(dir: &Path, path: &Path) -> Self {
+        let mut file = Self::of(dir.join(path));
+        file.relative = path.is_relative().then(|| path.to_path_buf());
+        file
+    }
+
+    fn stash_path(&self) -> &Path {
+        self.relative.as_deref().unwrap_or(&self.path)
     }
 }
 
@@ -825,6 +841,18 @@ fn pick(kind: drawer::Kind, key: String, ctrl: bool) -> Act {
     }
 }
 
+#[derive(Default)]
+struct CompletionView {
+    query: Option<(complete::Kind, String)>,
+    /// Indices into the open note's visible stash, in match order.
+    rows: Vec<usize>,
+    selected: usize,
+    top: usize,
+    hits: Vec<(usize, Rect)>,
+    subs: Vec<Sub>,
+    background: Option<((i32, i32, u32, i32), Sized)>,
+}
+
 pub struct Column {
     pub output: WlOutput,
     /// The output's key.
@@ -886,6 +914,7 @@ pub struct Column {
     drawer_dirty: bool,
     drawer_lines: Lines,
     pub draft: Option<Draft>,
+    completion: CompletionView,
     layout: EditLayout,
     links: Vec<String>,
     body_shown: Option<BodyShown>,
@@ -1185,6 +1214,7 @@ impl Column {
             drawer_dirty: true,
             drawer_lines: Lines::default(),
             draft: None,
+            completion: CompletionView::default(),
             layout: EditLayout::default(),
             links: Vec::new(),
             body_shown: None,
@@ -1388,6 +1418,9 @@ impl Column {
         self.stale
             .extend(self.backdrop_shown.take().map(|(_, b)| b));
         self.text.clear();
+        self.clear_completion_view();
+        self.stale
+            .extend(self.completion.background.take().map(|(_, s)| s.buffer));
         self.notice.clear();
         self.stale
             .extend(self.drawer_shown.take().map(|s| s.buffer));
@@ -1523,6 +1556,12 @@ impl Column {
             self.trash.clear();
             self.set_keyboard(KeyboardInteractivity::None);
         }
+        if let Some(key) = self.open_key()
+            && before.get(key).map(|n| &n.files) != self.notes.get(key).map(|n| &n.files)
+        {
+            self.completion.query = None;
+        }
+        self.refresh_completion();
         let paths: Vec<PathBuf> = (self.notes.values())
             .flat_map(|n| n.files.iter().map(|f| f.path.clone()))
             .collect();
@@ -1593,6 +1632,7 @@ impl Column {
         self.cancel_reveal(core);
         self.deck.open_note(key);
         if !again {
+            self.dismiss_completion();
             self.palette_since = None;
             self.due_since = None;
             self.trash.clear();
@@ -1613,6 +1653,7 @@ impl Column {
     /// Close the open note and give the keyboard back.
     pub fn close(&mut self) {
         self.drop_drawer();
+        self.dismiss_completion();
         self.draft = None;
         self.body_dirty = true;
         self.selecting = false;
@@ -1643,6 +1684,7 @@ impl Column {
     /// stays open.
     pub fn keyboard_leave(&mut self) {
         self.focused = false;
+        self.dismiss_completion();
         self.drawer_dirty = true;
         self.selecting = false;
         self.body_dirty = true;
@@ -1707,6 +1749,13 @@ impl Column {
                 self.release(core, x, y)
             }
             PointerEventKind::Axis { vertical, .. } => {
+                if let Some(row) = self.completion_at(x, y) {
+                    let d = axis(vertical);
+                    if d != 0.0 {
+                        self.scroll_completion(row, d.signum() as isize);
+                    }
+                    return Vec::new();
+                }
                 if self.drawer.is_some() && self.on_at(x, y) == On::Sheet(drawer::KEY.into()) {
                     self.drawer_wheel(axis(vertical));
                     return Vec::new();
@@ -1740,6 +1789,9 @@ impl Column {
         };
         self.paste_serial = self.paste_serial.wrapping_add(1);
         let sym = event.keysym;
+        if let Some(acts) = self.completion_key(sym, mods) {
+            return acts;
+        }
         if mods.ctrl && !mods.alt {
             match sym {
                 Keysym::v | Keysym::V => return vec![Act::Paste(self.paste_serial)],
@@ -1797,6 +1849,11 @@ impl Column {
             return Vec::new();
         }
         let page = self.body_height() as f64 * 0.9;
+        let stash = self
+            .deck
+            .open()
+            .and_then(|k| self.notes.get(k))
+            .map_or(&[][..], |n| n.files.as_slice());
         let Some(d) = &mut self.draft else {
             return Vec::new();
         };
@@ -1846,7 +1903,11 @@ impl Column {
                 let Some(s) = &event.utf8 else {
                     return Vec::new();
                 };
-                e.insert(s);
+                e.type_with_completion(s, |kind| {
+                    stash
+                        .iter()
+                        .any(|f| complete::allows(kind, &f.path, f.size.is_some()))
+                });
             }
             _ => return Vec::new(),
         }
@@ -2170,6 +2231,12 @@ impl Column {
             .is_some_and(|(x, y)| self.on_at(x, y) == On::Plus);
         self.pointer = Some((x, y));
         self.cancel_hide(core);
+        if let Some(row) = self.completion_at(x, y)
+            && self.completion.selected != row
+        {
+            self.completion.selected = row;
+            self.kick();
+        }
         let on = self.on_at(x, y);
         self.update_row_hover(core);
         let mut changed = self.leave_file_views(&on) || was_over_plus != (on == On::Plus);
@@ -2276,6 +2343,10 @@ impl Column {
         serial: u32,
     ) -> Vec<Act> {
         self.paste_serial = self.paste_serial.wrapping_add(1);
+        if let Some(row) = self.completion_at(x, y) {
+            return self.accept_completion(row);
+        }
+        self.dismiss_completion();
         let on = self.on_at(x, y);
         if let Some(button) = self.row_at(x, y) {
             return vec![Act::Row(button)];
@@ -2911,6 +2982,7 @@ impl Column {
         let max = self.max_scroll();
         let scroll = (self.scroll + d).clamp(0.0, max);
         if scroll != self.scroll {
+            self.dismiss_completion();
             self.scroll = scroll;
             self.kick();
         }
@@ -2950,7 +3022,124 @@ impl Column {
 
     pub fn draft_changed(&mut self) {
         self.body_dirty = true;
+        self.refresh_completion();
         self.kick();
+    }
+
+    fn refresh_completion(&mut self) {
+        let active = self.draft.as_ref().and_then(|d| {
+            let note = self.notes.get(&d.key)?;
+            let t = d.editor.completion()?;
+            Some((t.kind, &d.editor.text()[t.query.clone()], &note.files))
+        });
+        let list = &mut self.completion;
+        if let Some((kind, query, stash)) = active {
+            if list
+                .query
+                .as_ref()
+                .is_some_and(|(k, q)| *k == kind && q == query)
+            {
+                return;
+            }
+            let entries = stash
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (i, f.path.as_path(), f.size.is_some()));
+            list.rows = complete::candidates(entries, kind, query);
+            list.query = Some((kind, query.to_owned()));
+        } else {
+            list.rows.clear();
+            list.query = None;
+        }
+        list.top = 0;
+        list.selected = 0;
+        list.hits.clear();
+    }
+
+    fn dismiss_completion(&mut self) {
+        if let Some(d) = &mut self.draft
+            && d.editor.completion().is_some()
+        {
+            d.editor.dismiss_completion();
+            self.refresh_completion();
+            self.kick();
+        }
+    }
+
+    fn completion_key(&mut self, sym: Keysym, mods: &Modifiers) -> Option<Vec<Act>> {
+        if self.completion.rows.is_empty() || mods.alt || mods.shift {
+            return None;
+        }
+        match (mods.ctrl, sym) {
+            (false, Keysym::Escape) => self.dismiss_completion(),
+            (false, Keysym::Up | Keysym::KP_Up) | (true, Keysym::p | Keysym::P) => {
+                self.move_completion(-1)
+            }
+            (false, Keysym::Down | Keysym::KP_Down) | (true, Keysym::n | Keysym::N) => {
+                self.move_completion(1)
+            }
+            (false, Keysym::Tab | Keysym::Return | Keysym::KP_Enter) => {
+                return Some(self.accept_completion(self.completion.selected));
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    fn completion_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.completion
+            .hits
+            .iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|&(row, _)| row)
+    }
+
+    fn move_completion(&mut self, by: isize) {
+        let list = &mut self.completion;
+        let row = list
+            .selected
+            .saturating_add_signed(by)
+            .min(list.rows.len().saturating_sub(1));
+        if row != list.selected {
+            list.selected = row;
+            self.kick();
+        }
+    }
+
+    fn scroll_completion(&mut self, hovered: usize, by: isize) {
+        let list = &mut self.completion;
+        let Some(&(first, _)) = list.hits.first() else {
+            return;
+        };
+        let top = list
+            .top
+            .saturating_add_signed(by)
+            .min(list.rows.len() - list.hits.len());
+        if top != list.top {
+            list.selected = hovered - first + top;
+            list.top = top;
+            self.kick();
+        }
+    }
+
+    fn accept_completion(&mut self, row: usize) -> Vec<Act> {
+        let Some(i) = self.completion.rows.get(row).copied() else {
+            return Vec::new();
+        };
+        let Some(d) = &mut self.draft else {
+            return Vec::new();
+        };
+        let Some(f) = self.notes.get(&d.key).and_then(|n| n.files.get(i)) else {
+            return Vec::new();
+        };
+        if !f.path.exists() || !d.editor.accept_completion(f.stash_path()) {
+            self.dismiss_completion();
+            return Vec::new();
+        }
+        self.goal_x = None;
+        self.follow_caret = true;
+        self.draft_changed();
+        vec![Act::QueueSave]
     }
 
     fn edit_style(&self) -> Option<EditStyle> {
@@ -4098,6 +4287,7 @@ impl Column {
         for sub in &mut self.image_subs {
             sub.clear();
         }
+        self.clear_completion_view();
         for slot in &mut self.row_slots {
             slot.disc.clear();
             slot.glyph.clear();
@@ -5369,6 +5559,7 @@ impl Column {
             .filter(|_| alpha > 0.0);
         self.text_shown = None;
         if key.as_deref() == Some(drawer::KEY) {
+            self.clear_completion_view();
             self.place_images(None, surface, 0.0);
             return self.place_drawer(face, alpha, surface);
         }
@@ -5395,6 +5586,146 @@ impl Column {
         let plan = (key.as_deref().filter(|_| face.is_some())).and_then(|k| self.bar_plan(k, true));
         let plan = plan.map(|p| BarPlan { alpha, ..p });
         self.show_bar(true, plan);
+        self.place_completion(pictures, surface, alpha);
+    }
+
+    fn clear_completion_view(&mut self) {
+        self.completion.hits.clear();
+        for sub in &mut self.completion.subs {
+            sub.clear();
+        }
+    }
+
+    fn completion_rect(&self, area: Rect, surface: Rect) -> Option<(Rect, usize)> {
+        let d = self.draft.as_ref()?;
+        let t = d.editor.completion()?;
+        let bounds = intersect(area, surface)?;
+        let pos = |at| self.layout.caret(d.editor.line_col(at));
+        let caret = pos(d.editor.caret())?;
+        let trigger = pos(t.start)?;
+        let y = area.y + caret.y - self.scroll;
+        if y >= bounds.bottom() || y + caret.h <= bounds.y {
+            return None;
+        }
+        let below = y + caret.h + 2.0;
+        let above = y - 2.0;
+        let wanted = self.completion.rows.len().min(COMPLETION_ROWS);
+        let after = (bounds.bottom() - below).max(0.0);
+        let before = (above - bounds.y).max(0.0);
+        let flip = after < wanted as f64 * COMPLETION_ROW && before > after;
+        let room = if flip { before } else { after };
+        let count = wanted.min((room / COMPLETION_ROW).floor() as usize);
+        let w = bounds.w.min(246.0).floor();
+        if count == 0 || w < 48.0 {
+            return None;
+        }
+        let h = count as f64 * COMPLETION_ROW;
+        let x = (area.x + trigger.x).clamp(bounds.x, bounds.right() - w);
+        Some((
+            Rect::new(x, if flip { above - h } else { below }, w, h),
+            count,
+        ))
+    }
+
+    fn place_completion(&mut self, area: Option<Rect>, surface: Rect, alpha: f64) {
+        let Some((rect, count)) = area.and_then(|a| self.completion_rect(a, surface)) else {
+            self.clear_completion_view();
+            return;
+        };
+        let color = self.style.drawer;
+        let ink = self.drawer_ink();
+        let badge = (rect.w as i32, rect.h as i32, color, self.scale);
+        if self
+            .completion
+            .background
+            .as_ref()
+            .is_none_or(|(k, _)| *k != badge)
+        {
+            let image = paper::rounded(badge.0, badge.1, 4.0, color, self.scale);
+            let Ok(buffer) = shm_buffer(&self.g, &image, &self.qh) else {
+                self.clear_completion_view();
+                return;
+            };
+            let bg = Sized {
+                buffer,
+                w: rect.w,
+                h: rect.h,
+            };
+            self.stale.extend(
+                self.completion
+                    .background
+                    .replace((badge, bg))
+                    .map(|(_, s)| s.buffer),
+            );
+        }
+        let (_, background) = self.completion.background.as_ref().unwrap();
+        let mut parts = vec![(background.buffer.clone(), rect)];
+        let list = &mut self.completion;
+        let selected = list.selected;
+        list.top = list
+            .top
+            .min(selected)
+            .max((selected + 1).saturating_sub(count))
+            .min(list.rows.len() - count);
+        let top = list.top;
+        let key = self.draft.as_ref().unwrap().key.as_str();
+        let files: Vec<_> = (list.rows[top..top + count].iter())
+            .map(|&i| self.notes[key].files[i].clone())
+            .collect();
+        let mut hits = Vec::with_capacity(count);
+        for (i, file) in files.iter().enumerate() {
+            let row = Rect::new(
+                rect.x,
+                rect.y + i as f64 * COMPLETION_ROW,
+                rect.w,
+                COMPLETION_ROW,
+            );
+            hits.push((top + i, row));
+            if top + i == selected
+                && let Some(highlight) = self.highlight(row.w - 4.0, row.h - 2.0)
+            {
+                parts.push((
+                    highlight.buffer,
+                    Rect::new(row.x + 2.0, row.y + 1.0, highlight.w, highlight.h),
+                ));
+            }
+            let icon = Rect::new(row.x + 6.0, row.y + (row.h - ICON) / 2.0, ICON, ICON);
+            if let Some(buffer) = self.file_buffer(&file.path, None) {
+                parts.push((buffer, icon));
+            }
+            let x = icon.right() + 6.0;
+            if let Some(line) = self.line(LineKey {
+                text: bar::name(&file.path).replace(char::is_control, " "),
+                width: (row.right() - x - 6.0) as i32,
+                color: ink,
+                strike: false,
+                tooltip: false,
+                badge: false,
+            }) {
+                parts.push((
+                    line.buffer,
+                    Rect::new(x, row.y + (row.h - line.h) / 2.0, line.w, line.h),
+                ));
+            }
+        }
+        let list = &mut self.completion;
+        list.hits = hits;
+        while list.subs.len() < parts.len() {
+            list.subs.push(Sub::new(
+                &self.g,
+                self.layer.wl_surface(),
+                &self.no_input,
+                &self.qh,
+            ));
+        }
+        for (i, sub) in list.subs.iter_mut().enumerate() {
+            if let Some((buffer, rect)) = parts.get(i) {
+                sub.present(Some(buffer), *rect, alpha);
+                self.attached.push(buffer.clone());
+            } else {
+                sub.clear();
+            }
+        }
     }
 
     /// The pictures in the open note's text, in its `area` (None: none
@@ -5831,6 +6162,7 @@ impl Column {
                 order.extend(&self.image_subs);
                 order.extend([&self.text, &self.notice]);
                 order.extend(self.open_bar.subs());
+                order.extend(&self.completion.subs);
             }
             if self.deck.revealed() == Some(card.key.as_str()) {
                 order.extend(self.reveal_bar.subs());

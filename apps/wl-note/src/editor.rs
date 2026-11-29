@@ -15,6 +15,9 @@
 //!   if it can.
 
 use std::ops::Range;
+use std::path::Path;
+
+use crate::complete::{self, Trigger};
 
 /// Undo steps kept.
 const UNDO: usize = 200;
@@ -105,6 +108,7 @@ pub struct Editor {
     last: Option<Kind>,
     /// Bumped by every change of the text.
     version: u64,
+    completion: Option<Trigger>,
 }
 
 impl Editor {
@@ -118,6 +122,7 @@ impl Editor {
             redo: Vec::new(),
             last: None,
             version: 0,
+            completion: None,
         }
     }
 
@@ -141,6 +146,38 @@ impl Editor {
 
     pub fn selected(&self) -> Option<&str> {
         self.selection().map(|r| &self.text[r])
+    }
+
+    pub fn completion(&self) -> Option<&Trigger> {
+        self.completion.as_ref()
+    }
+
+    pub fn dismiss_completion(&mut self) {
+        self.completion = None;
+    }
+
+    /// Opening a list requires typing its delimiter, not just moving
+    /// over one or editing an unrelated part of the line.
+    pub fn type_with_completion(&mut self, s: &str, offered: impl FnOnce(complete::Kind) -> bool) {
+        self.insert(s);
+        if s.ends_with(['[', '('])
+            && let Some(t) = complete::trigger(&self.text, self.caret)
+            && t.query.is_empty()
+            && offered(t.kind)
+        {
+            self.completion = Some(t);
+        }
+    }
+
+    pub fn accept_completion(&mut self, path: &Path) -> bool {
+        let Some(t) = self.completion.take() else {
+            return false;
+        };
+        let (range, link) = complete::replacement(&self.text, &t, path);
+        self.begin(Kind::Other);
+        self.replace(range, &link);
+        self.last = None;
+        true
     }
 
     // -- lines -----------------------------------------------------------------
@@ -206,10 +243,16 @@ impl Editor {
         if !extend {
             self.anchor = self.caret;
         }
+        if self.completion.as_ref().is_some_and(|t| {
+            self.caret != self.anchor || !(t.query.start..=t.query.end).contains(&self.caret)
+        }) {
+            self.dismiss_completion();
+        }
         self.last = None;
     }
 
     pub fn select(&mut self, range: Range<usize>) {
+        self.dismiss_completion();
         self.anchor = snap(&self.text, range.start.min(self.text.len()));
         self.caret = snap(&self.text, range.end.min(self.text.len()));
         self.last = None;
@@ -347,6 +390,13 @@ impl Editor {
 
     /// Replace `range` with `s`; the caret goes after it.
     fn replace(&mut self, range: Range<usize>, s: &str) {
+        if let Some(t) = self.completion.as_mut() {
+            if range.start >= t.query.start && range.end <= t.query.end && t.kind.keeps_query(s) {
+                t.query.end = t.query.end - range.len() + s.len();
+            } else {
+                self.dismiss_completion();
+            }
+        }
         self.text.replace_range(range.clone(), s);
         self.caret = range.start + s.len();
         self.anchor = self.caret;
@@ -387,6 +437,7 @@ impl Editor {
     /// Enter: a new line, continuing a list item (see the module's
     /// comment).
     pub fn enter(&mut self) {
+        self.dismiss_completion();
         if let Some(r) = self.selection() {
             self.begin(Kind::Other);
             self.replace(r, "");
@@ -493,6 +544,7 @@ impl Editor {
     /// Indent (or with `out`, outdent) the lines touched by the caret or
     /// the selection, by their item's marker's width (two spaces else).
     pub fn indent(&mut self, out: bool) {
+        self.dismiss_completion();
         let lo = self.caret.min(self.anchor);
         let hi = self.caret.max(self.anchor);
         let lines = self.lines_of(lo..hi);
@@ -545,6 +597,7 @@ impl Editor {
         let Some((at, checked)) = item(&self.text[start..end]).and_then(|it| it.task) else {
             return false;
         };
+        self.dismiss_completion();
         let (caret, anchor) = (self.caret, self.anchor);
         self.last = None;
         self.begin(Kind::Other);
@@ -571,6 +624,7 @@ impl Editor {
     /// The text changed on disk: take it, keeping the caret's line and
     /// column if it can, with no undo history.
     pub fn reload(&mut self, text: &str) {
+        self.dismiss_completion();
         let (line, col) = self.line_col(self.caret);
         self.text = clean(text, true);
         self.undo.clear();
@@ -581,6 +635,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.dismiss_completion();
         let Some(snap) = self.undo.pop() else {
             return false;
         };
@@ -596,6 +651,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.dismiss_completion();
         let Some(snap) = self.redo.pop() else {
             return false;
         };
@@ -680,6 +736,60 @@ mod tests {
         assert!(item("**bold**").is_none());
         assert!(item("2024 was").is_none());
         assert!(item("").is_none());
+    }
+
+    #[test]
+    fn completion_is_one_edit_and_keeps_the_suffix_after_the_query() {
+        let mut e = ed("see !|, then");
+        e.type_with_completion("[", |_| true);
+        e.type_with_completion("scn", |_| true);
+        e.left(false, false);
+        e.type_with_completion("a", |_| true);
+        assert_eq!(
+            e.completion().map(|t| &e.text()[t.query.clone()]),
+            Some("scan")
+        );
+        assert!(e.accept_completion(Path::new("../.files/scan.png")));
+        assert_eq!(show(&e), "see ![scan](../.files/scan.png)|, then");
+        assert!(e.completion().is_none());
+        assert!(e.undo());
+        assert_eq!(show(&e), "see ![sca|n, then");
+        assert!(e.redo());
+        assert_eq!(show(&e), "see ![scan](../.files/scan.png)|, then");
+    }
+
+    #[test]
+    fn completion_closes_on_delimiters_newline_and_caret_exit() {
+        for (before, opener, closer) in [("!|", "[", "]"), ("[x]|", "(", ")")] {
+            let mut e = ed(before);
+            e.type_with_completion(opener, |_| true);
+            assert!(e.completion().is_some());
+            e.type_with_completion("sc", |_| true);
+            e.type_with_completion(closer, |_| true);
+            assert!(e.completion().is_none());
+        }
+
+        let mut e = ed("![sc|");
+        assert!(e.completion().is_none()); // Existing text doesn't open it.
+        e = ed("!|");
+        e.type_with_completion("[", |_| false); // Nothing in the stash.
+        assert!(e.completion().is_none());
+        e = ed("[x]|");
+        e.type_with_completion("(", |_| true);
+        e.type_with_completion("http://", |_| true);
+        let query_start = e.completion().unwrap().query.start;
+        e.set_caret(query_start, false);
+        assert!(e.completion().is_some());
+        e.left(false, false);
+        assert!(e.completion().is_none());
+        e.right(false, false);
+        assert!(e.completion().is_none());
+
+        let mut e = ed("!|");
+        e.type_with_completion("[", |_| true);
+        e.enter();
+        assert!(e.completion().is_none());
+        assert_eq!(show(&e), "![\n|");
     }
 
     #[test]

@@ -412,7 +412,7 @@ pub fn offer(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
 
 /// `title` as a link's text, escaping only what would make Markdown of
 /// it, so the note stays readable as it is.
-fn label(title: &str) -> String {
+pub fn label(title: &str) -> String {
     let mut out = String::new();
     for c in title.chars() {
         if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '~') {
