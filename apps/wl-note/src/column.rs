@@ -74,7 +74,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -413,6 +413,7 @@ pub struct Shown {
     pub content: Rc<Content>,
     /// Its text color.
     pub text: u32,
+    /// The stash's existing files, oldest first.
     pub files: Vec<FileLink>,
     /// The files of its image blocks.
     pub images: Vec<FileLink>,
@@ -491,7 +492,6 @@ pub enum Act {
     /// clear it.
     Due(String, Option<String>),
     Trash(String),
-    RemoveFile(String, PathBuf),
     /// Take a screenshot onto this note.
     Screenshot(String),
     /// Zoom this note, opening it, or zoom it back.
@@ -561,7 +561,6 @@ struct Sized {
 enum BarHit {
     /// The n-th file's icon.
     File(usize),
-    RemoveFile(usize),
     /// The shelf button (the back button, on the shelf).
     Shelf,
     Color,
@@ -1302,6 +1301,17 @@ impl Column {
             .map(|c| c.key.as_str())
     }
 
+    /// The notes whose file bars are visible, and the files they show.
+    pub fn visible_files(&self) -> impl Iterator<Item = (&str, &Path, &[FileLink])> {
+        [self.deck.open(), self.deck.revealed()]
+            .into_iter()
+            .flatten()
+            .filter_map(|key| {
+                let note = self.notes.get(key)?;
+                Some((key, note.dir.as_path(), note.files.as_slice()))
+            })
+    }
+
     /// A new style (`needs_new_surface` is false for it).
     pub fn set_style(&mut self, style: Style) {
         if style == self.style {
@@ -1411,9 +1421,7 @@ impl Column {
             })
             .map(|n| n.item.key.clone())
             .collect();
-        let files_before: Vec<(String, usize)> = (self.all_files.iter().flatten())
-            .filter_map(|v| Some((v.key.clone(), self.notes.get(&v.key)?.files.len())))
-            .collect();
+        let before = std::mem::take(&mut self.notes);
         self.notes = (notes.iter())
             .map(|n| {
                 let view = NoteView {
@@ -1442,12 +1450,29 @@ impl Column {
         // the newest are.
         let now = Instant::now();
         for view in self.all_files.iter_mut().flatten() {
-            let grew = (files_before.iter().find(|(k, _)| *k == view.key))
-                .zip(self.notes.get(&view.key))
-                .is_some_and(|((_, before), n)| n.files.len() > *before);
-            if grew {
+            let files = &self.notes[&view.key].files;
+            let old = before
+                .get(&view.key)
+                .map_or(&[][..], |n| n.files.as_slice());
+            if files.len() > old.len() {
                 view.scroll.to(0, now);
+            }
+            if files
+                .iter()
+                .map(|f| &f.path)
+                .ne(old.iter().map(|f| &f.path))
+            {
                 view.cursor = None;
+            }
+        }
+        if let Some((key, set)) = &mut self.selected_files {
+            set.retain(|path| {
+                self.notes
+                    .get(key)
+                    .is_some_and(|n| n.files.iter().any(|f| &f.path == path))
+            });
+            if set.is_empty() {
+                self.selected_files = None;
             }
         }
         // Previews only of the files shown.
@@ -2447,9 +2472,6 @@ impl Column {
         match hit {
             BarHit::File(_) => None,
             BarHit::Zoom => Some(Act::Zoom(key.to_string())),
-            BarHit::RemoveFile(i) => {
-                Some(Act::RemoveFile(key.into(), note.files.get(i)?.path.clone()))
-            }
             BarHit::Shelf => {
                 let i = self.view_index(key);
                 self.all_files[i] = (!self.showing_files(key)).then(|| ShelfView::new(key));
@@ -2532,9 +2554,7 @@ impl Column {
         }
         // A shelf item rises under the pointer, the one left settles.
         let item = |h: &Option<(String, BarHit)>| match h {
-            Some((k, BarHit::File(i) | BarHit::RemoveFile(i))) if self.showing_files(k) => {
-                Some((k.clone(), *i))
-            }
+            Some((k, BarHit::File(i))) if self.showing_files(k) => Some((k.clone(), *i)),
             _ => None,
         };
         let (old, new) = (item(&self.bar_hover), item(&next));
@@ -2658,10 +2678,7 @@ impl Column {
         let view = self.all_files[0].as_mut()?;
         let step = match event.keysym {
             Keysym::a | Keysym::A if mods.ctrl => {
-                let all = (files.iter())
-                    .filter(|f| f.path.exists())
-                    .map(|f| f.path.clone())
-                    .collect();
+                let all = files.iter().map(|f| f.path.clone()).collect();
                 self.selected_files = Some((key.into(), all));
                 self.kick();
                 return Some(Vec::new());
@@ -2720,27 +2737,18 @@ impl Column {
         (tilt, slot.map_or((0.0, 0.0), |s| s.paper.center()))
     }
 
-    /// The shelf item of `key` at (`x`, `y`): its file's index, its box,
-    /// and the point, all before the sheet's tilt.
-    fn shelf_at(&self, key: &str, x: f64, y: f64) -> Option<(usize, Rect, (f64, f64))> {
+    /// The index of the shelf item of `key` at (`x`, `y`).
+    fn shelf_at(&self, key: &str, x: f64, y: f64) -> Option<usize> {
         let shelf = self.shelf_layout(key)?;
         let (tilt, center) = self.sheet_turn(key);
         let (x, y) = rotate((x, y), center, -tilt);
         if !shelf.rows.contains(x, y) {
             return None;
         }
-        let (i, b, _) =
-            (shelf.items.into_iter()).find(|(_, b, l)| b.contains(x, y) || l.contains(x, y))?;
-        Some((i, b, (x, y)))
-    }
-
-    fn file_hit(&self, key: &str, i: usize, icon: Rect, x: f64, y: f64) -> BarHit {
-        let over = matches!(self.bar_hover.as_ref(), Some((k, BarHit::File(j) | BarHit::RemoveFile(j))) if k == key && *j == i);
-        if over && !self.notes[key].files[i].path.exists() && remove_rect(icon).contains(x, y) {
-            BarHit::RemoveFile(i)
-        } else {
-            BarHit::File(i)
-        }
+        shelf
+            .items
+            .into_iter()
+            .find_map(|(i, b, l)| (b.contains(x, y) || l.contains(x, y)).then_some(i))
     }
 
     /// What the pointer at (`x`, `y`) is on, topmost first.
@@ -2808,11 +2816,7 @@ impl Column {
         if layout.cameras.iter().any(near) {
             return Some((key, BarHit::Screenshot));
         }
-        if let Some((i, b, (x, y))) = self.shelf_at(&key, x, y) {
-            let hit = self.file_hit(&key, i, shelf_icon(b), x, y);
-            return Some((key, hit));
-        }
-        None
+        self.shelf_at(&key, x, y).map(|i| (key, BarHit::File(i)))
     }
 
     fn scroll_by(&mut self, d: f64) {
@@ -5420,7 +5424,7 @@ impl Column {
             return Some(plan);
         }
         if grid {
-            self.shelf_plan(key, &mut plan, hover);
+            self.shelf_plan(key, &mut plan);
         }
         if let Some((count, rect)) = layout.shelf {
             let lit = hover == Some(BarHit::Shelf);
@@ -5548,7 +5552,6 @@ impl Column {
             plan.icons
                 .push((self.icon_buffer(&icon, Some(ink)), rect, a));
         }
-        // The name of what is hovered.
         // The name of what is hovered (on the shelf, what the keys are on).
         let cursor = (self.all_files[self.view_index(key)].as_ref())
             .filter(|v| grid && v.key == key)
@@ -5560,13 +5563,11 @@ impl Column {
             _ => None,
         };
         let details = (shown.filter(|_| grid).and_then(|i| files.get(i))).map(|f| {
-            let exists = f.path.exists();
-            let mtime = (f.mtime.filter(|_| exists))
+            let mtime = f
+                .mtime
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
-            let size = f.size.filter(|_| exists);
-            let text = shelf::details(&bar::name(&f.path), size, mtime, &Local);
-            (text, !exists)
+            shelf::details(&bar::name(&f.path), f.size, mtime, &Local)
         });
         let zoom_label = match self.zoomed(key) {
             true => UNZOOM_LABEL,
@@ -5574,21 +5575,19 @@ impl Column {
         };
         let name = match hover {
             _ if details.is_some() => details,
-            Some(BarHit::File(i)) => files.get(i).map(|f| (bar::name(&f.path), !f.path.exists())),
-            Some(BarHit::RemoveFile(_)) => Some(("Remove missing link".into(), false)),
-            Some(BarHit::Shelf) if grid => Some(("Back to note".into(), false)),
-            Some(BarHit::Shelf) => Some((format!("All files ({})", files.len()), false)),
-            Some(BarHit::Color) => Some((
+            Some(BarHit::File(i)) => files.get(i).map(|f| bar::name(&f.path)),
+            Some(BarHit::Shelf) if grid => Some("Back to note".into()),
+            Some(BarHit::Shelf) => Some(format!("All files ({})", files.len())),
+            Some(BarHit::Color) => Some(
                 if pin == Pin::Locked {
                     "The frontmatter doesn't parse"
                 } else {
                     "Change color"
                 }
                 .into(),
-                false,
-            )),
-            Some(BarHit::Swatch(color)) => Some((bar::color_name(color), false)),
-            Some(BarHit::Clock) => Some((
+            ),
+            Some(BarHit::Swatch(color)) => Some(bar::color_name(color)),
+            Some(BarHit::Clock) => Some(
                 if pin == Pin::Locked {
                     "The frontmatter doesn't parse"
                 } else if due.is_some() {
@@ -5597,32 +5596,30 @@ impl Column {
                     "Set a due time"
                 }
                 .into(),
-                false,
-            )),
-            Some(BarHit::Due(None)) => Some(("Clear the due time".into(), false)),
+            ),
+            Some(BarHit::Due(None)) => Some("Clear the due time".into()),
             Some(BarHit::Due(Some(preset))) => {
                 let now = due::now();
                 let all = due::presets(now, &Local, self.style.morning, self.style.evening);
                 all.into_iter()
                     .find(|(p, _)| *p == preset)
-                    .map(|(p, d)| (format!("{}: {}", p.name(), d.when(&Local, now)), false))
+                    .map(|(p, d)| format!("{}: {}", p.name(), d.when(&Local, now)))
             }
-            Some(BarHit::Trash) => Some((
+            Some(BarHit::Trash) => Some(
                 if armed {
                     "Move to Trash?"
                 } else {
                     "Move to Trash"
                 }
                 .into(),
-                false,
-            )),
-            Some(BarHit::Archive) => Some((ARCHIVE_LABEL.to_string(), false)),
-            Some(BarHit::Screenshot) => Some(("Add a screenshot".into(), false)),
-            Some(BarHit::Zoom) => Some((zoom_label.into(), false)),
-            Some(BarHit::Pin) => Some((pin_label(&pin), false)),
+            ),
+            Some(BarHit::Archive) => Some(ARCHIVE_LABEL.to_string()),
+            Some(BarHit::Screenshot) => Some("Add a screenshot".into()),
+            Some(BarHit::Zoom) => Some(zoom_label.into()),
+            Some(BarHit::Pin) => Some(pin_label(&pin)),
             _ => None,
         };
-        if let Some((text, strike)) = name {
+        if let Some(text) = name {
             let control = matches!(
                 hover,
                 Some(
@@ -5646,7 +5643,7 @@ impl Column {
                 text,
                 color: ink,
                 width: width as i32,
-                strike,
+                strike: false,
                 tooltip: false,
                 badge: false,
             }) {
@@ -5750,7 +5747,7 @@ impl Column {
     /// The shelf's parts on `key`'s sheet, bottom first: the caption, the
     /// boards, and the items standing on them, each cut to the rows and
     /// turned with the sheet.
-    fn shelf_plan(&mut self, key: &str, plan: &mut BarPlan, hover: Option<BarHit>) {
+    fn shelf_plan(&mut self, key: &str, plan: &mut BarPlan) {
         let Some(shelf) = self.shelf_layout(key) else {
             return;
         };
@@ -5777,9 +5774,8 @@ impl Column {
                 });
             }
         };
-        let missing = files.iter().filter(|f| !f.exists).count();
         let caption = LineKey {
-            text: shelf::caption(count, missing),
+            text: shelf::caption(count),
             color: (ink & !0xff) | 0x99,
             width: match self.row_available.screenshot {
                 true => (shelf.caption.w - ICON - 6.0) as i32,
@@ -5807,13 +5803,10 @@ impl Column {
             let Some(f) = files.get(i) else {
                 continue;
             };
-            let lit = matches!(hover, Some(BarHit::File(j) | BarHit::RemoveFile(j)) if i == j);
-            let exists = if lit { f.path.exists() } else { f.exists };
             let selected = (self.selected_files.as_ref())
                 .is_some_and(|(k, set)| k == key && set.contains(&f.path));
             let lift = self.lift_of(key, i, now);
             let dy = -shelf::LIFT * lift;
-            let a = if exists { 1.0 } else { 0.4 };
             // The selection, and the keyboard's item, behind it.
             let keyed = cursor == Some(shelf::order(i, count));
             let cell = Rect::new(l.x, b.y - 2.0, l.w, l.bottom() - b.y + 2.0);
@@ -5835,18 +5828,13 @@ impl Column {
                     (img, r)
                 }))
             };
-            let shown = if exists {
-                print(self, false)
-            } else {
-                Some(None)
-            };
-            match shown {
+            match print(self, false) {
                 Some(Some((img, r))) => {
-                    piece(plan, &img, turn(r), rows, a);
+                    piece(plan, &img, turn(r), rows, 1.0);
                     if lift > 0.0
                         && let Some(Some((up, r))) = print(self, true)
                     {
-                        piece(plan, &up, turn(r), rows, a * lift);
+                        piece(plan, &up, turn(r), rows, lift);
                     }
                 }
                 Some(None) => {
@@ -5859,34 +5847,22 @@ impl Column {
                             w: SHELF_ICON,
                             h: SHELF_ICON,
                         };
-                        piece(plan, &image, turn(r), rows, a);
+                        piece(plan, &image, turn(r), rows, 1.0);
                     }
                 }
                 None => {}
-            }
-            if !exists && lit {
-                let close = self.named(&["builtin:close"]);
-                if let Some(buffer) = self.icon_buffer(&close, None) {
-                    let image = Sized {
-                        buffer,
-                        w: ICON,
-                        h: ICON,
-                    };
-                    let r = remove_rect(shelf_icon(b));
-                    piece(plan, &image, turn(r), rows, 1.0);
-                }
             }
             let label = LineKey {
                 text: bar::name(&f.path),
                 color: ink,
                 width: l.w as i32,
-                strike: !exists,
+                strike: false,
                 tooltip: false,
                 badge: false,
             };
             if let Some(line) = self.line(label) {
                 let r = Rect::new(l.x + (l.w - line.w) / 2.0, l.y, line.w, line.h);
-                piece(plan, &line, turn(r), rows, if exists { 1.0 } else { 0.6 });
+                piece(plan, &line, turn(r), rows, 1.0);
             }
         }
     }
@@ -6058,11 +6034,6 @@ fn shelf_icon(b: Rect) -> Rect {
 fn shelf_camera(caption: Rect) -> Rect {
     let y = caption.y + (caption.h - ICON) / 2.0;
     Rect::new(caption.right() - ICON, y, ICON, ICON)
-}
-
-fn remove_rect(icon: Rect) -> Rect {
-    let size = (icon.w * 0.65).min(12.0);
-    Rect::new(icon.right() - size, icon.y, size, size)
 }
 
 /// The note whose zoom button shows with the pointer on `on`: the

@@ -120,6 +120,8 @@ const MAX_PLACED: usize = 4096;
 /// frame callback), and for the outputs' frames.
 const SHOT_HIDE_WAIT: Duration = Duration::from_millis(300);
 const SHOT_CAPTURE_WAIT: Duration = Duration::from_secs(3);
+/// Recheck visible stashes for files outside the notes directory's watch.
+const STASH_REFRESH: Duration = Duration::from_secs(1);
 
 /// The window the notes follow.
 #[derive(Clone, Debug, PartialEq)]
@@ -250,6 +252,7 @@ pub struct WlNote {
     papers: Option<Rc<RefCell<Papers>>>,
     /// The columns: those shown, and those retiring.
     columns: Vec<Column>,
+    stash_timer: bool,
     file_offer: Option<FileOffer>,
     file_drop_serial: u64,
     save_timer: Option<RegistrationToken>,
@@ -320,6 +323,7 @@ impl WlNote {
             assets: None,
             papers: None,
             columns: Vec::new(),
+            stash_timer: false,
             file_offer: None,
             file_drop_serial: 0,
             save_timer: None,
@@ -915,6 +919,7 @@ impl WlNote {
         if std::mem::take(&mut self.dirty) {
             self.show_notes();
         }
+        self.rearm_stash_timer(core);
         self.update_row_availability(core);
         // Columns gone from their outputs, once their notes slid away.
         let before = self.columns.len();
@@ -1190,6 +1195,55 @@ impl WlNote {
             .collect()
     }
 
+    /// Read the stash in frontmatter order, leaving out missing paths
+    /// without changing the note. `join` also accepts absolute paths.
+    fn stash_files(dir: &Path, paths: &[PathBuf]) -> Vec<FileLink> {
+        paths
+            .iter()
+            .map(|p| FileLink::of(dir.join(p)))
+            .filter(|f| f.exists)
+            .collect()
+    }
+
+    /// Keep the original paths available even when every file is missing.
+    fn visible_stashes(&self) -> impl Iterator<Item = (&Path, &[PathBuf], &[FileLink])> {
+        self.columns
+            .iter()
+            .filter(|c| !c.retiring)
+            .flat_map(move |column| {
+                column.visible_files().filter_map(move |(key, dir, shown)| {
+                    let note = self.entry(Path::new(key)).map(|e| &e.note).or_else(|| {
+                        column
+                            .draft
+                            .as_ref()
+                            .filter(|d| d.key == key)
+                            .map(Draft::base)
+                    })?;
+                    (!note.meta.files.is_empty()).then_some((
+                        dir,
+                        note.meta.files.as_slice(),
+                        shown,
+                    ))
+                })
+            })
+    }
+
+    fn rearm_stash_timer(&mut self, core: &Core<Self>) {
+        if self.stash_timer || self.visible_stashes().next().is_none() {
+            return;
+        }
+        match core.timer(STASH_REFRESH, |app, _| {
+            app.stash_timer = false;
+            let changed = app
+                .visible_stashes()
+                .any(|(dir, paths, shown)| Self::stash_files(dir, paths).as_slice() != shown);
+            app.dirty |= changed;
+        }) {
+            Ok(_) => self.stash_timer = true,
+            Err(e) => warn!("stash refresh: {e}"),
+        }
+    }
+
     /// What the column shows of the note `path`.
     fn shown(
         &self,
@@ -1218,14 +1272,12 @@ impl WlNote {
             tilt: deck::tilt(&key, self.config.sheet.tilt),
             accent: overdue.then(|| self.config.overdue_color()),
         };
-        let content = Content::of_note(note, &list::name(path));
-        let files = (bar::files(&content.links).into_iter())
-            .map(FileLink::of)
-            .collect();
-        // The pictures' files, so their sizes are known by the time the
-        // note opens.
         let dir = self.path(&key);
         let dir = dir.parent().unwrap_or(self.index.dir()).to_path_buf();
+        let files = Self::stash_files(&dir, &note.meta.files);
+        let content = Content::of_note(note, &list::name(path));
+        // The pictures' files, so their sizes are known by the time the
+        // note opens.
         let images = match self.config.sheet.images {
             true => (markdown::image_blocks(note.body()).iter())
                 .filter_map(|b| markdown::image_path(&b.dest, &dir))
@@ -1633,16 +1685,6 @@ impl WlNote {
                 self.edit_note(&key, |note| note.set_due(due));
             }
             Act::Trash(key) => self.queue_trash(core, &key),
-            Act::RemoveFile(key, path) => {
-                if !path.exists() {
-                    self.edit_note(&key, |note| {
-                        if let Some(text) = markdown::remove_file(note, &path) {
-                            *note = Note::parse(text);
-                        }
-                        Ok(())
-                    });
-                }
-            }
             Act::Reorder(key, shown, gap) => self.reorder(&key, &shown, gap),
             Act::Screenshot(key) => {
                 if let Err(e) = self.start_screenshot(core, ShotTarget::Note(key)) {
@@ -3230,6 +3272,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_stash_shows_existing_files_without_changing_the_note() {
+        let dir = TempDir::new("stash-files");
+        let notes = dir.0.join("notes");
+        let work = notes.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let absolute = dir.0.join("first.pdf");
+        let relative = notes.join("second.png");
+        for path in [&absolute, &relative] {
+            std::fs::write(path, b"file").unwrap();
+        }
+        let path = work.join("stash.md");
+        let text = format!(
+            "+++\n# Keep the stash\nfiles = [{:?}, '../missing.pdf', '../second.png']\n+++\n",
+            absolute.to_str().unwrap(),
+        );
+        std::fs::write(&path, &text).unwrap();
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let uri = wl_shell_render::files::file_uri(&absolute);
+        std::fs::write(notes.join("legacy.md"), format!("[still a link]({uri})\n")).unwrap();
+        let app = app_with_hidden(&dir.0, &[]);
+        let shown = || app.shown(Path::new("work/stash.md"), None, None).unwrap();
+        let files = shown().files;
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, absolute);
+        assert_eq!(files[1].path, work.join("../second.png"));
+        assert!(files.iter().all(|f| f.exists));
+
+        let legacy = app.shown(Path::new("legacy.md"), None, None).unwrap();
+        assert_eq!(legacy.content.links, [uri]);
+        assert!(legacy.files.is_empty());
+
+        std::fs::remove_file(&relative).unwrap();
+        let hidden = shown().files;
+        assert_eq!(hidden, files[..1]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
+
+        std::fs::write(relative, b"restored").unwrap();
+        let restored = shown().files;
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[1].path, files[1].path);
+    }
     #[test]
     fn the_hidden_drawer_lists_what_belongs_to_the_context() {
         let dir = TempDir::new("drawer-entries");

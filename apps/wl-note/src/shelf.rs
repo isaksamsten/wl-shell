@@ -7,7 +7,7 @@
 //!   3 and 6, grown to share the width (at most `ITEM_MAX`). A row is room
 //!   for the hover's lift, the item's box, its board and a one-line label
 //!   under the board: `ROW` px.
-//! - **Order.** Newest first, as in the bar: the last link in the text is
+//! - **Order.** Newest first: the last visible entry in the stash is
 //!   the first item.
 //! - **Scrolling** is by rows, eased over `SCROLL_TIME`, so the row at the
 //!   top may be cut off by the area's top (and one at the bottom by its
@@ -42,8 +42,8 @@ pub const LIFT_TIME: Duration = Duration::from_millis(100);
 /// The shelf in an area, scrolled to a row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
-    /// The items in view, newest first: the file's index (in the text's
-    /// order), its box and its label. Items stand on the box's bottom.
+    /// The items in view, newest first: the file's index in the visible
+    /// stash, its box and its label. Items stand on the box's bottom.
     pub items: Vec<(usize, Rect, Rect)>,
     /// One per row in view, the area's width.
     pub boards: Vec<Rect>,
@@ -215,15 +215,11 @@ pub fn ease(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
-/// The caption: how many files, and how many of them are missing.
-pub fn caption(count: usize, missing: usize) -> String {
-    let files = match count {
-        1 => "1 file".to_string(),
+/// The caption: how many files are visible.
+pub fn caption(count: usize) -> String {
+    match count {
+        1 => "1 file".into(),
         n => format!("{n} files"),
-    };
-    match missing {
-        0 => files,
-        n => format!("{files} · {n} missing"),
     }
 }
 
@@ -252,7 +248,6 @@ const MONTHS: [&str; 12] = [
 
 /// What the bar says of a file on the shelf: its name, size and the day
 /// it was last changed (`report.pdf · 2.1 MB · Tue 24 Nov`), in `zone`.
-/// A missing file is its name.
 pub fn details(name: &str, bytes: Option<u64>, mtime: Option<i64>, zone: &dyn Zone) -> String {
     let mut out = name.to_string();
     if let Some(b) = bytes {
@@ -293,10 +288,9 @@ mod tests {
                 assert!(pair[0].1.right() <= pair[1].1.x, "{w}: items overlap");
             }
             assert!(row.iter().all(|(_, b, _)| b.w <= ITEM_MAX));
-            assert!(
-                row.iter()
-                    .all(|(_, b, l)| inside(b, &s.rows) && inside(l, &s.rows))
-            );
+            assert!(row
+                .iter()
+                .all(|(_, b, l)| inside(b, &s.rows) && inside(l, &s.rows)));
         }
     }
 
@@ -338,11 +332,10 @@ mod tests {
                         seen[*i] = true;
                     }
                 }
-                assert!(
-                    s.boards
-                        .iter()
-                        .all(|r| r.bottom() > s.rows.y && r.y < s.rows.bottom())
-                );
+                assert!(s
+                    .boards
+                    .iter()
+                    .all(|r| r.bottom() > s.rows.y && r.y < s.rows.bottom()));
             }
             assert!(seen.iter().all(|s| *s), "{h} {count}: {seen:?}");
             // Scrolled to the end, the oldest is there.
@@ -401,8 +394,8 @@ mod tests {
 
     #[test]
     fn what_the_bar_says() {
-        assert_eq!(caption(1, 0), "1 file");
-        assert_eq!(caption(12, 2), "12 files · 2 missing");
+        assert_eq!(caption(1), "1 file");
+        assert_eq!(caption(12), "12 files");
         assert_eq!(size(512), "512 B");
         assert_eq!(size(3400), "3.4 kB");
         assert_eq!(size(2_100_000), "2.1 MB");
@@ -414,6 +407,5 @@ mod tests {
             details("report.pdf", Some(2_100_000), Some(t), &Fixed(0)),
             "report.pdf · 2.1 MB · Tue 24 Nov"
         );
-        assert_eq!(details("gone.pdf", None, None, &Fixed(60)), "gone.pdf");
     }
 }

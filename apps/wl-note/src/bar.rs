@@ -1,28 +1,10 @@
-//! A sheet's file bar: the shelf button, with how many files the note
-//! links (`file://` links) on it, which opens the shelf (shelf.rs) of all
-//! of them; and the controls. Pure, unit tested.
+//! A sheet's file bar: the shelf button, with a count of visible stash
+//! files, and the controls. Pure, unit tested.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use wl_shell_notes::{Color, PRESETS};
 use wl_shell_ui::Rect;
-
-use wl_shell_render::files;
-
-/// The local files `links` (a note's link destinations) point at, each
-/// once, in order.
-pub fn files(links: &[String]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for link in links {
-        if let Some(path) = files::uri_path(link.trim())
-            && !out.contains(&path)
-        {
-            out.push(path);
-        }
-    }
-    out
-}
 
 /// The count on the shelf button: how many files the note has, `9+`
 /// past nine; None without any.
@@ -163,25 +145,6 @@ mod tests {
             assert!(end[0].x >= left && end.last().unwrap().right() <= dot.x);
             assert!(end.windows(2).all(|rs| rs[0].right() <= rs[1].x + 1e-9));
         }
-    }
-
-    #[test]
-    fn local_files_once() {
-        let links = [
-            "file:///home/a/report.pdf".to_string(),
-            "https://example.com".into(),
-            "file:///home/a/My%20Budget.ods".into(),
-            "file:///home/a/report.pdf".into(),
-            "notes/other.md".into(),
-        ];
-        assert_eq!(
-            files(&links),
-            [
-                PathBuf::from("/home/a/report.pdf"),
-                PathBuf::from("/home/a/My Budget.ods")
-            ]
-        );
-        assert_eq!(name(&files(&links)[1]), "My Budget.ods");
     }
 
     #[test]
