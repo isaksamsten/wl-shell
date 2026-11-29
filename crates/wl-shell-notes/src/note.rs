@@ -15,16 +15,18 @@
 //! Every key is optional, and a file without a frontmatter is a note too:
 //! a global one, in the default color. Unknown keys are kept. A
 //! frontmatter that doesn't parse leaves the note global (with the error
-//! in `Note::error`), and `set` refuses to touch it. Smaller problems (a
-//! glob, a color or a `due` that doesn't parse) are `Note::warnings`.
+//! in `Note::error`), and `set` refuses to touch it. Smaller problems (bad
+//! globs, colors, due dates or file entries) are `Note::warnings`.
 //!
 //! `set` edits the frontmatter with `toml_edit`, so comments, key order and
 //! formatting survive, and never touches the body. The line endings of the
 //! file (LF or CRLF) are kept.
 
+use std::fmt::Write as _;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, TableLike};
+use toml_edit::{Array, Document, DocumentMut, Item, TableLike, Value};
 
 use crate::due::Due;
 use crate::matcher::{Matcher, Window};
@@ -71,6 +73,8 @@ pub struct Meta {
     pub color: Option<Color>,
     /// When the note is due, if it says.
     pub due: Option<Due>,
+    /// Stashed paths, oldest first. Relative paths are stored as written.
+    pub files: Vec<PathBuf>,
 }
 
 impl Meta {
@@ -91,8 +95,8 @@ pub struct Note {
     pub meta: Meta,
     /// Why the frontmatter doesn't parse; the note is global then.
     pub error: Option<String>,
-    /// Parts of the frontmatter that were left out: globs and colors that
-    /// don't parse.
+    /// Parts of the frontmatter that were left out, such as invalid globs,
+    /// colors, due dates or file entries.
     pub warnings: Vec<String>,
 }
 
@@ -299,7 +303,13 @@ impl Note {
             if !front.ends_with('\n') {
                 front.push_str(nl);
             }
-            format!("{bom}+++{nl}{front}+++{nl}{body}")
+            if let Some(range) = &self.front {
+                let opening = &self.source[..range.start];
+                let closing = &self.source[range.end..self.body];
+                format!("{opening}{front}{closing}{body}")
+            } else {
+                format!("{bom}+++{nl}{front}+++{nl}{body}")
+            }
         };
         *self = Note::parse(text);
         Ok(())
@@ -309,6 +319,79 @@ impl Note {
     /// else as it is.
     pub fn set_due(&mut self, due: Option<toml_edit::Datetime>) -> Result<(), String> {
         self.set("due", due.map(toml_edit::value))
+    }
+
+    /// Add paths to the stash. Paths already present move to the end, in
+    /// the order given. Paths need not exist and are not resolved here.
+    pub fn add_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut files = self.meta.files.clone();
+        for path in paths {
+            files.retain(|file| file != path);
+            files.push(path.clone());
+        }
+        self.set_files(&files)
+    }
+
+    /// Remove paths from the stash, not from the body or the filesystem.
+    pub fn remove_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<_> = self
+            .meta
+            .files
+            .iter()
+            .filter(|file| !paths.contains(file))
+            .cloned()
+            .collect();
+        if self.error.is_none() && files.len() == self.meta.files.len() {
+            return Ok(());
+        }
+        self.set_files(&files)
+    }
+
+    fn set_files(&mut self, files: &[PathBuf]) -> Result<(), String> {
+        self.edit(|doc| {
+            let old = doc
+                .get("files")
+                .map(|item| item.as_array().ok_or("files: expected a list of paths"))
+                .transpose()?;
+            let comments = old.map(array_comments).unwrap_or_default();
+            if files.is_empty() {
+                return remove_files_key(doc, &comments);
+            }
+
+            let mut array = Array::new();
+            if let Some(old) = old {
+                *array.decor_mut() = old.decor().clone();
+            }
+            let multiline = files.len() > 1;
+            for path in files {
+                let mut value = file_value(path)?;
+                if multiline {
+                    value.decor_mut().set_prefix("\n  ");
+                }
+                array.push_formatted(value);
+            }
+            if multiline {
+                array.set_trailing_comma(true);
+                array.set_trailing("\n");
+            }
+            doc["files"] = toml_edit::value(array);
+            // Keep comments from inside the array even when it becomes inline.
+            if !comments.is_empty()
+                && let Some(mut key) = doc.key_mut("files")
+            {
+                let decor = key.leaf_decor_mut();
+                let prefix = decor.prefix().and_then(|s| s.as_str()).unwrap_or("");
+                let (above, indent) = prefix.split_at(prefix.rfind('\n').map_or(0, |i| i + 1));
+                decor.set_prefix(format!("{above}{comments}{indent}"));
+            }
+            Ok(())
+        })
     }
 
     /// Whether one of the note's own matchers matches `window`: it is
@@ -406,6 +489,71 @@ impl Note {
     }
 }
 
+/// Use a single-line TOML string even for a path containing a newline.
+fn file_value(path: &Path) -> Result<Value, String> {
+    let path = path.to_str().ok_or("files: path is not valid UTF-8")?;
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            c if c.is_ascii_control() => write!(quoted, "\\u{:04X}", u32::from(c)).unwrap(),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())
+}
+
+/// The array is reformatted on write; save its interior comments first.
+fn array_comments(array: &Array) -> String {
+    let mut comments = String::new();
+    for whitespace in array
+        .iter()
+        .flat_map(|v| [v.decor().prefix(), v.decor().suffix()])
+        .flatten()
+        .chain(std::iter::once(array.trailing()))
+    {
+        for line in whitespace.as_str().unwrap_or("").lines() {
+            if line.trim_start().starts_with('#') {
+                comments.push_str(line);
+                comments.push('\n');
+            }
+        }
+    }
+    comments
+}
+
+/// Removing a TOML key normally takes its leading and inline comments
+/// with it. Use the key and value spans to leave them where the key was.
+fn remove_files_key(doc: &mut DocumentMut, comments: &str) -> Result<(), String> {
+    let mut text = doc.to_string();
+    let parsed = Document::parse(text.as_str()).map_err(|e| e.to_string())?;
+    let key = parsed.key("files").and_then(|k| k.span());
+    let value = parsed.get("files").and_then(Item::span);
+    let (Some(key), Some(value)) = (key, value) else {
+        return Err("files: could not locate the stash in the frontmatter".into());
+    };
+    let start = text[..key.start].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[value.end..]
+        .find('\n')
+        .map_or(text.len(), |i| value.end + i + 1);
+    let mut replacement = comments.to_owned();
+    let suffix = text[value.end..end].trim_start_matches([' ', '\t']);
+    if suffix.starts_with('#') {
+        replacement.push_str(&text[start..key.start]);
+        replacement.push_str(suffix);
+    }
+    text.replace_range(start..end, &replacement);
+    *doc = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The text of the ATX heading (`# Title`) on `body`'s first line that
 /// isn't blank, if it is one.
 fn heading(body: &str) -> Option<&str> {
@@ -491,6 +639,19 @@ fn parse_meta(toml: &str) -> Result<(Meta, Vec<String>), String> {
             Err(()) => warnings.push(
                 "due: expected a date or datetime, such as 2026-11-20 or 2026-11-20T09:00".into(),
             ),
+        }
+    }
+    if let Some(item) = doc.get("files") {
+        if let Some(array) = item.as_array() {
+            for (i, value) in array.iter().enumerate() {
+                if let Some(path) = value.as_str() {
+                    meta.files.push(PathBuf::from(path));
+                } else {
+                    warnings.push(format!("files: entry {} is not a string", i + 1));
+                }
+            }
+        } else {
+            warnings.push("files: expected a list of paths".into());
         }
     }
     Ok((meta, warnings))
@@ -848,5 +1009,116 @@ mod tests {
         n.set_due(None).unwrap();
         assert_eq!(n.text(), text);
         assert!(n.due().is_none());
+    }
+
+    #[test]
+    fn files_parse_in_order_and_warn_about_non_strings() {
+        let note = Note::parse(
+            "+++\napps = ['firefox']\nfiles = ['/tmp/report.pdf', 42, '../.files/scan.png', true]\n+++\nbody",
+        );
+        assert_eq!(
+            note.meta.files,
+            ["/tmp/report.pdf", "../.files/scan.png"].map(PathBuf::from)
+        );
+        assert_eq!(note.warnings.len(), 2);
+        assert!(note.warnings.iter().all(|w| w.starts_with("files: ")));
+        assert!(note.error.is_none() && note.matches(Some(&w("firefox", ""))));
+
+        let note = Note::parse("+++\nfiles = '/tmp/report.pdf'\ncolor = 'pink'\n+++\n");
+        assert!(note.error.is_none() && note.meta.files.is_empty());
+        assert_eq!(note.warnings.len(), 1);
+        assert_eq!(note.meta.color, Some(Color::Preset("pink")));
+    }
+
+    #[test]
+    fn files_round_trip_without_frontmatter() {
+        let text = "\u{feff}# Body\n\n[old link](file:///tmp/old.pdf)\n";
+        let mut note = Note::parse(text);
+        assert!(note.meta.files.is_empty());
+        let files = [PathBuf::from("/tmp/report.pdf")];
+        note.add_files(&files).unwrap();
+        assert_eq!(
+            note.text(),
+            "\u{feff}+++\nfiles = [\"/tmp/report.pdf\"]\n+++\n# Body\n\n[old link](file:///tmp/old.pdf)\n"
+        );
+        assert_eq!(note.meta.files, files);
+        note.remove_files(&files).unwrap();
+        assert_eq!(note.text(), text);
+        assert!(note.meta.files.is_empty());
+    }
+
+    #[test]
+    fn files_round_trip_beside_other_metadata() {
+        let text = "+++  \n# keep\ncolor  = 'pink' # paper\n\n[[match]]\napp = 'foot'\n+++\t";
+        let mut note = Note::parse(text);
+        let files = ["/tmp/a space.pdf", "../.files/scan.png"].map(PathBuf::from);
+        note.add_files(&files).unwrap();
+        assert_eq!(
+            note.text(),
+            "+++  \n# keep\ncolor  = 'pink' # paper\nfiles = [\n  \"/tmp/a space.pdf\",\n  \"../.files/scan.png\",\n]\n\n[[match]]\napp = 'foot'\n+++\t"
+        );
+        assert_eq!(note.meta.files, files);
+        note.remove_files(&files).unwrap();
+        assert_eq!(note.text(), text);
+    }
+
+    #[test]
+    fn files_move_to_the_end_and_keep_comments_in_crlf_notes() {
+        let text = "+++\r\napps = ['foot']\r\n\r\n# above\r\n'files'  =  ['/a', '/b']  # stash\r\n# below\r\ncolor = 'pink'\r\n+++\r\n\r\nExact body\r\n";
+        let mut note = Note::parse(text);
+        note.add_files(&["/a", "/c", "/a"].map(PathBuf::from))
+            .unwrap();
+        assert_eq!(note.meta.files, ["/b", "/c", "/a"].map(PathBuf::from));
+        assert_eq!(
+            note.text(),
+            text.replace(
+                "['/a', '/b']",
+                "[\r\n  \"/b\",\r\n  \"/c\",\r\n  \"/a\",\r\n]"
+            )
+        );
+        note.remove_files(&["/b", "/missing", "/c"].map(PathBuf::from))
+            .unwrap();
+        assert_eq!(note.meta.files, [PathBuf::from("/a")]);
+        assert_eq!(note.text(), text.replace("['/a', '/b']", "[\"/a\"]"));
+        note.remove_files(&[PathBuf::from("/a")]).unwrap();
+        assert_eq!(
+            note.text(),
+            text.replace("'files'  =  ['/a', '/b']  # stash", "# stash")
+        );
+    }
+
+    #[test]
+    fn files_keep_comments_inside_the_array_when_it_shrinks() {
+        let text = "+++\nfiles = [\n  # a path\n  '/a', # another path\n  '/b',\n  # last comment\n]\n+++\n";
+        let mut note = Note::parse(text);
+        note.remove_files(&[PathBuf::from("/a")]).unwrap();
+        assert_eq!(
+            note.text(),
+            "+++\n  # a path\n # another path\n  # last comment\nfiles = [\"/b\"]\n+++\n"
+        );
+    }
+
+    #[test]
+    fn files_escape_paths_on_a_single_line() {
+        let mut note = Note::parse("body");
+        let files = [PathBuf::from(
+            "../.files/with \"quotes\" \\ and\n+++\nnewlines",
+        )];
+        note.add_files(&files).unwrap();
+        assert_eq!(note.meta.files, files);
+        assert_eq!(note.body(), "body");
+        assert_eq!(note.frontmatter().unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn files_do_not_overwrite_broken_frontmatter() {
+        for text in [
+            "+++\napps = [\n+++\nbody",
+            "+++\n[files]\npath = '/a'\n+++\nbody",
+        ] {
+            let mut note = Note::parse(text);
+            assert!(note.add_files(&[PathBuf::from("/b")]).is_err());
+            assert_eq!(note.text(), text);
+        }
     }
 }
