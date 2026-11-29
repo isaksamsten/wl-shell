@@ -1,17 +1,15 @@
-//! What drops and pastes bring (links to files, text, links with their
-//! titles, or an image kept with the notes), and its representation in a
-//! note's Markdown.
+//! What drops and pastes bring: files for the stash, images saved with
+//! the notes, or text (including web links).
 //!
 //! Only a file list, a link, images and text are ever read. A drag's
 //! other types stay unread: GTK sources list `DELETE`, and a read of it
 //! is how a move's target tells the source to delete the original.
 
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use wl_shell_render::files::{file_uri, uri_list, uri_path};
+use wl_shell_notes::Note;
+use wl_shell_render::files::uri_list;
 
 pub const URI_LIST: &str = "text/uri-list";
 
@@ -58,11 +56,21 @@ pub fn readable(mimes: &[String]) -> Vec<String> {
     let find = |mime: &str| mimes.iter().find(|m| is(m, mime)).cloned();
     let links: Vec<_> = find(URI_LIST).into_iter().chain(find(LINK)).collect();
     let images = IMAGES.iter().filter_map(|(m, _)| find(m));
-    let text = TEXT.into_iter().find_map(find);
+    let text = preferred_text(mimes);
     match links.is_empty() {
         false => links.into_iter().chain(images).chain(text).collect(),
         true => text.into_iter().chain(images).collect(),
     }
+}
+
+/// The preferred plain text type, if the offer has one.
+pub fn preferred_text(mimes: &[String]) -> Option<String> {
+    TEXT.into_iter()
+        .find_map(|mime| mimes.iter().find(|m| is(m, mime)).cloned())
+}
+
+pub fn is_text(mime: &str) -> bool {
+    TEXT.iter().any(|t| is(mime, t))
 }
 
 /// What one read of a drop's or paste's types gave.
@@ -70,21 +78,33 @@ pub fn readable(mimes: &[String]) -> Vec<String> {
 pub enum Read {
     /// Take this.
     Take(Dropped),
-    /// An image, to save with this extension and link (`keep_image`),
-    /// with what waits in the fallback as its source.
+    /// An image, to save with this extension (`keep_image`).
     Image(&'static str),
     /// Nothing usable: read the next type.
     Next,
+}
+
+impl Read {
+    /// Keep an image as a file only. The caller takes the waiting link
+    /// only if no usable payload (including a saved image) comes.
+    pub fn keep(self, notes: &Path, data: &[u8]) -> Result<Option<Dropped>, String> {
+        match self {
+            Self::Take(dropped) => Ok(Some(dropped)),
+            Self::Image(ext) => {
+                keep_image(notes, ext, data).map(|path| Some(Dropped::Files(vec![path])))
+            }
+            Self::Next => Ok(None),
+        }
+    }
 }
 
 /// What `data` of type `mime` gives, `rest` being the types still to
 /// read.
 ///
 /// A web link (from the list, or with its title) waits in `fallback`
-/// while an image or a link with a title may still come: it is an
-/// image's source, a later link replaces it, and a text type (the same
-/// URL, from a browser) takes it instead. Once nothing else comes, take
-/// `fallback`.
+/// while an image or a link with a title may still come. A later link
+/// replaces it, and a plain text type (the same URL, from a browser)
+/// takes it instead. Once nothing else comes, take `fallback`.
 pub fn read(mime: &str, data: &[u8], rest: &[String], fallback: &mut Option<Dropped>) -> Read {
     if is_image(mime) {
         return match image_ext(mime, data) {
@@ -92,7 +112,7 @@ pub fn read(mime: &str, data: &[u8], rest: &[String], fallback: &mut Option<Drop
             None => Read::Next,
         };
     }
-    if TEXT.iter().any(|t| is(mime, t))
+    if is_text(mime)
         && let Some(link) = fallback.take()
     {
         return Read::Take(link);
@@ -222,33 +242,22 @@ pub fn save_image(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> io::Result<
     ))
 }
 
-/// Keep an image that came as data (`Read::Image`) in the notes
-/// directory `notes`, named after the time, and give it as a file to
-/// link, with the link it came from (`read`'s fallback) as its source.
-pub fn keep_image(
-    notes: &Path,
-    ext: &str,
-    data: &[u8],
-    source: Option<Dropped>,
-) -> Result<Dropped, String> {
-    let dir = notes.join(IMAGES_DIR);
-    let path = save_image(&dir, &crate::create::now_stem(), ext, data)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(match source {
-        Some(Dropped::Text(source)) => Dropped::Image { path, source },
-        _ => Dropped::Files(vec![path]),
-    })
+/// Keep an image that came as data in the notes directory, named after
+/// the time, and return its path.
+pub fn keep_image(notes: &Path, ext: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let dir = std::path::absolute(notes.join(IMAGES_DIR))
+        .map_err(|e| format!("{}: {e}", notes.display()))?;
+    save_image(&dir, &crate::create::now_stem(), ext, data)
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// What a drop or paste brings.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dropped {
-    /// Local files, to link.
+    /// Local files, for the stash.
     Files(Vec<PathBuf>),
     /// Text (a lone URL already as `<url>`, a titled one as a link).
     Text(String),
-    /// An image kept with the notes, and the link it came from.
-    Image { path: PathBuf, source: String },
 }
 
 impl Dropped {
@@ -273,27 +282,13 @@ impl Dropped {
         }
     }
 
-    /// What to add at the end of `body` for it, preserving all old bytes.
-    /// An image's source is a paragraph after it.
-    pub fn append(&self, body: &str, newline: &str) -> String {
+    /// A new note's body and files. Unlike a text drop, a plain text
+    /// paste into a new note keeps its original whitespace.
+    pub fn into_note_parts(self, paste: bool) -> (Option<String>, Vec<PathBuf>) {
         match self {
-            Dropped::Files(paths) => append(body, paths, newline),
-            Dropped::Text(text) => append_text(body, text, newline),
-            Dropped::Image { path, source } => {
-                let mut out = append(body, std::slice::from_ref(path), newline);
-                out += &append_text(&format!("{body}{out}"), source, newline);
-                out
-            }
-        }
-    }
-
-    /// What to paste at the editor's byte offset `at` in `body`: files in
-    /// their own block, text right there.
-    pub fn insert(&self, body: &str, at: usize) -> String {
-        match self {
-            Dropped::Files(paths) => insert(body, at, paths),
-            Dropped::Text(text) => text_lines(text).collect::<Vec<_>>().join("\n"),
-            Dropped::Image { .. } => insert_block(body, at, |before| self.append(before, "\n")),
+            Self::Files(paths) => (None, paths),
+            Self::Text(text) if paste => (Some(text), Vec::new()),
+            Self::Text(text) => (Some(append_text("", &text, "\n")), Vec::new()),
         }
     }
 }
@@ -318,18 +313,89 @@ fn block_start(body: &str, newline: &str) -> String {
 
 /// The lines of dropped text, without the blank space around it or at
 /// their ends (a non-breaking space too, which apps add).
-fn text_lines(text: &str) -> impl Iterator<Item = &str> {
+pub fn text_lines(text: &str) -> impl Iterator<Item = &str> {
     text.trim().lines().map(str::trim_end)
 }
 
 /// `text` as a block of its own after `body`, in `newline`s.
-fn append_text(body: &str, text: &str, newline: &str) -> String {
+pub fn append_text(body: &str, text: &str, newline: &str) -> String {
     let mut out = block_start(body, newline);
     for line in text_lines(text) {
         out.push_str(line);
         out.push_str(newline);
     }
     out
+}
+
+/// Append a text drop to a closed note or a filled template.
+pub fn append_to_note(note: &Note, added: &str) -> String {
+    let mut text = note.text().to_owned();
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    if note.body().is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push_str(newline);
+    }
+    text.push_str(&append_text(note.body(), added, newline));
+    text
+}
+
+/// Make stash entries relative when both the note and the file are
+/// under `notes`. Scratch notes live elsewhere and can later be kept
+/// as regular notes, so their imported paths stay absolute.
+pub fn stash_paths(notes: &Path, note_dir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let notes = absolute(notes);
+    let note_dir = absolute(note_dir);
+    let from = note_dir.strip_prefix(&notes).ok();
+    paths
+        .iter()
+        .map(|path| {
+            let path = absolute(path);
+            // A file dragged out of a subfolder's stash can contain `..`.
+            let resolved = path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+                .then(|| path.canonicalize().ok())
+                .flatten();
+            let clean = resolved.as_deref().unwrap_or(&path);
+            match (from, clean.strip_prefix(&notes)) {
+                (Some(from), Ok(to)) => {
+                    let common = from
+                        .components()
+                        .zip(to.components())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let up = from.components().count() - common;
+                    let mut local: PathBuf = std::iter::repeat_n("..", up).collect();
+                    local.extend(to.components().skip(common));
+                    if local.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        local
+                    }
+                }
+                _ => path,
+            }
+        })
+        .collect()
+}
+
+/// Reuse an existing spelling of the same path on a re-drop, so an
+/// absolute entry and its relative equivalent don't become duplicates.
+pub fn add_to_stash(
+    note: &mut Note,
+    notes: &Path,
+    dir: &Path,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    let mut paths = stash_paths(notes, dir, paths);
+    let existing: Vec<_> = note.meta.files.iter().map(|path| dir.join(path)).collect();
+    let comparable = stash_paths(notes, dir, &existing);
+    for path in &mut paths {
+        if let Some(i) = comparable.iter().position(|p| p == path) {
+            *path = note.meta.files[i].clone();
+        }
+    }
+    note.add_files(&paths)
 }
 
 pub fn offer(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
@@ -342,20 +408,6 @@ pub fn offer(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
         (URI_LIST.into(), uri_list(paths).into_bytes()),
         ("text/plain".into(), plain.into_bytes()),
     ]
-}
-
-fn linked(body: &str) -> HashSet<PathBuf> {
-    Parser::new(body)
-        .filter_map(|event| match event {
-            Event::Start(Tag::Link { dest_url, .. }) => uri_path(&dest_url),
-            _ => None,
-        })
-        .collect()
-}
-
-pub fn keep_unlinked(paths: &mut Vec<PathBuf>, body: &str) {
-    let mut known = linked(body);
-    paths.retain(|path| known.insert(path.clone()));
 }
 
 /// `title` as a link's text, escaping only what would make Markdown of
@@ -371,179 +423,13 @@ fn label(title: &str) -> String {
     out
 }
 
-fn link(path: &Path) -> String {
-    let name = crate::bar::name(path);
-    let mut label = String::new();
-    for c in name.chars() {
-        if c.is_control() {
-            label.push(' ');
-        } else {
-            if c.is_ascii_punctuation() {
-                label.push('\\');
-            }
-            label.push(c);
-        }
-    }
-    // CommonMark decodes character references even in angle destinations.
-    let uri = file_uri(path).replace('&', "%26");
-    let label = if label.trim().is_empty() {
-        "file"
-    } else {
-        &label
-    };
-    format!("[{label}](<{uri}>)")
-}
-
-/// The last block is an unordered list whose items contain just file links.
-/// Use its marker and indentation, without rewriting any existing lines.
-fn trailing_list(body: &str) -> Option<&str> {
-    let (mut last, mut start, mut depth) = (None, None, 0);
-    for (event, range) in Parser::new(body).into_offset_iter() {
-        match event {
-            Event::Start(tag) => {
-                if depth == 0 {
-                    last = None;
-                    start = matches!(tag, Tag::List(None)).then_some(range.start);
-                }
-                depth += 1;
-            }
-            Event::End(tag) => {
-                depth -= 1;
-                if depth == 0 && tag == TagEnd::List(false) {
-                    last = Some(start?..range.end);
-                }
-            }
-            _ if depth == 0 => last = None,
-            _ => {}
-        }
-    }
-    let range = last?;
-    // Definitions and other invisible source after the list aren't a
-    // place to continue it, even if the parser emits no events for them.
-    if !body[range.end..].trim().is_empty() {
-        return None;
-    }
-    let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
-    let marker = &body[start..range.start + 1];
-    if !matches!(marker.as_bytes().last(), Some(b'-' | b'+' | b'*')) {
-        return None;
-    }
-    for line in body[start..range.end]
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let rest = line.strip_prefix(marker)?.strip_prefix([' ', '\t'])?;
-        let mut events = Parser::new(rest.trim());
-        if !matches!(events.next(), Some(Event::Start(Tag::Paragraph)))
-            || !matches!(events.next(), Some(Event::Start(Tag::Link { dest_url, .. })) if uri_path(&dest_url).is_some())
-            || !events.any(|e| e == Event::End(TagEnd::Link))
-            || events.next() != Some(Event::End(TagEnd::Paragraph))
-        {
-            return None;
-        }
-    }
-    Some(marker)
-}
-
-fn lines(paths: &[PathBuf], marker: &str, newline: &str) -> String {
-    paths
-        .iter()
-        .map(|p| format!("{marker} {}{newline}", link(p)))
-        .collect()
-}
-
-/// Append a block (or extend the final file list), preserving all old bytes.
-pub fn append(body: &str, paths: &[PathBuf], newline: &str) -> String {
-    let trailing = trailing_list(body);
-    let mut out = String::new();
-    if !body.is_empty() && !body.ends_with('\n') {
-        out.push_str(newline);
-    }
-    if trailing.is_none()
-        && !body.trim().is_empty()
-        && body
-            .lines()
-            .last()
-            .is_some_and(|line| !line.trim().is_empty())
-    {
-        out.push_str(newline);
-    }
-    out.push_str(&lines(paths, trailing.unwrap_or("-"), newline));
-    out
-}
-
-/// Insert at the editor's byte offset, keeping the file links in their own block.
-pub fn insert(body: &str, at: usize, paths: &[PathBuf]) -> String {
-    insert_block(body, at, |before| append(before, paths, "\n"))
-}
-
-/// Insert what `block` gives for the text before the editor's byte
-/// offset `at`, ending the line after it if more text follows there.
-fn insert_block(body: &str, at: usize, block: impl FnOnce(&str) -> String) -> String {
-    let (before, after) = body.split_at(at);
-    let mut text = block(before);
-    if !after.trim().is_empty()
-        && !after
-            .split('\n')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-    {
-        text.push('\n');
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use wl_shell_render::files::parse_uri_list;
 
     #[test]
-    fn grows_only_a_trailing_file_list() {
-        let paths = [PathBuf::from("/tmp/b [2](#.pdf")];
-        for body in [
-            "ordinary text",
-            "- ordinary item\n",
-            "- ordinary item\n\n- [a](file:///tmp/a)\n",
-            "```\n- [a](file:///tmp/a)\n```\n",
-        ] {
-            let suffix = append(body, &paths, "\n");
-            assert!(
-                suffix.starts_with(if body.ends_with('\n') {
-                    "\n- "
-                } else {
-                    "\n\n- "
-                }),
-                "{suffix:?}"
-            );
-            assert!(linked(&format!("{body}{suffix}")).contains(&paths[0]));
-        }
-        let body = "paragraph\r\n\r\n* [a](file:///tmp/a)\r\n";
-        let suffix = append(body, &paths, "\r\n");
-        assert!(suffix.starts_with("* "), "{suffix:?}");
-        assert!(suffix.ends_with("\r\n"));
-        assert_eq!(linked(&format!("{body}{suffix}")).len(), 2);
-    }
-
-    #[test]
-    fn places_links_at_the_editor_offset_and_undoes_them_together() {
-        let paths = [PathBuf::from("/tmp/file.pdf")];
-        let body = "åbcdef\n";
-        let at = "åbc".len();
-        let mut editor = crate::editor::Editor::new(body);
-        editor.set_caret(at, false);
-        editor.paste(&insert(body, at, &paths));
-        assert!(editor.text().starts_with("åbc\n\n- "));
-        assert!(editor.text().ends_with("\n\ndef\n"));
-        assert_eq!(linked(editor.text()), HashSet::from(paths));
-        editor.undo();
-        assert_eq!(editor.text(), body);
-    }
-
-    #[test]
-    fn local_drop_round_trip_and_no_duplicate_links() {
+    fn local_drop_round_trip() {
         let paths = vec![PathBuf::from("/tmp/a b.pdf"), PathBuf::from("/tmp/c#d.pdf")];
         let payload = offer(&paths);
         assert_eq!(payload[0].0, URI_LIST);
@@ -555,10 +441,6 @@ mod tests {
             payload[1],
             ("text/plain".into(), b"/tmp/a b.pdf\n/tmp/c#d.pdf".to_vec())
         );
-        let mut dropped = paths.clone();
-        dropped.push(paths[1].clone());
-        keep_unlinked(&mut dropped, "[existing](file:///tmp/a%20b.pdf)");
-        assert_eq!(dropped, paths[1..]);
     }
 
     fn strings(m: &[&str]) -> Vec<String> {
@@ -667,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_keeps_the_link_it_came_from() {
+    fn an_image_discards_the_link_it_came_from() {
         const PNG: &[u8] = b"\x89PNG\r\n\x1a\n rest";
         let rest = strings(&["text/x-moz-url", "image/png", "text/plain"]);
         let mut fallback = None;
@@ -678,25 +560,22 @@ mod tests {
         assert_eq!(read(LINK, &titled, &rest[1..], &mut fallback), Read::Next);
         let source = Dropped::Text("[The page](<https://a.se/page>)".into());
         assert_eq!(fallback, Some(source.clone()));
-        assert_eq!(
-            read("image/png", PNG, &rest[2..], &mut fallback),
-            Read::Image("png")
-        );
+        let image = read("image/png", PNG, &rest[2..], &mut fallback);
+        assert_eq!(image, Read::Image("png"));
+        let dir = std::env::temp_dir().join(format!("wl-note-image-drop-{}", std::process::id()));
+        let dropped = image.keep(&dir, PNG).unwrap().or(fallback.take()).unwrap();
+        let Dropped::Files(paths) = dropped else {
+            panic!("expected only the image")
+        };
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].parent(), Some(dir.join(IMAGES_DIR).as_path()));
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), PNG);
+        std::fs::remove_dir_all(dir).unwrap();
         // No image after all: the text type (the same URL) takes the link.
         let mut waiting = Some(source.clone());
         let plain = read("text/plain", b"https://a.se/page", &[], &mut waiting);
         assert_eq!(plain, Read::Take(source.clone()));
-        // The source is a paragraph after the image, in an edit too.
-        let image = Dropped::Image {
-            path: "/n/.files/x.png".into(),
-            source: "[The page](<https://a.se/page>)".into(),
-        };
-        let link = "- [x\\.png](<file:///n/.files/x.png>)\n";
-        let expected = format!("\n{link}\n[The page](<https://a.se/page>)\n");
-        assert_eq!(image.append("text\n", "\n"), expected);
-        assert_eq!(image.insert("text\n", 5), expected);
-        // More text after the drop point: it starts on a line of its own.
-        assert_eq!(image.insert("text\nmore", 5), format!("{expected}\n"));
+        assert_eq!(read(LINK, &titled, &[], &mut waiting), Read::Take(source));
     }
 
     #[test]
@@ -768,16 +647,19 @@ mod tests {
     #[test]
     fn dropped_text_is_its_own_block_or_goes_in_place() {
         // The non-breaking space Thunderbird puts first goes with the trim.
-        let text = Dropped::Text("\u{a0}pratade om SP1?\u{a0}\r\nVad tycker ni?\n".into());
+        let text = "\u{a0}pratade om SP1?\u{a0}\r\nVad tycker ni?\n";
         let expected = "pratade om SP1?\nVad tycker ni?\n";
-        assert_eq!(text.append("", "\n"), expected);
-        assert_eq!(text.append("a", "\n"), format!("\n\n{expected}"));
-        assert_eq!(text.append("a\n", "\n"), format!("\n{expected}"));
-        assert_eq!(text.append("a\n\n", "\n"), expected);
+        assert_eq!(append_text("", text, "\n"), expected);
+        assert_eq!(append_text("a", text, "\n"), format!("\n\n{expected}"));
+        assert_eq!(append_text("a\n", text, "\n"), format!("\n{expected}"));
+        assert_eq!(append_text("a\n\n", text, "\n"), expected);
         // After a file list, a paragraph of its own, not an item.
-        let after = text.append("- [a](file:///tmp/a)\n", "\r\n");
+        let after = append_text("- [a](file:///tmp/a)\n", text, "\r\n");
         assert_eq!(after, "\r\npratade om SP1?\r\nVad tycker ni?\r\n");
         // In an editor: right at the offset, as typed.
-        assert_eq!(text.insert("abc", 1), "pratade om SP1?\nVad tycker ni?");
+        assert_eq!(
+            text_lines(text).collect::<Vec<_>>().join("\n"),
+            expected.trim_end()
+        );
     }
 }

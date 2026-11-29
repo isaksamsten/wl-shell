@@ -70,6 +70,15 @@ impl Draft {
         self.error = None;
     }
 
+    /// An edit to the on-disk frontmatter alone: keep the body editor,
+    /// including any unsaved edits, its selection and its undo history.
+    pub fn updated_frontmatter(&mut self, note: Note) {
+        debug_assert_eq!(note.body(), self.base.body());
+        self.body_start = markdown::editable(&note);
+        self.base = note;
+        self.conflict = None;
+    }
+
     pub fn reload(&mut self, note: Note) {
         self.body_start = markdown::editable(&note);
         let text = &note.text()[self.body_start..];
@@ -161,6 +170,31 @@ mod tests {
         d.observe(Some(&source));
         assert!(d.editor.undo());
         assert!(d.dirty());
+    }
+
+    #[test]
+    fn a_stash_write_keeps_the_draft_caret_selection_and_undo() {
+        let base = "++ +\r\n# Title\r\n\r\nfirst\r\nsecond";
+        let mut d = Draft::new("note.md".into(), Note::parse(base));
+        d.editor.doc_end(false);
+        d.editor.insert("!");
+        d.editor.set_caret(4, true);
+        let caret = d.editor.caret();
+        let selection = d.editor.selection();
+        let mut note = Note::parse(base);
+        note.add_files(&[".files/shot.png".into()]).unwrap();
+        d.updated_frontmatter(note);
+        assert_eq!(d.base().body(), base);
+        assert_eq!(d.editor.caret(), caret);
+        assert_eq!(d.editor.selection(), selection);
+        assert!(d.dirty());
+        assert!(d.source().ends_with(&format!("{base}!")));
+        assert!(d.editor.undo());
+        assert!(!d.dirty());
+        assert_eq!(
+            d.base().meta.files,
+            [std::path::PathBuf::from(".files/shot.png")]
+        );
     }
 
     #[test]

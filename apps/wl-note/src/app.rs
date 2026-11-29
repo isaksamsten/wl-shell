@@ -161,11 +161,16 @@ struct FileDrop {
 struct PasteNote {
     surface: WlSurface,
     dir: PathBuf,
-    app: Option<String>,
+    target: PasteTarget,
     /// The types still to read if this one brings nothing.
     rest: Vec<String>,
     /// A web URL to take if no image comes (`files::read`).
     fallback: Option<files::Dropped>,
+}
+
+enum PasteTarget {
+    New(Option<String>),
+    Edit(u64),
 }
 
 fn clipboard_mimes(core: &Core<WlNote>) -> Vec<String> {
@@ -1592,26 +1597,7 @@ impl WlNote {
                     warn!("copying text: {e}");
                 }
             }
-            Act::Paste(serial) => {
-                let mimes = core.selection_mime_types();
-                if let Some(mime) = files::TEXT
-                    .into_iter()
-                    .find_map(|m| mimes.iter().find(|s| s.eq_ignore_ascii_case(m)))
-                {
-                    let surface = from.clone();
-                    if let Err(e) = core.read_selection(mime, move |app, core, data| {
-                        if core.input.keyboard_focus() == Some(&surface)
-                            && let Some(i) = app.column_at(&surface)
-                            && let Ok(text) = std::str::from_utf8(&data)
-                            && app.columns[i].paste(serial, text)
-                        {
-                            app.queue_save(core);
-                        }
-                    }) {
-                        warn!("pasting text: {e}");
-                    }
-                }
-            }
+            Act::Paste(serial) => self.paste_editor(core, from, serial),
             Act::File(path) => self.open_path(core, &path.to_string_lossy()),
             Act::Edit(key) => {
                 self.save_draft(i, false);
@@ -2175,7 +2161,7 @@ impl WlNote {
                 .scratch_context()
                 .cloned()
                 .ok_or("no window for a scratch note")?;
-            return self.write_scratch(&ctx, &new);
+            return self.write_scratch(&ctx, &new, &[]);
         }
         let app = match new.global {
             true => None,
@@ -2186,12 +2172,18 @@ impl WlNote {
             new.color.as_deref(),
             new.title.as_deref(),
             new.text.as_deref(),
+            &[],
             new.due.as_deref(),
         )?;
         self.write_new_note(core, &text)
     }
 
-    fn write_scratch(&mut self, ctx: &Ctx, new: &NewNote) -> Result<String, String> {
+    fn write_scratch(
+        &mut self,
+        ctx: &Ctx,
+        new: &NewNote,
+        files: &[PathBuf],
+    ) -> Result<String, String> {
         let index = self
             .scratch
             .as_ref()
@@ -2202,6 +2194,7 @@ impl WlNote {
             Some(new.color.as_deref().unwrap_or(&color)),
             new.title.as_deref(),
             new.text.as_deref(),
+            files,
             new.due.as_deref(),
         )?;
         let path = scratch::create(index.dir(), &ctx.id, &text)?;
@@ -2268,6 +2261,19 @@ impl WlNote {
         self.scan_scratch();
         self.dirty = true;
         Ok(new_key)
+    }
+
+    fn write_imported_note(
+        &mut self,
+        core: &mut Core<Self>,
+        app: Option<&str>,
+        body: Option<&str>,
+        paths: &[PathBuf],
+    ) -> Result<String, String> {
+        let dir = self.index.dir();
+        let files = files::stash_paths(dir, dir, paths);
+        let text = create::text(app, None, None, body, &files, None)?;
+        self.write_new_note(core, &text)
     }
 
     fn write_new_note(&mut self, core: &mut Core<Self>, text: &str) -> Result<String, String> {
@@ -2349,7 +2355,7 @@ impl WlNote {
 
     /// Write a new note from the template `key` (relative to the
     /// templates' directory) for the context's window, with what `add`
-    /// brings (links to files, or text), and return its key. It is
+    /// brings (files for the stash, or text), and return its key. It is
     /// attached to what the template names (`{app}` and `{window}` in it
     /// are the context's), global if it names nothing.
     fn template_note(
@@ -2375,7 +2381,30 @@ impl WlNote {
     }
 
     fn paste_note(&mut self, core: &mut Core<Self>, surface: &WlSurface) {
-        let mut mimes = clipboard_mimes(core);
+        let target = PasteTarget::New(self.window().map(|w| w.app_id.clone()));
+        self.start_paste(core, surface, target, clipboard_mimes(core));
+    }
+
+    fn paste_editor(&mut self, core: &mut Core<Self>, surface: &WlSurface, serial: u64) {
+        let Some(i) = self.column_at(surface) else {
+            return;
+        };
+        let mimes = core.selection_mime_types();
+        let mimes = if self.columns[i].drawer_kind().is_some() {
+            files::preferred_text(&mimes).into_iter().collect()
+        } else {
+            files::readable(&mimes)
+        };
+        self.start_paste(core, surface, PasteTarget::Edit(serial), mimes);
+    }
+
+    fn start_paste(
+        &mut self,
+        core: &mut Core<Self>,
+        surface: &WlSurface,
+        target: PasteTarget,
+        mut mimes: Vec<String>,
+    ) {
         if mimes.is_empty() {
             return;
         }
@@ -2383,7 +2412,7 @@ impl WlNote {
         let paste = PasteNote {
             surface: surface.clone(),
             dir: self.index.dir().to_path_buf(),
-            app: self.window().map(|w| w.app_id.clone()),
+            target,
             rest: mimes,
             fallback: None,
         };
@@ -2396,15 +2425,29 @@ impl WlNote {
             if app.index.dir() != paste.dir {
                 return;
             }
-            let read = files::read(&mime, &data, &paste.rest, &mut paste.fallback);
-            let dropped = match read {
-                files::Read::Take(dropped) => Some(dropped),
-                files::Read::Image(ext) => {
-                    files::keep_image(&paste.dir, ext, &data, paste.fallback.take())
-                        .map_err(|e| warn!("pasting an image: {e}"))
-                        .ok()
-                }
-                files::Read::Next => None,
+            let editor = if let PasteTarget::Edit(serial) = paste.target {
+                let Some(i) = app.column_at(&paste.surface).filter(|&i| {
+                    core.input.keyboard_focus() == Some(&paste.surface)
+                        && app.columns[i].accepts_paste(serial)
+                }) else {
+                    return;
+                };
+                Some(i)
+            } else {
+                None
+            };
+            let dropped = if editor.is_some() && files::is_text(&mime) && paste.fallback.is_none() {
+                // Plain text in the editor or drawer stays verbatim.
+                String::from_utf8(data)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(files::Dropped::Text)
+            } else {
+                files::read(&mime, &data, &paste.rest, &mut paste.fallback)
+                    .keep(&paste.dir, &data)
+                    .map_err(|e| warn!("pasting an image: {e}"))
+                    .ok()
+                    .flatten()
             };
             let dropped = match dropped {
                 Some(dropped) => dropped,
@@ -2417,15 +2460,28 @@ impl WlNote {
                     None => return,
                 },
             };
-            let body = match dropped {
-                files::Dropped::Text(text) => text,
-                other => other.append("", "\n"),
-            };
-            let result = create::text(paste.app.as_deref(), None, None, Some(&body), None)
-                .and_then(|text| app.write_new_note(core, &text));
-            match result {
-                Ok(key) => app.open_created(core, &paste.surface, &key),
-                Err(e) => warn!("pasting note: {e}"),
+            match (paste.target, editor, dropped) {
+                (PasteTarget::New(context), _, dropped) => {
+                    let (body, paths) = dropped.into_note_parts(true);
+                    match app.write_imported_note(core, context.as_deref(), body.as_deref(), &paths)
+                    {
+                        Ok(key) => app.open_created(core, &paste.surface, &key),
+                        Err(e) => warn!("pasting note: {e}"),
+                    }
+                }
+                (PasteTarget::Edit(serial), Some(i), files::Dropped::Text(text)) => {
+                    if app.columns[i].paste(serial, &text) {
+                        app.queue_save(core);
+                    }
+                }
+                (PasteTarget::Edit(_), Some(i), files::Dropped::Files(paths)) => {
+                    if let Some(key) = app.columns[i].draft.as_ref().map(|d| d.key.clone())
+                        && let Err(e) = app.add_to_stash(&key, &paths)
+                    {
+                        warn!("pasting files: {e}");
+                    }
+                }
+                (PasteTarget::Edit(_), None, _) => unreachable!(),
             }
         }) {
             warn!("reading clipboard: {e}");
@@ -2488,15 +2544,14 @@ impl WlNote {
         let serial = self.file_drop_serial;
         let read = core.dnd_receive(&mime.clone(), move |app, core, data| {
             let current = app.file_drop_serial == serial;
-            let read = files::read(&mime, &data, &mimes, &mut fallback);
-            let dropped = match read {
-                files::Read::Take(dropped) => Some(dropped),
-                files::Read::Image(ext) if app.index.dir() == drop.dir => {
-                    files::keep_image(&drop.dir, ext, &data, fallback.take())
-                        .map_err(|e| warn!("keeping the dropped image: {e}"))
-                        .ok()
-                }
-                files::Read::Image(_) | files::Read::Next => None,
+            let dropped = if app.index.dir() == drop.dir {
+                files::read(&mime, &data, &mimes, &mut fallback)
+                    .keep(&drop.dir, &data)
+                    .map_err(|e| warn!("keeping the dropped image: {e}"))
+                    .ok()
+                    .flatten()
+            } else {
+                None
             };
             if dropped.is_none() && current && !mimes.is_empty() {
                 return app.read_drop(core, drop, mimes, fallback);
@@ -2526,18 +2581,8 @@ impl WlNote {
         }
     }
 
-    fn drop_note(&self, key: &str) -> Result<Note, String> {
-        let path = self.path(key);
-        if let Some(d) = self
-            .columns
-            .iter()
-            .filter_map(|c| c.draft.as_ref())
-            .find(|d| d.key == key)
-            .or_else(|| self.detached_drafts.get(&path))
-        {
-            return Ok(Note::parse(d.source()));
-        }
-        read_note(&path)
+    fn read_drop_note(path: &Path) -> Result<Note, String> {
+        read_note(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .map(Note::parse)
             .ok_or_else(|| format!("{} is no longer there", path.display()))
@@ -2554,7 +2599,7 @@ impl WlNote {
         }
         match drop.target {
             FileTarget::New | FileTarget::NewScratch | FileTarget::NewGlobal => {
-                let body = dropped.append("", "\n");
+                let (body, paths) = dropped.into_note_parts(false);
                 let key = if matches!(drop.target, FileTarget::NewScratch) {
                     let ctx = drop.window.ok_or("no window for a scratch note")?;
                     if !core.toplevels().iter().any(|(_, t)| t.identifier == ctx.id) {
@@ -2563,9 +2608,10 @@ impl WlNote {
                     self.write_scratch(
                         &ctx,
                         &NewNote {
-                            text: Some(body),
+                            text: body,
                             ..NewNote::default()
                         },
+                        &paths,
                     )?
                 } else {
                     let context = if matches!(drop.target, FileTarget::NewGlobal) {
@@ -2573,64 +2619,89 @@ impl WlNote {
                     } else {
                         drop.app.as_deref()
                     };
-                    let text = create::text(context, None, None, Some(&body), None)?;
-                    self.write_new_note(core, &text)?
+                    self.write_imported_note(core, context, body.as_deref(), &paths)?
                 };
                 self.open_created(core, &drop.surface, &key);
             }
             FileTarget::Template(key) => {
+                let dropped = match dropped {
+                    files::Dropped::Files(paths) => {
+                        let dir = self.index.dir();
+                        files::Dropped::Files(files::stash_paths(dir, dir, &paths))
+                    }
+                    text => text,
+                };
                 let key = self.template_note(core, &key, Some(&dropped))?;
                 self.open_created(core, &drop.surface, &key);
             }
-            FileTarget::Note { key, editor } => {
-                self.add_to_note(&key, dropped, Some((&drop.surface, editor)))?;
-            }
+            FileTarget::Note { key, editor } => match dropped {
+                files::Dropped::Files(paths) => self.add_to_stash(&key, &paths)?,
+                files::Dropped::Text(text) => self.drop_text(&key, &text, &drop.surface, editor)?,
+            },
         }
         Ok(())
     }
 
-    /// Add `dropped` to the note `key`: to its draft if it is open (at
-    /// the editor's offset, if `at` is that column's surface and an
-    /// offset in it), else at the end of its file. Files it links already
-    /// aren't linked again.
-    fn add_to_note(
-        &mut self,
-        key: &str,
-        mut dropped: files::Dropped,
-        at: Option<(&WlSurface, Option<(usize, String)>)>,
-    ) -> Result<(), String> {
+    /// Add files to the on-disk frontmatter, not to the body editor.
+    fn add_to_stash(&mut self, key: &str, paths: &[PathBuf]) -> Result<(), String> {
         let path = self.path(key);
-        let note = self.drop_note(key)?;
-        if let files::Dropped::Files(paths) = &mut dropped {
-            files::keep_unlinked(paths, note.body());
-            if paths.is_empty() {
-                return Ok(());
+        if self.detached_drafts.contains_key(&path) {
+            return Err("reopen the note to resolve its unsaved draft before adding to it".into());
+        }
+        let mut note = Self::read_drop_note(&path)?;
+        let open = self
+            .columns
+            .iter()
+            .position(|c| c.draft.as_ref().is_some_and(|d| d.key == key));
+        if let Some(i) = open {
+            let draft = self.columns[i].draft.as_mut().unwrap();
+            if draft.dirty() && draft.base().body() != note.body() {
+                draft.observe(Some(note.text()));
+                self.columns[i].draft_changed();
+                return Err("resolve the note's unsaved changes before adding files".into());
             }
         }
+        let root = self.index.dir();
+        files::add_to_stash(&mut note, root, path.parent().unwrap_or(root), paths)?;
+        wl_shell_notes::write_atomic(&path, note.text())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(i) = open {
+            let draft = self.columns[i].draft.as_mut().unwrap();
+            if draft.base().body() == note.body() {
+                draft.updated_frontmatter(note);
+            } else {
+                draft.reload(note);
+                self.columns[i].draft_changed();
+            }
+        }
+        self.touch_note(&path);
+        for column in &mut self.columns {
+            column.stash_added(key);
+        }
+        Ok(())
+    }
+
+    fn drop_text(
+        &mut self,
+        key: &str,
+        added: &str,
+        surface: &WlSurface,
+        editor: Option<(usize, String)>,
+    ) -> Result<(), String> {
+        let path = self.path(key);
         if let Some(i) = self
             .columns
             .iter()
             .position(|c| c.draft.as_ref().is_some_and(|d| d.key == key))
         {
-            let editor = at
-                .filter(|(surface, _)| self.columns[i].surface() == *surface)
-                .and_then(|(_, editor)| editor);
-            self.columns[i].attach(key, editor, &dropped);
+            let editor = editor.filter(|_| self.columns[i].surface() == surface);
+            self.columns[i].attach_text(key, editor, added);
             self.save_draft(i, false);
         } else if self.detached_drafts.contains_key(&path) {
             return Err("reopen the note to resolve its unsaved draft before adding to it".into());
         } else {
-            let newline = if note.text().contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let added = dropped.append(note.body(), newline);
-            let mut text = note.text().to_owned();
-            if note.body().is_empty() && !text.is_empty() && !text.ends_with('\n') {
-                text.push_str(newline);
-            }
-            text.push_str(&added);
+            let note = Self::read_drop_note(&path)?;
+            let text = files::append_to_note(&note, added);
             wl_shell_notes::write_atomic(&path, &text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             self.touch_note(&path);
@@ -2863,7 +2934,7 @@ impl WlNote {
     }
 
     /// The screenshot is a PNG now: copy it (with Ctrl+C), save it with
-    /// the notes, and link it onto its note.
+    /// the notes, and add it to the stash.
     fn screenshot_encoded(
         &mut self,
         core: &mut Core<Self>,
@@ -2890,18 +2961,14 @@ impl WlNote {
         }
         self.end_screenshot();
         let result =
-            files::keep_image(self.index.dir(), "png", &png, None).and_then(
-                |dropped| match target {
-                    ShotTarget::Note(key) => self.add_to_note(&key, dropped, None),
-                    ShotTarget::New(app) => {
-                        let body = dropped.append("", "\n");
-                        let text = create::text(app.as_deref(), None, None, Some(&body), None)?;
-                        let key = self.write_new_note(core, &text)?;
-                        self.focus_note(core, &key);
-                        Ok(())
-                    }
-                },
-            );
+            files::keep_image(self.index.dir(), "png", &png).and_then(|path| match target {
+                ShotTarget::Note(key) => self.add_to_stash(&key, &[path]),
+                ShotTarget::New(app) => {
+                    let key = self.write_imported_note(core, app.as_deref(), None, &[path])?;
+                    self.focus_note(core, &key);
+                    Ok(())
+                }
+            });
         if let Err(e) = result {
             warn!("screenshot: {e}");
         }
@@ -3010,8 +3077,7 @@ impl Program for WlNote {
         self.leave_file_offer(core);
         self.file_drop_serial = self.file_drop_serial.wrapping_add(1);
         let mimes = files::readable(mimes);
-        let accepted = !core.dnd.dragging()
-            && !mimes.is_empty()
+        let accepted = !mimes.is_empty()
             && self
                 .column_at(surface)
                 .is_some_and(|i| !self.columns[i].retiring);
@@ -3041,6 +3107,15 @@ impl Program for WlNote {
     fn dnd_drop(&mut self, core: &mut Core<Self>) {
         let drop = self.file_offer.as_ref().and_then(|o| {
             let target = self.columns[self.column_at(&o.surface)?].file_target(o.at.0, o.at.1)?;
+            // Dropping a file from this note back on itself is not a copy.
+            if let FileTarget::Note { key, .. } = &target
+                && self
+                    .columns
+                    .iter()
+                    .any(|c| c.dragged_file_note() == Some(key))
+            {
+                return None;
+            }
             let drop = FileDrop {
                 surface: o.surface.clone(),
                 dir: self.index.dir().to_path_buf(),
@@ -3315,6 +3390,78 @@ mod tests {
         assert_eq!(restored.len(), 2);
         assert_eq!(restored[1].path, files[1].path);
     }
+
+    #[test]
+    fn dropping_files_and_a_browser_image_changes_only_the_stash() {
+        let dir = TempDir::new("drop-stash");
+        let root = dir.0.join("notes");
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("stash.md");
+        let body = "# Notes\r\n\r\nThis stays as written.  \r\nEnd";
+        std::fs::write(&path, body).unwrap();
+        let mut app = app_with_hidden(&dir.0, &[]);
+        let key = "work/stash.md";
+        let paths = [
+            dir.0.join("first.pdf"),
+            root.join("second.pdf"),
+            work.join("third.pdf"),
+        ];
+        for p in &paths {
+            std::fs::write(p, b"file").unwrap();
+        }
+        let offer = files::offer(&paths);
+        let mut fallback = None;
+        let files::Read::Take(files::Dropped::Files(dropped)) =
+            files::read(&offer[0].0, &offer[0].1, &[], &mut fallback)
+        else {
+            panic!("expected local files")
+        };
+        app.add_to_stash(key, &dropped).unwrap();
+
+        let png = b"\x89PNG\r\n\x1a\n image";
+        assert_eq!(
+            files::read(
+                files::URI_LIST,
+                b"https://a.se/page\r\n",
+                &["image/png".into()],
+                &mut fallback
+            ),
+            files::Read::Next
+        );
+        let Some(files::Dropped::Files(image)) = files::read("image/png", png, &[], &mut fallback)
+            .keep(&root, png)
+            .unwrap()
+            .or(fallback)
+        else {
+            panic!("expected only the browser image")
+        };
+        app.add_to_stash(key, &image).unwrap();
+        let note = WlNote::read_drop_note(&path).unwrap();
+        assert_eq!(note.body(), body);
+        let relative_image = Path::new("..").join(image[0].strip_prefix(&root).unwrap());
+        assert_eq!(
+            note.meta.files,
+            [
+                paths[0].clone(),
+                "../second.pdf".into(),
+                "third.pdf".into(),
+                relative_image.clone()
+            ]
+        );
+        let visible = WlNote::stash_files(&work, &note.meta.files);
+        assert_eq!(visible.len(), 4);
+        assert_eq!(visible.last().unwrap().path, work.join(relative_image));
+
+        // Dropping a shelf URI containing `..` moves the same file to
+        // the end without duplicating it or changing its stored spelling.
+        app.add_to_stash(key, &[visible[1].path.clone()]).unwrap();
+        let note = WlNote::read_drop_note(&path).unwrap();
+        assert_eq!(note.body(), body);
+        assert_eq!(note.meta.files.len(), 4);
+        assert_eq!(note.meta.files.last().unwrap(), Path::new("../second.pdf"));
+    }
+
     #[test]
     fn the_hidden_drawer_lists_what_belongs_to_the_context() {
         let dir = TempDir::new("drawer-entries");

@@ -1836,8 +1836,12 @@ impl Column {
         }
     }
 
+    pub fn accepts_paste(&self, serial: u64) -> bool {
+        !self.retiring && serial == self.paste_serial && self.deck.open().is_some()
+    }
+
     pub fn paste(&mut self, serial: u64, text: &str) -> bool {
-        if serial != self.paste_serial || self.deck.open().is_none() || text.is_empty() {
+        if !self.accepts_paste(serial) || text.is_empty() {
             return false;
         }
         if let Some(st) = &mut self.drawer {
@@ -2030,28 +2034,32 @@ impl Column {
         Some(FileTarget::Note { key, editor })
     }
 
-    /// Add what a drop brought to the draft of `key`: at `editor`'s
-    /// offset if its text is still what it was, else at the end.
-    pub fn attach(
-        &mut self,
-        key: &str,
-        editor: Option<(usize, String)>,
-        dropped: &files::Dropped,
-    ) -> bool {
+    /// Add dropped text at the recorded offset if the editor still
+    /// has the same text, otherwise append it.
+    pub fn attach_text(&mut self, key: &str, editor: Option<(usize, String)>, added: &str) {
         let Some(draft) = self.draft.as_mut().filter(|d| d.key == key) else {
-            return false;
+            return;
         };
         let body = draft.editor.text();
         let (at, text) = match editor {
-            Some((at, expected)) if expected == body => (at, dropped.insert(body, at)),
-            _ => (body.len(), dropped.append(body, "\n")),
+            Some((at, expected)) if expected == body => {
+                (at, files::text_lines(added).collect::<Vec<_>>().join("\n"))
+            }
+            _ => (body.len(), files::append_text(body, added, "\n")),
         };
         draft.editor.set_caret(at, false);
         draft.editor.paste(&text);
         self.paste_serial = self.paste_serial.wrapping_add(1);
         self.follow_caret = true;
         self.draft_changed();
-        true
+    }
+
+    pub fn stash_added(&mut self, key: &str) {
+        for view in self.all_files.iter_mut().flatten().filter(|v| v.key == key) {
+            view.scroll.to(0, Instant::now());
+            view.cursor = None;
+        }
+        self.kick();
     }
 
     fn file_press_moved(&mut self, core: &mut Core<WlNote>, x: f64, y: f64) {

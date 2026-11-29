@@ -176,8 +176,7 @@ fn fill_matchers(doc: &mut DocumentMut, vars: &Vars) {
 
 /// The text of a new note made from `template`: its frontmatter copied
 /// (comments, order and unknown keys too), the text and the matchers'
-/// globs filled in, and with what `add` brings (links to files, or text)
-/// at the end of the text.
+/// globs filled in, with dropped files in the stash or text at the end.
 pub fn text(template: &Note, vars: &Vars, add: Option<&Dropped>) -> Result<String, String> {
     if let Some(e) = &template.error {
         return Err(format!("the template's {e}"));
@@ -194,15 +193,14 @@ pub fn text(template: &Note, vars: &Vars, add: Option<&Dropped>) -> Result<Strin
             Ok(())
         })?;
     }
-    let mut text = note.text().to_owned();
-    if let Some(add) = add {
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        if note.body().is_empty() && !text.is_empty() && !text.ends_with('\n') {
-            text.push_str(newline);
+    match add {
+        Some(Dropped::Files(paths)) => note.add_files(paths)?,
+        Some(Dropped::Text(added)) => {
+            return Ok(crate::files::append_to_note(&note, added));
         }
-        text.push_str(&add.append(note.body(), newline));
+        None => {}
     }
-    Ok(text)
+    Ok(note.text().to_owned())
 }
 
 #[cfg(test)]
@@ -411,19 +409,25 @@ mod tests {
     }
 
     #[test]
-    fn dropped_files_are_linked_at_the_end() {
-        let template = parse("# Trip {date}\n\npacking\n");
-        let files = Dropped::Files(vec![PathBuf::from("/tmp/ticket.pdf")]);
+    fn dropped_files_go_in_the_template_notes_stash() {
+        let template = parse("+++\nfiles = [\"/tmp/map.pdf\"]\n+++\n# Trip {date}\n\npacking\n");
+        let path = PathBuf::from("/tmp/ticket.pdf");
+        let files = Dropped::Files(vec![path.clone()]);
         let t = text(&template, &vars(), Some(&files)).unwrap();
-        let note = Note::parse(t.clone());
-        assert!(note.body().starts_with("# Trip 2026-11-19\n\npacking\n"));
-        assert!(note.body().contains("ticket.pdf"));
-        assert!(t.contains("file:///tmp/ticket.pdf"));
+        let note = Note::parse(t);
+        assert_eq!(note.body(), "# Trip 2026-11-19\n\npacking\n");
+        assert_eq!(
+            note.meta.files,
+            [PathBuf::from("/tmp/map.pdf"), path.clone()]
+        );
         // A template with no text at all gets only the files.
         let empty = parse("+++\ncolor = \"pink\"\n+++\n");
         let t = text(&empty, &vars(), Some(&files)).unwrap();
-        assert!(Note::parse(t).body().contains("ticket.pdf"));
+        let note = Note::parse(t);
+        assert_eq!(note.body(), "");
+        assert_eq!(note.meta.files, [path]);
         // Without files, nothing is added.
+        let template = parse("# Trip {date}\n\npacking\n");
         assert_eq!(
             text(&template, &vars(), None).unwrap(),
             "# Trip 2026-11-19\n\npacking\n"
