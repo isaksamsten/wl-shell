@@ -37,9 +37,11 @@ default-color = "yellow"            # Preset name or hex color
 save-delay = 500                   # Milliseconds after the last edit
 command = "xdg-open {path}"         # External editor (Ctrl+E)
 
+# Each note stores its stash in a `files = [...]` frontmatter key.
+# These commands only control opening files/links and moving them to Trash.
 [files]
-open-command = "xdg-open {path}"
-trash-command = "gio trash -- {paths}"
+open-command = "xdg-open {path}"    # Stashed files and links that don't open another note
+trash-command = "gio trash -- {paths}" # Trashed notes and unreferenced files wl-note saved in .files/
 
 [scratch]
 color = "white"                    # Shift+click + or run wl-note new --window
@@ -52,7 +54,7 @@ everywhere = false                 # Also show overdue notes in the global group
 
 [row]
 buttons = ["undo", "window", "global", "paste", "screenshot", "templates", "hidden", "due"] # Nearest + first; omit unwanted buttons
-undo-time = 5000                   # Milliseconds; 0 disables undo
+undo-time = 5000                   # Note hide/trash undo; 0 disables it. Stash undo is always 5 seconds.
 # Paste without keyboard focus needs compositor support for ext-data-control.
 
 [integration]
@@ -87,6 +89,7 @@ shadow-offset = [2, 3]             # [away from the edge, down]
 group-backdrop = "#00000026"       # Behind each group of markers; alpha 0 hides
 overdue = "#d64541"                # Marker and margin of an overdue note
 drawer = "#d4b483"                 # Paper of the Hidden drawer
+# shelf = "#d4b483"                # Example: shelf boards use the drawer color unless overridden
 
 # Override appearance keys for a particular color scheme:
 # [appearance.dark]

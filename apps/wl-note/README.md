@@ -89,6 +89,7 @@ An open note has a row of icons along its bottom:
 
 | Icon        | Does                                                                     |
 | ----------- | ------------------------------------------------------------------------ |
+| Camera      | Capture a screen area and add it to the note's stash                     |
 | Clock       | Set when it's due: in an hour, tonight, tomorrow, next Monday, or clear  |
 | Color dot   | Pick another paper color                                                 |
 | Trash       | Move it to the Trash; click twice to confirm                             |
@@ -102,30 +103,63 @@ An open note has a row of icons along its bottom:
 - **Rest on `+`** and a row of buttons slides out beside it, showing only the
   ones that have something to do:
 
-  | Button    | Does                                                    |
-  | --------- | ------------------------------------------------------- |
-  | Undo      | Undo the last hide or trash, for a few seconds after it |
-  | Window    | A scratch note for the focused window                   |
-  | Global    | A note shown everywhere                                 |
-  | Paste     | A note from the clipboard: text, a URL, or copied files |
-  | Templates | A note from a template                                  |
-  | Hidden    | Find and bring back hidden notes                        |
-  | Due       | Notes with a due time, overdue ones first               |
+  | Button     | Does                                                   |
+  | ---------- | ------------------------------------------------------ |
+  | Undo       | Undo the last hide or trash, for a few seconds after it |
+  | Window     | A scratch note for the focused window                  |
+  | Global     | A note shown everywhere                                |
+  | Paste      | A note from the clipboard: text, a URL, or copied files |
+  | Screenshot | A new note with a screen capture in its stash          |
+  | Templates  | A note from a template                                 |
+  | Hidden     | Find and bring back hidden notes                       |
+  | Due        | Notes with a due time, overdue ones first              |
 
 - **`wl-note new`** from a key binding (see [The CLI](#the-cli)).
 - **Drop files** on the column's empty space or on `+`.
 
-A new note opens right away. One you close without writing anything is
+A new note opens right away. If you close it with no text and no files, it is
 discarded.
 
 ### Files on notes
 
-Drop files from your file manager onto a note and they become links in it, with
-icons in the note's bottom bar. Click an icon to open the file, or drag it out
-again later, into an email, a chat or an upload form. Ctrl+click selects
-several icons to drag together. Files are never copied or moved: the note only
-holds `file://` links. A link whose file is gone shows struck through, and
-hovering it offers a `×` to remove it.
+Drop files from your file manager onto a note, or paste copied files with
+Ctrl+V, to add them to its **stash** without changing the text. The stash
+lives in the note's frontmatter under the [`files` key](#notes-on-disk).
+Existing files are referenced in place; dropped images and screenshots are
+saved in `.files/` under `notes-dir`. Use the camera icon to capture an area
+if your compositor supports screen capture. Markdown links don't add files
+to the stash, even in older notes. Missing files are hidden from the bar
+and shelf but stay in `files`, so they reappear when available again.
+
+The bottom bar shows the most recently added files first. Click **All files**
+at the left of the bar to open the shelf with previews. Click a file to open
+it, or drag it out to another app. Ctrl+click selects several files to drag
+together. Dropping a file from the bar or shelf into the same note's editor
+inserts a Markdown link (or an image), rather than adding it again.
+
+To remove a file, hover over it on the shelf and click **×**, or select files
+and press Delete or Backspace. This doesn't edit any links in the text. Click
+**Undo** in the bar within five seconds to restore the removed entries.
+After that, files wl-note created in `.files/` go to the Trash only if no
+note still lists or links to them. Other files are never touched on disk.
+
+To insert a link from the stash, type `[label](` and start typing the file
+name. Type `![` or `![alt](` to look up images only. Completion keeps the
+label you typed, or fills in an empty one with the file name. An image link
+on its own line is displayed as an image. Use Up/Down (or Ctrl+P/Ctrl+N) to
+choose a result, Tab or Enter to insert it, or Escape to close just the list.
+
+### Linking notes
+
+Type `[[` in the editor to list other notes, including hidden ones but not
+templates or the note you're editing. The most recently changed notes come
+first until you type a query, which searches titles and text, favoring titles.
+The same completion keys apply. The list doesn't open in code or frontmatter.
+
+Accepting a result inserts an ordinary relative Markdown link, such as
+`[Release](release.md)`, not a wikilink. Clicking a link to a note in
+`notes-dir` opens it in the column and unhides it if necessary. Other links
+still open with `files.open-command`.
 
 ### Scratch notes
 
@@ -185,7 +219,7 @@ title = "*{window}*"
 ```
 
 Drop files on a template in the open Templates list to make a note from it
-with the files linked.
+with the files in its stash.
 
 ## Notes on disk
 
@@ -200,13 +234,13 @@ A note is Markdown with optional TOML frontmatter between `+++` lines:
 apps  = ["firefox"]
 color = "yellow"
 due   = 2026-11-20T09:00
+files = ["/home/isak/Documents/report.pdf", ".files/screenshot.png"]
 +++
 
 # Release checklist
 
 - [ ] bump the version
 - [ ] tag and push
-- [report.pdf](file:///home/isak/Documents/report.pdf)
 ```
 
 Every key is optional. A file without frontmatter is a yellow note shown
@@ -218,6 +252,7 @@ everywhere.
 | `match` | Finer matching on the app ID and the window title (see below)                        |
 | `color` | `yellow`, `orange`, `pink`, `purple`, `blue`, `green`, `gray`, `white`, or `#rrggbb` |
 | `due`   | A date (`2026-11-20`) or local datetime (`2026-11-20T09:00`)                         |
+| `files` | Stashed file paths, absolute or relative to the note's folder; newest last          |
 
 To match a window's title, for example a terminal in a project or a browser
 tab, add `[[match]]` tables. Both `app` and `title` are globs; given both,
@@ -237,10 +272,10 @@ window. A note with none is global. Use `wl-note list --app <id>` to check
 what a window would show; your compositor can tell you a window's app ID (for
 example `niri msg windows`).
 
-When wl-note changes a note (color, pin, due), it edits only that key, so your
-comments and formatting are kept. The text is never reformatted. If the
-frontmatter has a mistake, the note shows the error at the top and is shown
-everywhere until you fix it.
+When wl-note changes a note's metadata (color, pin, due, stash), it edits only
+the relevant key, so other comments and formatting are kept. The text is never
+reformatted. If the frontmatter has a mistake, the note shows the error at
+the top and is shown everywhere until you fix it.
 
 ## Following the focused window
 
@@ -383,8 +418,8 @@ evening = "18:00"                  # "Tonight"
 everywhere = false                 # Also show overdue notes in every app
 
 [row]
-buttons = ["undo", "window", "global", "paste", "templates", "hidden", "due"]
-undo-time = 5000                   # 0 disables undo
+buttons = ["undo", "window", "global", "paste", "screenshot", "templates", "hidden", "due"]
+undo-time = 5000                   # 0 disables hide/trash undo for notes
 ```
 
 The `[appearance]` table sets the paper and text color of each preset
