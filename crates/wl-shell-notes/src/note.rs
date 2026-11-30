@@ -201,6 +201,15 @@ impl Note {
         self.front.clone().map(|r| &self.source[r])
     }
 
+    /// Whether `at` is in the leading frontmatter, even if it is unfinished.
+    pub fn in_frontmatter(source: &str, at: usize) -> bool {
+        match split(source) {
+            Split::None => false,
+            Split::Unterminated => true,
+            Split::Front { body, .. } => at < body,
+        }
+    }
+
     /// Whether to warn about it: its frontmatter doesn't parse, or parts
     /// of it.
     pub fn troubled(&self) -> bool {

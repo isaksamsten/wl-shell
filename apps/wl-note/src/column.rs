@@ -848,11 +848,17 @@ fn pick(kind: drawer::Kind, key: String, ctrl: bool) -> Act {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CompletionRow {
+    File(usize),
+    Note(usize),
+}
+
 #[derive(Default)]
 struct CompletionView {
     query: Option<(complete::Kind, String)>,
-    /// Indices into the open note's visible stash, in match order.
-    rows: Vec<usize>,
+    notes: Vec<complete::NoteTarget>,
+    rows: Vec<CompletionRow>,
     selected: usize,
     top: usize,
     hits: Vec<(usize, Rect)>,
@@ -1661,6 +1667,7 @@ impl Column {
     pub fn close(&mut self) {
         self.drop_drawer();
         self.dismiss_completion();
+        self.completion.notes.clear();
         self.draft = None;
         self.body_dirty = true;
         self.selecting = false;
@@ -1910,10 +1917,11 @@ impl Column {
                 let Some(s) = &event.utf8 else {
                     return Vec::new();
                 };
-                e.type_with_completion(s, |kind| {
-                    stash
+                e.type_with_completion(s, |kind| match kind {
+                    complete::Kind::Note => !self.completion.notes.is_empty(),
+                    _ => stash
                         .iter()
-                        .any(|f| complete::allows(kind, &f.path, f.size.is_some()))
+                        .any(|f| complete::allows(kind, &f.path, f.size.is_some())),
                 });
             }
             _ => return Vec::new(),
@@ -3059,6 +3067,18 @@ impl Column {
         self.kick();
     }
 
+    pub fn set_linkable_notes(&mut self, notes: Vec<complete::NoteTarget>) {
+        let list = &mut self.completion;
+        if list.notes != notes {
+            list.notes = notes;
+            if matches!(list.query, Some((complete::Kind::Note, _))) {
+                list.query = None;
+                self.refresh_completion();
+                self.kick();
+            }
+        }
+    }
+
     fn refresh_completion(&mut self) {
         let active = self.draft.as_ref().and_then(|d| {
             let note = self.notes.get(&d.key)?;
@@ -3074,11 +3094,21 @@ impl Column {
             {
                 return;
             }
-            let entries = stash
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (i, f.path.as_path(), f.size.is_some()));
-            list.rows = complete::candidates(entries, kind, query);
+            list.rows = if kind == complete::Kind::Note {
+                complete::rank_notes(&list.notes, query)
+                    .into_iter()
+                    .map(CompletionRow::Note)
+                    .collect()
+            } else {
+                let entries = stash
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.path.as_path(), f.size.is_some()));
+                complete::candidates(entries, kind, query)
+                    .into_iter()
+                    .map(CompletionRow::File)
+                    .collect()
+            };
             list.query = Some((kind, query.to_owned()));
         } else {
             list.rows.clear();
@@ -3156,16 +3186,30 @@ impl Column {
     }
 
     fn accept_completion(&mut self, row: usize) -> Vec<Act> {
-        let Some(i) = self.completion.rows.get(row).copied() else {
+        let Some(row) = self.completion.rows.get(row).copied() else {
             return Vec::new();
         };
         let Some(d) = &mut self.draft else {
             return Vec::new();
         };
-        let Some(f) = self.notes.get(&d.key).and_then(|n| n.files.get(i)) else {
+        let Some(note) = self.notes.get(&d.key) else {
             return Vec::new();
         };
-        if !f.path.exists() || !d.editor.accept_completion(f.stash_path()) {
+        let target = match row {
+            CompletionRow::File(i) => note.files.get(i).and_then(|f| {
+                f.path
+                    .exists()
+                    .then_some(complete::Target::File(f.stash_path()))
+            }),
+            CompletionRow::Note(i) => self.completion.notes.get(i).and_then(|n| {
+                n.path.is_file().then_some(complete::Target::Note {
+                    path: &n.path,
+                    dir: &note.dir,
+                    title: &n.title,
+                })
+            }),
+        };
+        if !target.is_some_and(|target| d.editor.accept_completion(target)) {
             self.dismiss_completion();
             return Vec::new();
         }
@@ -5701,12 +5745,9 @@ impl Column {
             .max((selected + 1).saturating_sub(count))
             .min(list.rows.len() - count);
         let top = list.top;
-        let key = self.draft.as_ref().unwrap().key.as_str();
-        let files: Vec<_> = (list.rows[top..top + count].iter())
-            .map(|&i| self.notes[key].files[i].clone())
-            .collect();
+        let visible = list.rows[top..top + count].to_vec();
         let mut hits = Vec::with_capacity(count);
-        for (i, file) in files.iter().enumerate() {
+        for (i, entry) in visible.into_iter().enumerate() {
             let row = Rect::new(
                 rect.x,
                 rect.y + i as f64 * COMPLETION_ROW,
@@ -5723,12 +5764,23 @@ impl Column {
                 ));
             }
             let icon = Rect::new(row.x + 6.0, row.y + (row.h - ICON) / 2.0, ICON, ICON);
-            if let Some(buffer) = self.file_buffer(&file.path, None) {
+            let (title, buffer) = match entry {
+                CompletionRow::File(i) => {
+                    let key = &self.draft.as_ref().unwrap().key;
+                    let path = self.notes[key].files[i].path.clone();
+                    (bar::name(&path), self.file_buffer(&path, None))
+                }
+                CompletionRow::Note(i) => {
+                    let n = &self.completion.notes[i];
+                    (n.title.clone(), self.dot(n.color, ink, false))
+                }
+            };
+            if let Some(buffer) = buffer {
                 parts.push((buffer, icon));
             }
             let x = icon.right() + 6.0;
             if let Some(line) = self.line(LineKey {
-                text: bar::name(&file.path).replace(char::is_control, " "),
+                text: title.replace(char::is_control, " "),
                 width: (row.right() - x - 6.0) as i32,
                 color: ink,
                 strike: false,

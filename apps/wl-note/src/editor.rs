@@ -15,7 +15,6 @@
 //!   if it can.
 
 use std::ops::Range;
-use std::path::Path;
 
 use crate::complete::{self, Trigger};
 
@@ -169,11 +168,13 @@ impl Editor {
         }
     }
 
-    pub fn accept_completion(&mut self, path: &Path) -> bool {
+    pub fn accept_completion(&mut self, target: complete::Target<'_>) -> bool {
         let Some(t) = self.completion.take() else {
             return false;
         };
-        let (range, link) = complete::replacement(&self.text, &t, path);
+        let Some((range, link)) = complete::replacement(&self.text, &t, target) else {
+            return false;
+        };
         self.begin(Kind::Other);
         self.replace(range, &link);
         self.last = None;
@@ -749,7 +750,11 @@ mod tests {
             e.completion().map(|t| &e.text()[t.query.clone()]),
             Some("scan")
         );
-        assert!(e.accept_completion(Path::new("../.files/scan.png")));
+        assert!(
+            e.accept_completion(complete::Target::File(std::path::Path::new(
+                "../.files/scan.png"
+            )))
+        );
         assert_eq!(show(&e), "see ![scan](../.files/scan.png)|, then");
         assert!(e.completion().is_none());
         assert!(e.undo());
@@ -760,7 +765,7 @@ mod tests {
 
     #[test]
     fn completion_closes_on_delimiters_newline_and_caret_exit() {
-        for (before, opener, closer) in [("!|", "[", "]"), ("[x]|", "(", ")")] {
+        for (before, opener, closer) in [("!|", "[", "]"), ("[x]|", "(", ")"), ("[|", "[", "]")] {
             let mut e = ed(before);
             e.type_with_completion(opener, |_| true);
             assert!(e.completion().is_some());
@@ -773,6 +778,9 @@ mod tests {
         assert!(e.completion().is_none()); // Existing text doesn't open it.
         e = ed("!|");
         e.type_with_completion("[", |_| false); // Nothing in the stash.
+        assert!(e.completion().is_none());
+        e = ed("[|");
+        e.type_with_completion("[", |_| false); // No other notes.
         assert!(e.completion().is_none());
         e = ed("[x]|");
         e.type_with_completion("(", |_| true);

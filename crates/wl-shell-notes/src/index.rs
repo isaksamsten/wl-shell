@@ -45,6 +45,13 @@ pub struct Entry {
     stamp: Stamp,
 }
 
+impl Entry {
+    /// When the note was last changed, independently of the deck's order.
+    pub fn modified(&self) -> SystemTime {
+        self.stamp.modified.unwrap_or(self.created)
+    }
+}
+
 /// What a scan found changed, as paths relative to the directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {

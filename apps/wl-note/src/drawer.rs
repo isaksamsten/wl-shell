@@ -157,7 +157,7 @@ impl Entry {
         } else {
             crate::list::shows(note)
         };
-        let body: String = note.body().chars().take(SEARCHED).collect();
+        let body = searchable_body(note);
         let line = first_line(&body, &title);
         // The CLI and config call them global: that finds them too.
         let also = if note.global() { " global" } else { "" };
@@ -203,6 +203,10 @@ impl Entry {
 /// they were.
 pub fn sort_due(entries: &mut [Entry]) {
     entries.sort_by_key(|e| (!e.overdue, e.due_at.unwrap_or(i64::MAX)));
+}
+
+pub fn searchable_body(note: &Note) -> String {
+    note.body().chars().take(SEARCHED).collect()
 }
 
 /// The first line of `body` worth showing: not blank, and not the heading
@@ -253,22 +257,32 @@ fn strip_marks(line: &str) -> &str {
 /// `entries`: in their order without a filter, else the best match
 /// first (a title match counts for more).
 fn rank(entries: &[Entry], scope: Scope, filter: &str) -> Vec<usize> {
-    let wanted = |e: &Entry| scope == Scope::All || e.here;
+    rank_matches(
+        entries.iter().enumerate().filter_map(|(i, e)| {
+            (scope == Scope::All || e.here).then_some((i, e.title.as_str(), e.search.as_str()))
+        }),
+        filter,
+    )
+}
+
+/// Rank title and full-text matches, keeping the supplied order on ties.
+pub fn rank_matches<'a>(
+    entries: impl Iterator<Item = (usize, &'a str, &'a str)>,
+    filter: &str,
+) -> Vec<usize> {
     if filter.trim().is_empty() {
-        return (0..entries.len())
-            .filter(|&i| wanted(&entries[i]))
-            .collect();
+        return entries.map(|(i, _, _)| i).collect();
     }
     let pattern = Pattern::parse(filter, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     let mut scored: Vec<(u32, usize)> = Vec::new();
-    for (i, e) in entries.iter().enumerate().filter(|(_, e)| wanted(e)) {
-        let haystack = Utf32Str::new(&e.search, &mut buf);
+    for (i, title, search) in entries {
+        let haystack = Utf32Str::new(search, &mut buf);
         let Some(all) = pattern.score(haystack, &mut matcher) else {
             continue;
         };
-        let haystack = Utf32Str::new(&e.title, &mut buf);
+        let haystack = Utf32Str::new(title, &mut buf);
         let title = pattern.score(haystack, &mut matcher).unwrap_or(0);
         scored.push((all + 2 * title, i));
     }

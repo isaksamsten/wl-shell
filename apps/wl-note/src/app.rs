@@ -111,7 +111,7 @@ use crate::outputs::{self, Whereabouts};
 use crate::papers::Papers;
 use crate::row::{self, Available, Button};
 use crate::select::{Outcome, Phase, Screenshot, Target as ShotTarget};
-use crate::{bar, create, files, find, list, reorder, scratch, select, stash, template};
+use crate::{bar, complete, create, files, find, list, reorder, scratch, select, stash, template};
 
 /// Windows whose output is remembered at most: the stream may report
 /// windows the toplevel list never announces, so not all are forgotten.
@@ -1381,7 +1381,7 @@ impl WlNote {
                 scratch::notes(index, &scratch::directory(&c.id)).map(|p| index.dir().join(p)),
             );
         }
-        let mut lists: Vec<Option<Vec<Shown>>> = Vec::new();
+        let mut lists = Vec::new();
         for column in &self.columns {
             if column.retiring {
                 lists.push(None);
@@ -1415,11 +1415,15 @@ impl WlNote {
                     self.shown(p, window, fallback)
                 })
                 .collect();
-            lists.push(Some(notes));
+            let linkable = column
+                .open_key()
+                .map(|key| self.linkable_notes(Path::new(key)));
+            lists.push(Some((notes, linkable)));
         }
         for (column, notes) in self.columns.iter_mut().zip(lists) {
-            if let Some(notes) = notes {
+            if let Some((notes, linkable)) = notes {
                 column.set_notes(notes);
+                column.set_linkable_notes(linkable.unwrap_or_default());
             }
         }
         // The drawers list what they do now.
@@ -1438,6 +1442,28 @@ impl WlNote {
     fn trashing(&self, path: &Path) -> bool {
         self.trash_pending.contains(path)
             || matches!(self.undo.action(), Some(Removal::Trash(trash)) if trash.path == path)
+    }
+
+    fn linkable_notes(&self, open: &Path) -> Vec<complete::NoteTarget> {
+        // Templates and window scratch notes have their own indices.
+        let mut notes: Vec<_> = self
+            .index
+            .iter()
+            .filter_map(|(rel, entry)| {
+                let path = self.index.dir().join(rel);
+                (rel != open && !self.trashing(&path)).then(|| {
+                    complete::NoteTarget::new(
+                        path,
+                        &entry.note,
+                        self.config.paper_color(entry.note.meta.color.as_ref()),
+                        self.state.is_hidden(rel),
+                        entry.modified(),
+                    )
+                })
+            })
+            .collect();
+        notes.sort_by_key(|n| (std::cmp::Reverse(n.modified), n.hidden));
+        notes
     }
 
     /// How many notes are hidden from this context, and how many
@@ -1606,8 +1632,8 @@ impl WlNote {
                 self.columns[i].close();
             }
             Act::Task(key, n) => self.toggle_task(&key, n as usize),
-            Act::Link(key, n) => self.open_link(core, &key, n as usize),
-            Act::OpenLink(key, dest) => self.open_destination(core, &key, &dest),
+            Act::Link(key, n) => self.open_link(core, i, &key, n as usize),
+            Act::OpenLink(key, dest) => self.open_destination(core, i, &key, &dest),
             Act::QueueSave => self.queue_save(core),
             Act::Save => {
                 self.save_draft(i, false);
@@ -2120,8 +2146,8 @@ impl WlNote {
         }
     }
 
-    /// Open the n-th link of `key` with `files.open-command`.
-    fn open_link(&self, core: &Core<Self>, key: &str, n: usize) {
+    /// Follow the n-th link of a note's rendered body.
+    fn open_link(&mut self, core: &mut Core<Self>, i: usize, key: &str, n: usize) {
         let Some(entry) = self.entry(Path::new(key)) else {
             return;
         };
@@ -2129,12 +2155,61 @@ impl WlNote {
         let Some(dest) = content.links.get(n) else {
             return;
         };
-        self.open_destination(core, key, dest);
+        self.open_destination(core, i, key, dest);
     }
 
-    fn open_destination(&self, core: &Core<Self>, key: &str, dest: &str) {
+    /// Only local files in the notes index are opened in the column.
+    fn linked_note(&self, key: &str, dest: &str) -> Option<&Path> {
+        use wl_shell_render::files::uri_path;
+
+        let path = if has_scheme(dest) {
+            uri_path(dest)?
+        } else {
+            if dest.starts_with("//") {
+                return None;
+            }
+            let dest = dest.split(['#', '?']).next().filter(|s| !s.is_empty())?;
+            // Decode the URL path, without treating `+` as a space.
+            let decoded = uri_path(&format!("file:///{dest}"))?;
+            let decoded = decoded.strip_prefix("/").ok()?;
+            if dest.starts_with('/') {
+                Path::new("/").join(decoded)
+            } else if dest.starts_with("~/") {
+                PathBuf::from(std::env::var_os("HOME")?).join(decoded.strip_prefix("~").ok()?)
+            } else {
+                self.path(key).parent()?.join(decoded)
+            }
+        };
+        if !path.is_file() {
+            return None;
+        }
+        // Resolve `..` and aliases in the directory, but keep the indexed
+        // name of the file itself (the index also admits symlinks to files).
+        let root = self.index.dir().canonicalize().ok()?;
+        let dir = path.parent()?.canonicalize().ok()?;
+        let rel = dir.strip_prefix(root).ok()?.join(path.file_name()?);
+        let rel = self.index.get_key(&rel)?;
+        (!self.trashing(&self.index.dir().join(rel))).then_some(rel)
+    }
+
+    fn open_destination(&mut self, core: &mut Core<Self>, i: usize, key: &str, dest: &str) {
         if dest.starts_with('#') || dest.is_empty() {
             return; // a heading in the note itself
+        }
+        if let Some(rel) = self
+            .linked_note(key, dest)
+            .and_then(Path::to_str)
+            .map(str::to_owned)
+        {
+            self.open_in(core, i, &rel);
+            if self.columns[i].open_key() == Some(&rel) {
+                if self.state.hidden.remove(Path::new(&rel)) {
+                    self.save_state(false, true);
+                }
+                // Keep even a note that doesn't belong to this context.
+                self.show_notes();
+            }
+            return;
         }
         let target = match has_scheme(dest) {
             true => dest.to_owned(),
@@ -3523,6 +3598,110 @@ mod tests {
         app.index = Index::load(dir.join("notes")).0;
         app.state.hidden.set(hidden.iter().map(PathBuf::from));
         app
+    }
+
+    #[test]
+    fn note_completion_excludes_self_and_templates_and_ranks_by_title_and_recency() {
+        let dir = TempDir::new("linkable-notes");
+        let root = dir.0.join("notes");
+        std::fs::create_dir(root.join(".templates")).unwrap();
+        std::fs::write(root.join(".templates/release.md"), "# Release").unwrap();
+        std::fs::write(root.join("open.md"), "# Release").unwrap();
+        let mut app = app_with_hidden(&dir.0, &["hidden.md"]);
+        app.templates = Index::load(root.join(".templates")).0;
+        assert_eq!(app.templates.len(), 1);
+        let open = Path::new("open.md");
+        assert!(app.linkable_notes(open).is_empty());
+
+        for (name, body, seconds) in [
+            ("new.md", "# Meeting\nRelease", 40),
+            ("hidden.md", "# Release", 30),
+            ("release.md", "# Release", 20),
+            ("old.md", "# Release", 10),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        app.index.scan();
+        let notes = app.linkable_notes(open);
+        let names = |query| -> Vec<&str> {
+            complete::rank_notes(&notes, query)
+                .into_iter()
+                .map(|i| notes[i].path.file_name().unwrap().to_str().unwrap())
+                .collect()
+        };
+        assert_eq!(names(""), ["new.md", "hidden.md", "release.md", "old.md"]);
+        assert_eq!(
+            names("rEl"),
+            ["release.md", "old.md", "hidden.md", "new.md"]
+        );
+        assert!(names("nowhere").is_empty());
+    }
+
+    #[test]
+    fn only_local_indexed_note_links_open_in_the_column() {
+        let dir = TempDir::new("linked-notes");
+        let root = dir.0.join("notes");
+        for folder in ["journal", "work", ".templates"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        for name in [
+            "journal/open.md",
+            "work/call bob.md",
+            "work/#50%.md",
+            "work/report.pdf",
+            ".templates/a.md",
+        ] {
+            std::fs::write(root.join(name), "# A title shared by several notes").unwrap();
+        }
+        std::fs::write(dir.0.join("outside.md"), "# Outside").unwrap();
+        let app = app_with_hidden(&dir.0, &["work/call bob.md"]);
+        let key = "journal/open.md";
+        let abs = root.join("work/call bob.md");
+        let uri = wl_shell_render::files::file_uri(&abs);
+        for dest in [
+            "../work/call bob.md",
+            "../work/./call%20bob.md#heading",
+            abs.to_str().unwrap(),
+            &uri,
+        ] {
+            assert_eq!(
+                app.linked_note(key, dest),
+                Some(Path::new("work/call bob.md")),
+                "{dest}"
+            );
+        }
+        let text = "[[50";
+        let (_, link) = complete::replacement(
+            text,
+            &complete::trigger(text, text.len()).unwrap(),
+            complete::Target::Note {
+                path: &root.join("work/#50%.md"),
+                dir: &root.join("journal"),
+                title: "50%",
+            },
+        )
+        .unwrap();
+        let dest = &markdown::parse(&link, 0).links[0];
+        assert_eq!(app.linked_note(key, dest), Some(Path::new("work/#50%.md")));
+
+        for dest in [
+            "#heading",
+            "https://host/work/call%20bob.md",
+            "file://host/work/call%20bob.md",
+            "//host/work/call%20bob.md",
+            "../work/report.pdf",
+            "../.templates/a.md",
+            "../work/missing.md",
+            "../../outside.md",
+            "Release",
+        ] {
+            assert_eq!(app.linked_note(key, dest), None, "{dest}");
+        }
     }
 
     #[test]
