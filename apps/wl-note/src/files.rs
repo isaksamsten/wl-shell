@@ -398,6 +398,12 @@ pub fn add_to_stash(
     note.add_files(&paths)
 }
 
+/// Recognize this process's in-memory drag without reading its URI list.
+/// The standard offers are still available to other apps.
+pub fn local_drag_mime() -> String {
+    format!("application/x-wl-note-drag-{}", std::process::id())
+}
+
 pub fn offer(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
     let plain = paths
         .iter()
@@ -407,6 +413,7 @@ pub fn offer(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
     vec![
         (URI_LIST.into(), uri_list(paths).into_bytes()),
         ("text/plain".into(), plain.into_bytes()),
+        (local_drag_mime(), Vec::new()),
     ]
 }
 
@@ -441,6 +448,9 @@ mod tests {
             payload[1],
             ("text/plain".into(), b"/tmp/a b.pdf\n/tmp/c#d.pdf".to_vec())
         );
+        let mimes: Vec<_> = payload.into_iter().map(|(mime, _)| mime).collect();
+        assert!(mimes.contains(&local_drag_mime()));
+        assert_eq!(readable(&mimes), [URI_LIST, "text/plain"]);
     }
 
     fn strings(m: &[&str]) -> Vec<String> {

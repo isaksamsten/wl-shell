@@ -757,6 +757,13 @@ struct FilePress {
     at: (f64, f64),
     serial: u32,
     ctrl: bool,
+    stash: bool,
+}
+
+pub struct FileDrag {
+    key: String,
+    /// A shelf or bar drag can write links; an inline image drag only exports the file.
+    pub links: Option<String>,
 }
 
 /// A drop is resolved against the sheet at button release, not when the
@@ -953,7 +960,7 @@ pub struct Column {
     bar_hover: Option<(String, BarHit)>,
     selected_files: Option<FileSelection>,
     file_press: Option<FilePress>,
-    dragged_file_note: Option<String>,
+    file_drag: Option<FileDrag>,
     trash: bar::Trash,
     palette_since: Option<Instant>,
     /// The due choices are out, since then.
@@ -1242,7 +1249,7 @@ impl Column {
             bar_hover: None,
             selected_files: None,
             file_press: None,
-            dragged_file_note: None,
+            file_drag: None,
             trash: bar::Trash::default(),
             palette_since: None,
             due_since: None,
@@ -1714,7 +1721,7 @@ impl Column {
         let (x, y) = event.position;
         match &event.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                if self.dragged_file_note.is_some() {
+                if self.file_drag.is_some() {
                     return Vec::new();
                 }
                 if self.file_press.is_some() {
@@ -1733,7 +1740,7 @@ impl Column {
             }
             PointerEventKind::Leave { .. } => {
                 self.file_press = None;
-                if self.dragged_file_note.is_none() {
+                if self.file_drag.is_none() {
                     self.pointer_left(core);
                 }
                 Vec::new()
@@ -1953,7 +1960,7 @@ impl Column {
             }
             Timer::Hide => {
                 self.hide = None;
-                if self.pointer.is_none() && self.dragged_file_note.is_none() {
+                if self.pointer.is_none() && self.file_drag.is_none() {
                     self.deck.hide_due();
                 }
             }
@@ -2051,11 +2058,15 @@ impl Column {
     }
 
     pub fn dragged_file_note(&self) -> Option<&str> {
-        self.dragged_file_note.as_deref()
+        self.file_drag.as_ref().map(|drag| drag.key.as_str())
+    }
+
+    pub fn file_drag(&self, key: &str) -> Option<&FileDrag> {
+        self.file_drag.as_ref().filter(|drag| drag.key == key)
     }
 
     pub fn file_drag_done(&mut self, core: &Core<WlNote>) {
-        self.dragged_file_note = None;
+        self.file_drag = None;
         if core.input.pointer_on(self.surface()) {
             let (x, y) = core.input.pointer_pos;
             self.hover_at(core, x, y);
@@ -2065,7 +2076,7 @@ impl Column {
     }
 
     pub fn file_hover(&mut self, core: &Core<WlNote>, x: f64, y: f64) {
-        if self.dragged_file_note.is_none() {
+        if self.file_drag.is_none() {
             self.row_drag = true;
             self.hover_at(core, x, y);
         }
@@ -2156,19 +2167,33 @@ impl Column {
         let Some(note) = self.notes.get(&p.key).filter(|_| self.deck.held(&p.key)) else {
             return;
         };
-        let paths: Vec<_> = match &self.selected_files {
-            Some(s) if s.key == p.key && s.paths.contains(&p.path) => note
+        let (paths, links) = if p.stash {
+            let selected = self
+                .selected_files
+                .as_ref()
+                .filter(|s| s.key == p.key && s.paths.contains(&p.path));
+            let dragged: Vec<_> = note
                 .files
                 .iter()
-                .filter(|f| s.paths.contains(&f.path) && f.path.exists())
-                .map(|f| f.path.clone())
-                .collect(),
-            _ if p.path.exists() => vec![p.path.clone()],
-            _ => return,
-        };
-        if paths.is_empty() {
+                .filter(|f| {
+                    selected.map_or(f.path == p.path, |s| s.paths.contains(&f.path))
+                        && f.path.exists()
+                })
+                .collect();
+            if dragged.is_empty() {
+                return;
+            }
+            let links =
+                complete::dropped_links(dragged.iter().map(|f| (f.stash_path(), f.size.is_some())));
+            (
+                dragged.iter().map(|f| f.path.clone()).collect(),
+                Some(links),
+            )
+        } else if p.path.exists() {
+            (vec![p.path.clone()], None)
+        } else {
             return;
-        }
+        };
         let buffer = self.file_buffer(&p.path, None);
         let icon = buffer.as_ref().map(|buffer| DragIcon {
             buffer,
@@ -2184,7 +2209,13 @@ impl Column {
         ) {
             Ok(()) => {
                 self.cancel_hide(core);
-                self.dragged_file_note = Some(p.key);
+                if p.stash && self.open_key() == Some(&p.key) {
+                    // The shelf covers the editor. Reveal the text so it can take the drop.
+                    self.all_files[0] = None;
+                    self.dismiss_completion();
+                    self.kick();
+                }
+                self.file_drag = Some(FileDrag { key: p.key, links });
             }
             Err(e) => warn!("cannot drag {}: {e}", p.path.display()),
         }
@@ -2398,6 +2429,7 @@ impl Column {
                         at: (x, y),
                         serial,
                         ctrl: mods.ctrl,
+                        stash: true,
                     });
                 }
             } else {
@@ -2492,6 +2524,7 @@ impl Column {
                 at: (x, y),
                 serial,
                 ctrl: false,
+                stash: false,
             });
             self.goal_x = None;
             self.draft_changed();

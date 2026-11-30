@@ -146,6 +146,7 @@ struct Target {
 struct FileOffer {
     surface: WlSurface,
     at: (f64, f64),
+    local: bool,
     /// The types to read, best first (`files::readable`).
     mimes: Vec<String>,
 }
@@ -3268,6 +3269,7 @@ impl Program for WlNote {
     ) {
         self.leave_file_offer(core);
         self.file_drop_serial = self.file_drop_serial.wrapping_add(1);
+        let local = mimes.contains(&files::local_drag_mime());
         let mimes = files::readable(mimes);
         let accepted = !mimes.is_empty()
             && self
@@ -3279,6 +3281,7 @@ impl Program for WlNote {
             self.file_offer = Some(FileOffer {
                 surface: surface.clone(),
                 at,
+                local,
                 mimes,
             });
             self.track_file_offer(core, at);
@@ -3297,15 +3300,24 @@ impl Program for WlNote {
     }
 
     fn dnd_drop(&mut self, core: &mut Core<Self>) {
-        let drop = self.file_offer.as_ref().and_then(|o| {
-            let target = self.columns[self.column_at(&o.surface)?].file_target(o.at.0, o.at.1)?;
-            // Dropping a file from this note back on itself is not a copy.
-            if let FileTarget::Note { key, .. } = &target
-                && self
-                    .columns
-                    .iter()
-                    .any(|c| c.dragged_file_note() == Some(key))
+        if core.dnd.action() != DndAction::Copy {
+            self.leave_file_offer(core);
+            return core.dnd.finish();
+        }
+        let drop = (|| {
+            let o = self.file_offer.as_ref()?;
+            let i = self.column_at(&o.surface)?;
+            let mut target = self.columns[i].file_target(o.at.0, o.at.1)?;
+            if o.local
+                && let FileTarget::Note { key, editor } = &mut target
+                && let Some(drag) = self.columns.iter().find_map(|c| c.file_drag(key))
             {
+                // On the source note, only its editor takes the drop. It gets
+                // Markdown from the original stash paths, not a stash update.
+                if let (Some(links), Some(editor)) = (drag.links.clone(), editor.take()) {
+                    self.columns[i].attach_text(key, Some(editor), &links);
+                    self.queue_save(core);
+                }
                 return None;
             }
             let drop = FileDrop {
@@ -3316,11 +3328,9 @@ impl Program for WlNote {
                 window: self.scratch_context().cloned(),
             };
             Some((drop, o.mimes.clone()))
-        });
+        })();
         self.leave_file_offer(core);
-        if let Some((drop, mimes)) = drop
-            && core.dnd.action() == DndAction::Copy
-        {
+        if let Some((drop, mimes)) = drop {
             return self.read_drop(core, drop, mimes, None);
         }
         core.dnd.finish();

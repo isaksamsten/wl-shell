@@ -133,8 +133,12 @@ fn in_code_or_link(text: &str, trigger: &Trigger) -> bool {
     pending
 }
 
+fn image_file(path: &Path, is_file: bool) -> bool {
+    is_file && is_preview_image(path)
+}
+
 pub fn allows(kind: Kind, path: &Path, is_file: bool) -> bool {
-    !kind.image() || (is_file && is_preview_image(path))
+    !kind.image() || image_file(path, is_file)
 }
 
 /// Rank existing stash entries by filename using the drawer's matcher.
@@ -168,9 +172,23 @@ pub fn candidates<'a>(
 /// The edit to apply atomically. `path` is the original stash entry, so
 /// relative entries stay relative to the note and absolute ones are URIs.
 pub fn replacement(text: &str, trigger: &Trigger, path: &Path) -> (Range<usize>, String) {
-    let label = &text[trigger.label.clone()];
+    (
+        trigger.start..trigger.query.end,
+        link(path, &text[trigger.label.clone()], trigger.kind.image()),
+    )
+}
+
+/// The links for a drop from the note's own stash, in drag order.
+pub fn dropped_links<'a>(files: impl Iterator<Item = (&'a Path, bool)>) -> String {
+    files
+        .map(|(path, is_file)| link(path, "", image_file(path, is_file)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn link(path: &Path, label: &str, image: bool) -> String {
     let label = if label.is_empty() {
-        let name = if trigger.kind.image() {
+        let name = if image {
             path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
         } else {
@@ -181,12 +199,9 @@ pub fn replacement(text: &str, trigger: &Trigger, path: &Path) -> (Range<usize>,
     } else {
         label.to_owned()
     };
-    let image = if trigger.kind.image() { "!" } else { "" };
+    let image = if image { "!" } else { "" };
     let dest = destination(path);
-    (
-        trigger.start..trigger.query.end,
-        format!("{image}[{label}]({dest})"),
-    )
+    format!("{image}[{label}]({dest})")
 }
 
 fn destination(path: &Path) -> String {
@@ -338,5 +353,35 @@ mod tests {
             assert_eq!(&got[caret - 1..caret], ")");
             assert_eq!(crate::markdown::parse(&got, 0).links.len(), 1);
         }
+    }
+
+    #[test]
+    fn dragged_files_insert_in_order_at_the_drop_point() {
+        let dragged = [
+            ("../.files/scan [1].png", true),
+            ("/tmp/report & notes.pdf", true),
+            ("albums/directory.png", false),
+        ];
+        let links = dropped_links(
+            dragged
+                .into_iter()
+                .map(|(path, file)| (Path::new(path), file)),
+        );
+        assert_eq!(
+            links,
+            "![scan \\[1\\]](<../.files/scan [1].png>)\n\
+             [report &amp; notes.pdf](<file:///tmp/report%20%26%20notes.pdf>)\n\
+             [directory.png](albums/directory.png)"
+        );
+        assert_eq!(crate::markdown::parse(&links, 0).links.len(), 3);
+
+        let body = "café: \n\nnext";
+        let mut editor = crate::editor::Editor::new(body);
+        editor.set_caret("café: \n".len(), false);
+        editor.paste(&links);
+        assert_eq!(editor.text(), format!("café: \n{links}\nnext"));
+        assert_eq!(editor.caret(), "café: \n".len() + links.len());
+        assert!(editor.undo());
+        assert_eq!(editor.text(), body);
     }
 }
