@@ -558,6 +558,29 @@ pub fn button(
     shadow: Option<IconShadow>,
     scale: i32,
 ) -> Rendered {
+    badge(size, color, Mark::Plus, glyph, None, shadow, scale)
+}
+
+/// What a round badge shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mark {
+    Plus,
+    Cross,
+}
+
+/// A round badge `size` logical pixels across: a disc in `color` with
+/// `mark` in `glyph`, edged by a thin `ring` (so it stands out on dark
+/// and light alike), over its `shadow`. Its rect is relative to the
+/// badge's top left corner.
+pub fn badge(
+    size: i32,
+    color: u32,
+    mark: Mark,
+    glyph: u32,
+    ring: Option<u32>,
+    shadow: Option<IconShadow>,
+    scale: i32,
+) -> Rendered {
     let s = scale.max(1);
     let side = (size.max(1) * s) as u32;
     let mut image = Image {
@@ -576,19 +599,43 @@ pub fn button(
                 None,
             );
         }
-        let arm = side as f32 * 0.21;
+        if let Some(ring) = ring {
+            let width = 1.5 * s as f32;
+            if let Some(circle) = PathBuilder::from_circle(r, r, r - 0.5 - width / 2.0) {
+                let stroke = Stroke {
+                    width,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&circle, &solid(ring), &stroke, Transform::identity(), None);
+            }
+        }
         let mut pb = PathBuilder::new();
-        pb.move_to(r - arm, r);
-        pb.line_to(r + arm, r);
-        pb.move_to(r, r - arm);
-        pb.line_to(r, r + arm);
-        if let Some(plus) = pb.finish() {
+        // A plus reads at a thinner line than a small cross does.
+        let weight = match mark {
+            Mark::Plus => {
+                let arm = side as f32 * 0.21;
+                pb.move_to(r - arm, r);
+                pb.line_to(r + arm, r);
+                pb.move_to(r, r - arm);
+                pb.line_to(r, r + arm);
+                (side as f32 * 0.085).max(1.5)
+            }
+            Mark::Cross => {
+                let arm = side as f32 * 0.19;
+                pb.move_to(r - arm, r - arm);
+                pb.line_to(r + arm, r + arm);
+                pb.move_to(r + arm, r - arm);
+                pb.line_to(r - arm, r + arm);
+                (side as f32 * 0.11).max(1.5)
+            }
+        };
+        if let Some(path) = pb.finish() {
             let stroke = Stroke {
-                width: (side as f32 * 0.085).max(1.5),
+                width: weight,
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&plus, &solid(glyph), &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&path, &solid(glyph), &stroke, Transform::identity(), None);
         }
         let mut data = Vec::with_capacity(image.data.len());
         for px in pixmap.data().as_chunks::<4>().0 {
@@ -1136,6 +1183,28 @@ mod tests {
         );
         assert!(shadowed.rect.x < 0 && shadowed.rect.w > 20);
         assert_eq!(shadowed.image.width as i32, shadowed.rect.w);
+    }
+
+    #[test]
+    fn badges() {
+        let b = badge(
+            20,
+            0x000000ff,
+            Mark::Cross,
+            0xffffffff,
+            Some(0xff0000ff),
+            None,
+            2,
+        );
+        let px = |x: u32, y: u32| &b.image.data[((y * 40 + x) * 4) as usize..][..4];
+        // The cross in the middle, not where a plus's arm would be.
+        assert_eq!(px(20, 20), [255, 255, 255, 255]);
+        assert_eq!(px(20, 12)[..3], [0, 0, 0]);
+        assert_eq!(px(12, 12), [255, 255, 255, 255]);
+        // The ring at the rim (BGRA: red), the disc inside it.
+        assert_eq!(px(20, 1), [0, 0, 255, 255]);
+        assert_eq!(px(20, 6), [0, 0, 0, 255]);
+        assert_eq!(px(0, 0)[3], 0);
     }
 
     #[test]

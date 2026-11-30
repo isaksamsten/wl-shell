@@ -202,6 +202,18 @@ const PRINT_LIFTED: IconShadow = IconShadow {
     softness: 7,
     offset: (0, 4),
 };
+/// A shelf item's remove badge: a dark disc with a white cross and rim,
+/// which reads on light and dark previews alike, red under the pointer.
+/// It sits inside the print's top right corner, `REMOVE_INSET` in.
+const REMOVE_SIZE: f64 = 18.0;
+const REMOVE_INSET: f64 = 3.0;
+const REMOVE_DISC: u32 = 0x1c1c1cd8;
+const REMOVE_RIM: u32 = 0xffffffe0;
+const REMOVE_SHADOW: IconShadow = IconShadow {
+    color: 0x00000060,
+    softness: 3,
+    offset: (0, 1),
+};
 /// A picture fades in over this once its pixels are here.
 const IMAGE_FADE: Duration = Duration::from_millis(120);
 /// A picture that can't be shown: a faint box this tall, with this icon
@@ -980,6 +992,9 @@ pub struct Column {
     /// The selection's and the keyboard's backdrop on the shelf, and its
     /// size, color and scale.
     highlight: Option<((i32, i32, u32, i32), WlBuffer)>,
+    /// The shelf's remove badge at a scale: as it rests, and hovered;
+    /// where its image reaches past it.
+    remove_badge: Option<(i32, [WlBuffer; 2], wl_shell_render::shadow::Rect)>,
     /// The shelf item lifted under the pointer, since then; the one that
     /// settles back, since then, from how far up it was.
     lifted: Option<(String, usize, Instant, f64)>,
@@ -1264,6 +1279,7 @@ impl Column {
             previews: HashMap::new(),
             boards: Vec::new(),
             highlight: None,
+            remove_badge: None,
             lifted: None,
             settling: None,
             stacking: Vec::new(),
@@ -2934,18 +2950,46 @@ impl Column {
         if !shelf.rows.contains(x, y) {
             return None;
         }
-        let unlocked = self.notes.get(key)?.pin != Pin::Locked;
+        let note = self.notes.get(key)?;
+        let unlocked = note.pin != Pin::Locked;
         shelf.items.into_iter().find_map(|(i, b, l)| {
-            if !b.contains(x, y) && !l.contains(x, y) {
-                return None;
-            }
             let hovering = matches!(&self.bar_hover, Some((k, BarHit::File(j) | BarHit::RemoveFile(j))) if k == key && *j == i);
-            Some(if unlocked && hovering && shelf_remove(b).contains(x, y) {
-                BarHit::RemoveFile(i)
-            } else {
-                BarHit::File(i)
-            })
+            // The badge as drawn, lifted or not, and a little around it.
+            let remove = (unlocked && hovering)
+                .then(|| note.files.get(i))
+                .flatten()
+                .map(|f| self.shelf_remove(f, b))
+                .map(|r| Rect::new(r.x - 2.0, r.y - 2.0 - shelf::LIFT, r.w + 4.0, r.h + 4.0 + shelf::LIFT));
+            if remove.is_some_and(|r| r.contains(x, y)) {
+                return Some(BarHit::RemoveFile(i));
+            }
+            (b.contains(x, y) || l.contains(x, y)).then_some(BarHit::File(i))
         })
+    }
+
+    /// Where the remove badge of `f`, in the shelf box `b`, rests: inside
+    /// the top right corner of its print (or of its type icon, or of the
+    /// box while neither is known).
+    fn shelf_remove(&self, f: &FileLink, b: Rect) -> Rect {
+        let key = self.preview_key(f, b.w, b.h, false);
+        let pad = key.pad() as f64;
+        let under = match self.preview(&key) {
+            // As `shelf_plan` stands it, less its shadow.
+            Some(Some(img)) => Rect::new(
+                b.center().0 - img.w / 2.0 + pad,
+                b.bottom() - (img.h - 2.0 * pad),
+                img.w - 2.0 * pad,
+                img.h - 2.0 * pad,
+            ),
+            Some(None) => shelf_icon(b),
+            None => b,
+        };
+        Rect::new(
+            under.right() - REMOVE_INSET - REMOVE_SIZE,
+            under.y + REMOVE_INSET,
+            REMOVE_SIZE,
+            REMOVE_SIZE,
+        )
     }
 
     /// What the pointer at (`x`, `y`) is on, topmost first.
@@ -6415,19 +6459,16 @@ impl Column {
             if unlocked
                 && matches!(hovered, Some(BarHit::File(j) | BarHit::RemoveFile(j)) if i == j)
             {
-                let r = shelf_remove(b);
-                let tint = if hovered == Some(BarHit::RemoveFile(i)) {
-                    TRASH_RED
-                } else {
-                    ink
-                };
-                let icon = self.named(&["builtin:close"]);
-                if let Some(buffer) = self.icon_buffer(&icon, Some(tint)) {
-                    let image = Sized {
-                        buffer,
-                        w: ICON,
-                        h: ICON,
-                    };
+                // On the print, rising with it.
+                let r = self.shelf_remove(f, b);
+                let hot = hovered == Some(BarHit::RemoveFile(i));
+                if let Some((image, pad)) = self.remove_badge(hot) {
+                    let r = Rect::new(
+                        r.x + pad.x as f64,
+                        r.y + dy + pad.y as f64,
+                        pad.w as f64,
+                        pad.h as f64,
+                    );
                     piece(plan, &image, turn(r), rows, 1.0);
                 }
             }
@@ -6459,6 +6500,44 @@ impl Column {
             image: image.clone(),
         });
         Some(image)
+    }
+
+    /// The shelf's remove badge, `hot` (under the pointer) or not, and
+    /// where its image reaches past it: drawn once a scale.
+    fn remove_badge(&mut self, hot: bool) -> Option<(Sized, wl_shell_render::shadow::Rect)> {
+        if self
+            .remove_badge
+            .as_ref()
+            .is_none_or(|(s, _, _)| *s != self.scale)
+        {
+            let draw = |disc: u32| {
+                paper::badge(
+                    REMOVE_SIZE as i32,
+                    disc,
+                    paper::Mark::Cross,
+                    0xffffffff,
+                    Some(REMOVE_RIM),
+                    Some(REMOVE_SHADOW),
+                    self.scale,
+                )
+            };
+            let (rest, lit) = (draw(REMOVE_DISC), draw(TRASH_RED));
+            let buffer = |r: &paper::Rendered| {
+                (shm_buffer(&self.g, &r.image, &self.qh))
+                    .inspect_err(|e| warn!("badge buffer: {e}"))
+                    .ok()
+            };
+            let buffers = [buffer(&rest)?, buffer(&lit)?];
+            let old = (self.remove_badge).replace((self.scale, buffers, rest.rect));
+            self.stale.extend(old.into_iter().flat_map(|(_, b, _)| b));
+        }
+        let (_, buffers, rect) = self.remove_badge.as_ref()?;
+        let image = Sized {
+            buffer: buffers[hot as usize].clone(),
+            w: rect.w as f64,
+            h: rect.h as f64,
+        };
+        Some((image, *rect))
     }
 
     /// The backdrop of a selected shelf item, `w`x`h`.
@@ -6595,11 +6674,6 @@ fn show_part(
 fn shelf_icon(b: Rect) -> Rect {
     let (cx, size) = (b.center().0, SHELF_ICON);
     Rect::new(cx - size / 2.0, b.bottom() - size, size, size)
-}
-
-/// A stationary hit target in the corner, even while the preview lifts.
-fn shelf_remove(b: Rect) -> Rect {
-    Rect::new(b.right() - ICON, b.y, ICON, ICON)
 }
 
 /// Where the shelf's camera is: at its caption line's end.
