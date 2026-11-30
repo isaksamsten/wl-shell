@@ -58,6 +58,18 @@ file query, or Shift+Tab, goes back to the apps. Hidden files, `.gitignore`d
 files and `launcher.files.exclude` are skipped, symlinks aren't followed, and
 the walk stays on one file system.
 
+Start the query with `~` to browse your home folder, or `/` to browse the
+root: the drum lists the folder (folders first, by name) and what you type
+filters it. Right goes into the folder in front and Left goes up to the
+parent, past the folder you started in, all the way to `/`. Typing `/` after a
+query goes into the folder in front, so `~/Doc/Wo/` walks down as in a shell,
+and a pasted path walks down every folder it names. In the file search, Right
+browses the folder in front, or the folder of the file in front. Enter opens
+the entry in front, Ctrl+Enter its folder, and Tab shows its actions. Escape,
+Shift+Tab or Backspace on an empty query go back a level. Hidden entries show
+once the query starts with `.`. `[launcher.browse] triggers` maps more
+characters to folders, such as `"%" = "~/projects"`.
+
 Tab on a file or application shows what you can do with it. Lua plugins can
 add their own actions there, and searches of their own behind a trigger
 character (say, `>` for SSH hosts); see
@@ -192,6 +204,10 @@ max = 1000000                  # Entries searched at most; 1–100000000
 
 [launcher.windows]
 trigger = "@"                  # Typed first, searches windows; "" turns it off
+
+[launcher.browse]
+triggers = { "~" = "~", "/" = "/" } # Character → start folder; {} turns it off
+hidden = false                 # List hidden entries (a query starting with . does)
 ```
 
 ### Commands and desktop integration

@@ -74,6 +74,15 @@
 //! drum. Enter opens the front match with `open-command`, Ctrl+Enter its
 //! folder.
 //!
+//! A browse trigger (`~`, `/`) browses its folder: it is listed on a
+//! thread (`DirSearch`), one folder at a time, with the same news and
+//! streaming, and filtered by the query (`show_browse`). Right enters the
+//! front folder (from the file search, a file's folder, with the file
+//! in front) as a level, Left goes to the parent (`launcher_ascend`): out
+//! of the level, or the level re-rooted. A `/` typed after a query goes
+//! into the front folder; a pasted path walks down its folders
+//! (`browse_path`). Going back lists the folder again.
+//!
 //! Tab on a file match asks the worker for its type (once per launcher
 //! session), then enters its actions (actions.rs) as a level of the
 //! launcher; Tab on an app enters its actions at once (its dock menu's,
@@ -174,12 +183,12 @@ use crate::config::{Config, FolderView, LauncherEnter, Previews, Windows};
 use crate::dock::{self, Click, Item, Kind, Order, Placement};
 use crate::drag::{self, DropTarget, Payload};
 use crate::engines::{self, Engine, Place};
-use crate::filesearch::{self, FileSearch, Found};
+use crate::filesearch::{self, DirSearch, FileSearch, Found};
 use crate::folder;
 use crate::history::{self, History};
 use crate::ipc::DockRequest;
 use crate::launch::{self, Command};
-use crate::launcher::{self, Act, Scope, Triggers};
+use crate::launcher::{self, Act, Ascend, Scope, Triggers};
 use crate::launcherview::{
     Detail, FileMatch, FilesStatus, LauncherInput, LauncherStyle, LauncherView, Match, SourceLook,
 };
@@ -332,26 +341,46 @@ enum AppRun {
     Activate(String),
 }
 
-/// The launcher's file search, from the trigger until the launcher
-/// closes. Dropping it cancels the walk and frees the items.
-struct Files {
-    search: FileSearch,
-    /// Set by the search's threads when there is something new (the
-    /// first time since it was cleared, they ping the loop).
+/// What a search's threads call when they have news.
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// News from a search's threads: they set `news` and, the first time
+/// since it was cleared, ping the loop, whose next launcher frame takes
+/// it in. Dropping it removes the ping.
+struct Pinged {
     news: Arc<AtomicBool>,
     ping: RegistrationToken,
     handle: LoopHandle<'static, Shell<WlDock>>,
 }
 
-impl Drop for Files {
+impl Drop for Pinged {
     fn drop(&mut self) {
         self.handle.remove(self.ping);
     }
 }
 
-/// A file the search `found` (under `root`), as the launcher shows it.
-fn file_match(search: &mut FileSearch, root: &Path, home: Option<&Path>, found: Found) -> Match {
-    let matched = search.highlight(&found.rel);
+/// The launcher's file search, from the trigger until the launcher
+/// closes. Dropping it cancels the walk and frees the items.
+struct Files {
+    search: FileSearch,
+    pinged: Pinged,
+}
+
+/// The folder the launcher browses, listed. One at a time: another
+/// folder is listed anew.
+struct Browse {
+    search: DirSearch,
+    pinged: Pinged,
+}
+
+/// A file the search `found` (under `root`, with `matched` what the query
+/// matched of its relative path), as the launcher shows it.
+fn file_match(
+    matched: Vec<std::ops::Range<usize>>,
+    root: &Path,
+    home: Option<&Path>,
+    found: Found,
+) -> Match {
     let parts = filesearch::parts(&found.rel, &matched);
     let path = root.join(&found.rel);
     // The shown path ends with `rel`, so its matches move by the rest.
@@ -382,6 +411,59 @@ fn file_match(search: &mut FileSearch, root: &Path, home: Option<&Path>, found: 
         detail: None,
         id: found.rel,
     }
+}
+
+/// A user directory's theme icon (`folder-download`, …) for the folder
+/// match `m`, if it is one.
+fn user_dir_icon(m: &mut Match, user_dirs: &folder::UserDirs) {
+    if let Some(f) = m.file.as_ref().filter(|f| f.dir)
+        && let Some(icon) = user_dirs.icon(&f.path)
+    {
+        m.named = vec![icon.into(), folder::ICON.into()];
+    }
+}
+
+/// The folder `path` as a match of its parent's listing (named by its
+/// file name, `/` for the root).
+fn folder_match(path: &Path, home: Option<&Path>, user_dirs: &folder::UserDirs) -> Match {
+    let name = (path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let mut m = Match {
+        id: name.clone(),
+        name,
+        icon: None,
+        app: None,
+        named: Vec::new(),
+        matched: Vec::new(),
+        file: Some(FileMatch {
+            path: path.to_path_buf(),
+            dir: true,
+            parent: String::new(),
+            parent_matched: Vec::new(),
+            shown: filesearch::tilde(path, home),
+            shown_matched: Vec::new(),
+        }),
+        window: None,
+        detail: None,
+    };
+    user_dir_icon(&mut m, user_dirs);
+    m
+}
+
+/// The folder `comp` names in `dir`, for a typed or pasted path: the
+/// entry named so if it is a folder, else the one folder whose name is
+/// it ignoring case.
+fn resolve_dir(dir: &Path, comp: &str) -> Option<String> {
+    if dir.join(comp).is_dir() {
+        return Some(comp.to_string());
+    }
+    let lower = comp.to_lowercase();
+    let mut found = (std::fs::read_dir(dir).ok()?.flatten())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.to_lowercase() == lower && dir.join(n).is_dir());
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
 }
 
 /// The desktop entry of the window app `app_id`: the one the dock knows
@@ -610,6 +692,11 @@ pub struct WlDock {
     /// A window the launcher activates, once it gave up the keyboard.
     pending_window: Option<String>,
     files: Option<Files>,
+    /// The folder the launcher browses, while it does.
+    browse: Option<Browse>,
+    /// The XDG user directories, for their folders' icons in the
+    /// launcher.
+    user_dirs: folder::UserDirs,
     web_worker: Option<websuggest::Worker>,
     web_session: Option<websuggest::Session>,
     web_generation: u64,
@@ -717,6 +804,8 @@ impl WlDock {
             pending_app: None,
             pending_window: None,
             files: None,
+            browse: None,
+            user_dirs: folder::UserDirs::load(),
             web_worker: None,
             web_session: None,
             web_generation: 0,
@@ -1588,6 +1677,7 @@ impl WlDock {
             Some(Scope::Bang | Scope::Web) => self.rank_web(),
             Some(Scope::Actions) => self.rank_choices(),
             Some(Scope::Source(key)) => self.rank_source(core, key),
+            Some(Scope::Browse) => self.rank_browse(core),
             None => {}
         }
         // The query can change without changing the file matches or status
@@ -1600,11 +1690,14 @@ impl WlDock {
 
     // -- plugins' sources --------------------------------------------------------
 
-    /// The launcher's triggers: files', windows', then the plugins'
-    /// sources' (a character taken is skipped).
+    /// The launcher's triggers: files', windows', the browse folders',
+    /// then the plugins' sources' (a character taken is skipped).
     fn triggers(&mut self) -> Triggers {
         let config = &self.config.launcher;
         let mut triggers = Triggers::new(config.files.trigger, config.windows.trigger);
+        for (c, dir) in config.browse.folders() {
+            triggers.add_dir(c, dir);
+        }
         for s in self.widgets.launcher_sources() {
             triggers.add(s.decl.trigger, Scope::Source(s.key));
         }
@@ -1881,6 +1974,34 @@ impl WlDock {
         self.show_files();
     }
 
+    /// A ping for a search's news, and what its threads call with news.
+    fn pinged(core: &Core<Self>) -> Result<(Pinged, Notify), String> {
+        let (ping, source) = ping::make_ping().map_err(|e| e.to_string())?;
+        let token = (core.loop_handle)
+            .insert_source(source, |_, _, shell: &mut Shell<Self>| {
+                // A frame takes the news in.
+                if let Some(launcher) = &mut shell.program.launcher {
+                    launcher.kick();
+                }
+            })
+            .map_err(|e| e.error.to_string())?;
+        let news = Arc::new(AtomicBool::new(false));
+        let flag = news.clone();
+        // Called for every entry found: only the first news pings.
+        let notify = Arc::new(move || {
+            // Reading first keeps the flag's cache line shared while set.
+            if !flag.load(Ordering::Acquire) && !flag.swap(true, Ordering::AcqRel) {
+                ping.ping();
+            }
+        });
+        let pinged = Pinged {
+            news,
+            ping: token,
+            handle: core.loop_handle.clone(),
+        };
+        Ok((pinged, notify))
+    }
+
     /// Start walking `launcher.files.root` for the launcher.
     fn start_files(&mut self, core: &Core<Self>) {
         let config = &self.config.launcher.files;
@@ -1891,55 +2012,34 @@ impl WlDock {
             gitignore: config.gitignore,
             max: config.max as usize,
         };
-        let (ping, source) = match ping::make_ping() {
-            Ok(ping) => ping,
+        let (pinged, notify) = match Self::pinged(core) {
+            Ok(pinged) => pinged,
             Err(e) => return warn!("cannot search files: {e}"),
         };
-        let token = (core.loop_handle).insert_source(source, |_, _, shell: &mut Shell<Self>| {
-            // A frame takes the news in.
-            if let Some(launcher) = &mut shell.program.launcher {
-                launcher.kick();
-            }
-        });
-        let token = match token {
-            Ok(token) => token,
-            Err(e) => return warn!("cannot search files: {}", e.error),
-        };
-        let news = Arc::new(AtomicBool::new(false));
-        let flag = news.clone();
-        // Called for every entry found: only the first news pings.
-        let notify = Arc::new(move || {
-            // Reading first keeps the flag's cache line shared while set.
-            if !flag.load(Ordering::Acquire) && !flag.swap(true, Ordering::AcqRel) {
-                ping.ping();
-            }
-        });
         match FileSearch::start(&settings, notify) {
-            Ok(search) => {
-                self.files = Some(Files {
-                    search,
-                    news,
-                    ping: token,
-                    handle: core.loop_handle.clone(),
-                })
-            }
-            Err(e) => {
-                core.loop_handle.remove(token);
-                warn!("{e}");
-            }
+            Ok(search) => self.files = Some(Files { search, pinged }),
+            Err(e) => warn!("{e}"),
         }
     }
 
-    /// A launcher frame: take in what the file search found since the
-    /// last one, without waiting for it.
+    /// A launcher frame: take in what the file search found, or the
+    /// folder's listing has, since the last one, without waiting for it.
     fn files_frame(&mut self) {
-        let Some(files) = &mut self.files else { return };
-        if !files.news.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        if (self.launcher.as_ref()).is_some_and(|l| l.query().scope() == Scope::Files) {
+        let scope = self.launcher.as_ref().map(|l| l.query().scope());
+        let news = |p: &Pinged| p.news.swap(false, Ordering::AcqRel);
+        if let Some(files) = &mut self.files
+            && news(&files.pinged)
+            && scope == Some(Scope::Files)
+        {
             files.search.tick();
             self.show_files();
+        }
+        if let Some(browse) = &mut self.browse
+            && news(&browse.pinged)
+            && scope == Some(Scope::Browse)
+        {
+            browse.search.tick();
+            self.show_browse();
         }
     }
 
@@ -1963,7 +2063,10 @@ impl WlDock {
             let slots = (self.config.launcher.matches as usize).max(1);
             let kept = launcher.kept().map(str::to_string);
             let matches = (search.top(slots, kept.as_deref()).into_iter())
-                .map(|found| file_match(search, &root, home.as_deref(), found))
+                .map(|found| {
+                    let matched = search.highlight(&found.rel);
+                    file_match(matched, &root, home.as_deref(), found)
+                })
                 .collect();
             launcher.stream_matches(matches);
         }
@@ -1979,6 +2082,200 @@ impl WlDock {
         launcher.set_files_status(FilesStatus {
             progress: Some(progress),
         });
+    }
+
+    // -- browsing ----------------------------------------------------------------
+
+    /// The browse query changed: the best entry comes to the front again.
+    fn rank_browse(&mut self, core: &Core<Self>) {
+        if let Some(l) = &mut self.launcher {
+            l.unroll();
+            l.want(None);
+        }
+        self.list_browse(core);
+    }
+
+    /// List the folder the launcher browses (unless it is listed), and
+    /// match the query; the entries stream in (`files_frame`).
+    fn list_browse(&mut self, core: &Core<Self>) {
+        let Some(dir) =
+            (self.launcher.as_ref()).and_then(|l| l.query().dir().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        if self.browse.as_ref().is_none_or(|b| b.search.dir() != dir) {
+            self.browse = None;
+            let config = &self.config.launcher;
+            let (pinged, notify) = match Self::pinged(core) {
+                Ok(pinged) => pinged,
+                Err(e) => return warn!("cannot browse {}: {e}", dir.display()),
+            };
+            let max = config.files.max as usize;
+            match DirSearch::start(&dir, config.browse.hidden, max, notify) {
+                Ok(search) => self.browse = Some(Browse { search, pinged }),
+                Err(e) => return warn!("{e}"),
+            }
+        }
+        let (Some(browse), Some(l)) = (&mut self.browse, &self.launcher) else {
+            return;
+        };
+        browse.search.set_query(l.query().text());
+        browse.search.tick();
+        self.show_browse();
+    }
+
+    /// Put the folder's best entries for the query on the drum, once it
+    /// is listed and they are the query's (until then, the drum shows
+    /// what it did), and under the query, the folder's path and how it
+    /// went while nothing is in front.
+    fn show_browse(&mut self) {
+        let Self {
+            browse: Some(browse),
+            launcher: Some(launcher),
+            config,
+            user_dirs,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let search = &mut browse.search;
+        if launcher.query().dir() != Some(search.dir()) {
+            return;
+        }
+        let dir = search.dir().to_path_buf();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let ready = search.settled() && search.current();
+        if ready {
+            let slots = (config.launcher.matches as usize).max(1);
+            let keep = (launcher.wanted().or(launcher.kept())).map(str::to_string);
+            let matches = (search.top(slots, keep.as_deref()).into_iter())
+                .map(|found| {
+                    let matched = search.highlight(&found.rel);
+                    let mut m = file_match(matched, &dir, home.as_deref(), found);
+                    user_dir_icon(&mut m, user_dirs);
+                    m
+                })
+                .collect();
+            launcher.stream_matches(matches);
+        }
+        let status = match search.error() {
+            Some(e) if ready => Some(format!("Cannot read: {e}")),
+            _ if !ready || search.matched() > 0 => None,
+            _ if launcher.query().is_empty() || search.listed() == 0 => {
+                Some("Empty folder".to_string())
+            }
+            _ => Some("No match".to_string()),
+        };
+        let shown = filesearch::tilde(&dir, home.as_deref());
+        let progress = match status {
+            Some(status) => format!("{shown}  ·  {status}"),
+            None => shown,
+        };
+        launcher.set_files_status(FilesStatus {
+            progress: Some(progress),
+        });
+    }
+
+    /// Right (or `/` typed after a query) on the launcher's front: a
+    /// folder is browsed as a level; in the file search, a file's folder
+    /// is, with the file in front.
+    fn launcher_descend(&mut self, core: &Core<Self>) {
+        let Some(l) = &mut self.launcher else { return };
+        let Some(f) = (l.selected().and_then(|i| l.match_at(i))).and_then(|m| m.file.clone())
+        else {
+            return;
+        };
+        if f.dir {
+            l.enter_dir(f.path, None);
+        } else if l.query().scope() == Scope::Files
+            && let Some(parent) = f.path.parent()
+        {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let folder = folder_match(parent, home.as_deref(), &self.user_dirs);
+            let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned());
+            l.enter_dir(parent.to_path_buf(), Some(folder));
+            l.want(name);
+        } else {
+            return;
+        }
+        self.list_browse(core);
+    }
+
+    /// Left while browsing: back out of the level if the one below
+    /// browses the parent folder, else browse the parent in its place,
+    /// with the folder come from in front. Nothing at `/`.
+    fn launcher_ascend(&mut self, core: &Core<Self>) {
+        let Some(l) = &mut self.launcher else { return };
+        let came_from = (l.query().dir())
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned());
+        match l.ascend() {
+            Ascend::Pop => {
+                let to = l.depth().saturating_sub(1);
+                self.launcher_back(core, to);
+            }
+            Ascend::Reroot(parent) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let folder = folder_match(&parent, home.as_deref(), &self.user_dirs);
+                l.reroot(folder, came_from);
+                self.list_browse(core);
+            }
+            Ascend::Top => {}
+        }
+    }
+
+    /// A path typed or pasted into the browse query: down through each of
+    /// its components that names a folder (exactly, else the one folder
+    /// named so ignoring case), each a level, its name the query left
+    /// behind; `..` goes up. What is left is the query.
+    fn browse_path(&mut self, core: &Core<Self>) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let Some(l) = &mut self.launcher else { return };
+        let text = l.query().text().to_string();
+        let (comps, rest) = launcher::split_path(&text);
+        let mut walked = 0;
+        for comp in &comps {
+            let Some(l) = &mut self.launcher else { return };
+            let Some(dir) = l.query().dir().map(Path::to_path_buf) else {
+                return;
+            };
+            if *comp == ".." {
+                let came_from = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                match l.ascend() {
+                    Ascend::Pop => {
+                        l.leave();
+                    }
+                    Ascend::Reroot(parent) => {
+                        let folder = folder_match(&parent, home.as_deref(), &self.user_dirs);
+                        l.reroot(folder, came_from);
+                    }
+                    Ascend::Top => {}
+                }
+                walked += 1;
+                continue;
+            }
+            let Some(name) = resolve_dir(&dir, comp) else {
+                break;
+            };
+            // As if typed: the level left behind has the name as its query.
+            l.query_mut().edit(&launcher::Key::Clear, None);
+            l.query_mut().edit(&launcher::Key::Text(name.clone()), None);
+            let path = dir.join(&name);
+            let folder = folder_match(&path, home.as_deref(), &self.user_dirs);
+            l.enter_dir(path, Some(folder));
+            walked += 1;
+        }
+        let left = match comps.get(walked..).filter(|c| !c.is_empty()) {
+            Some(unresolved) => format!("{}/{rest}", unresolved.join("/")),
+            None => rest.to_string(),
+        };
+        let Some(l) = &mut self.launcher else { return };
+        l.query_mut().edit(&launcher::Key::Clear, None);
+        if !left.is_empty() {
+            l.query_mut().edit(&launcher::Key::Text(left), None);
+        }
+        self.rank_browse(core);
     }
 
     // -- window search -----------------------------------------------------------
@@ -2365,6 +2662,19 @@ impl WlDock {
     }
 
     fn edit_launcher(&mut self, core: &Core<Self>, edit: launcher::Key, pasted: bool) {
+        // `/` typed while browsing completes a path: into the front folder
+        // after a query, else nothing. It is never part of the query.
+        let browsing = (self.launcher.as_ref()).is_some_and(|l| l.query().scope() == Scope::Browse);
+        if browsing && !pasted && edit == launcher::Key::Text("/".into()) {
+            if self
+                .launcher
+                .as_ref()
+                .is_some_and(|l| !l.query().is_empty())
+            {
+                self.launcher_descend(core);
+            }
+            return;
+        }
         // Only the first character of an app query can be a trigger.
         let first = (self.launcher.as_ref())
             .is_some_and(|l| l.query().scope() == Scope::Apps && l.query().is_empty());
@@ -2404,7 +2714,7 @@ impl WlDock {
             // Nothing cross-fades into a search of its own.
             if matches!(
                 l.query().scope(),
-                Scope::Files | Scope::Windows | Scope::Source(_)
+                Scope::Files | Scope::Windows | Scope::Source(_) | Scope::Browse
             ) {
                 l.set_matches(Vec::new());
             }
@@ -2415,6 +2725,10 @@ impl WlDock {
             if matches!(scope, Scope::Source(_)) {
                 self.widgets.end_search();
             }
+            // Out of browsing: the listing goes.
+            if scope == Scope::Browse {
+                self.browse = None;
+            }
         }
         if self
             .launcher
@@ -2424,7 +2738,12 @@ impl WlDock {
         {
             session.query(worker, None, "");
         }
-        self.rank_launcher(core);
+        // A pasted path (or one a trigger started) walks down its folders.
+        let browsing = (self.launcher.as_ref()).is_some_and(|l| l.query().scope() == Scope::Browse);
+        match browsing && pasted {
+            true => self.browse_path(core),
+            false => self.rank_launcher(core),
+        }
     }
 
     fn clear_web(&mut self) {
@@ -2507,6 +2826,9 @@ impl WlDock {
                 let to = l.depth().saturating_sub(1);
                 self.launcher_back(core, to);
             }
+            Act::Descend => self.launcher_descend(core),
+            Act::Ascend => self.launcher_ascend(core),
+            Act::None => {}
             Act::Edit(edit) => self.edit_launcher(core, edit, false),
         }
     }
@@ -2536,6 +2858,9 @@ impl WlDock {
         } else if let (true, 0, Scope::Source(key)) = (left, l.depth(), l.query().scope()) {
             // What the source has now.
             self.show_source(key, true);
+        } else if left && l.query().scope() == Scope::Browse {
+            // The folder listed again (unless it is), its selection kept.
+            self.list_browse(core);
         }
     }
 
@@ -2694,7 +3019,8 @@ impl WlDock {
         let Some(i) = l.selected() else {
             return;
         };
-        if l.depth() > 0 {
+        // In a level of choices (a folder browsed is a level without).
+        if l.level().is_some() {
             let id = l.match_at(i).map(|m| m.id.clone());
             let choice = (l.level().into_iter())
                 .flat_map(|level| &level.choices)
@@ -2895,7 +3221,7 @@ impl WlDock {
         let selected = (l.selected().and_then(|i| l.match_at(i)))
             .and_then(|m| m.file.as_ref())
             .is_some_and(|f| f.path == path);
-        if selected && l.depth() == 0 && !l.closing() {
+        if selected && l.level().is_none() && !l.closing() {
             self.launcher_into(core, None);
         }
     }
@@ -3080,6 +3406,7 @@ impl WlDock {
     fn close_launcher(&mut self, core: &Core<Self>, opened: Option<String>) {
         let _ = core;
         self.files = None;
+        self.browse = None;
         self.clear_web();
         self.file_types.clear();
         self.pending_tab = None;
@@ -3105,6 +3432,7 @@ impl WlDock {
     /// Drop the launcher at once; its dock gets its panel back.
     fn drop_launcher(&mut self) {
         self.files = None;
+        self.browse = None;
         self.clear_web();
         self.file_types.clear();
         self.pending_tab = None;

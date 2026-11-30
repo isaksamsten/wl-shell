@@ -84,6 +84,13 @@
 #[launcher.windows]
 #trigger = "@"                   # One character; "" turns window search off
 
+# A query starting with a trigger browses its folder: Right goes into the
+# folder in front, Left up to the parent. Triggers are claimed in order:
+# files, windows, browse, then plugins' sources.
+#[launcher.browse]
+#triggers = { "~" = "~", "/" = "/" }  # Character → start folder; {} turns it off
+#hidden = false                  # List hidden entries (a query starting with . does)
+
 # Web search is opt-in: uncomment the engines you want. Type ! to filter
 # engines, then Tab to search with one. Ctrl+V can paste a whole bang.
 #[launcher.web]

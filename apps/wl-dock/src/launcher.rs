@@ -7,6 +7,11 @@
 //! | the trigger (`'`)         | typed first: search files instead          |
 //! | `@`                       | typed first: search every window instead   |
 //! | a source's trigger        | typed first: search a plugin's source      |
+//! | `~`                       | typed first: browse the home folder        |
+//! | `/`                       | typed first: browse `/`                    |
+//! | `/` after a browse query  | into the front folder (as Right)           |
+//! | Right                     | into the front folder (files: a file's)    |
+//! | Left                      | browsing: to the parent folder             |
 //! | Backspace, Ctrl+W, Ctrl+U | delete a character, a word, everything     |
 //! | Enter                     | open the selection (`launcher-enter`)      |
 //! | Ctrl+Enter                | the other of activating and launching      |
@@ -23,16 +28,28 @@
 //! Shift+Tab, goes back to the apps with the query empty. A trigger typed
 //! in the file query is a plain character (nucleo's exact-match prefix).
 //! Window search's trigger (`@`) works the same way, with the same ways
-//! back, and so do the triggers of plugins' launcher sources. Which
-//! character enters which scope is a table (`Triggers`): the files
-//! trigger, then the windows trigger, then the sources' in order; the
-//! first to claim a character keeps it.
+//! back, and so do the triggers of plugins' launcher sources and of
+//! browsing. Which character enters which scope is a table (`Triggers`):
+//! the files trigger, then the windows trigger, then the browse
+//! triggers, then the sources' in order; the first to claim a character
+//! keeps it.
+//!
+//! Browsing (`Scope::Browse`): a browse trigger enters its folder, which
+//! the query carries (`Query::dir`). Right on a folder enters it as a
+//! level of its own; Left goes to the parent folder: back out of the
+//! level if the one below is that parent, else the level is re-rooted in
+//! place (`Nav::ascend`). At `/`, Left does nothing. Left and Right do
+//! nothing in other scopes (Right in files enters the front's folder).
+//! Escape while browsing from a trigger goes back to the apps, as
+//! Shift+Tab does; in a folder's level, it goes back out of it.
 //!
 //! Tab on a match (a file, an app or a window) enters its actions, a level with a
 //! query of its own (`Nav`), and Tab (or Enter) on an action with
 //! choices (Open with…) enters those. In a level, Escape, Shift+Tab, or
 //! Backspace on an empty query go back one level, restoring its query
 //! and selection (`act`). The caret is always at the end of the query.
+
+use std::path::{Path, PathBuf};
 
 use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 use wl_shell_render::icons::fold;
@@ -60,6 +77,9 @@ pub enum Key {
     /// Shift+Tab: back out of a level, or out of files to the apps.
     Back,
     Escape,
+    /// Left, Right: to the parent folder, into the front folder.
+    Left,
+    Right,
 }
 
 impl Key {
@@ -78,6 +98,8 @@ impl Key {
             Keysym::ISO_Left_Tab => Key::Back,
             Keysym::Tab if mods.shift => Key::Back,
             Keysym::Tab if !mods.ctrl && !mods.alt && !mods.logo => Key::Tab,
+            Keysym::Left | Keysym::KP_Left if !(mods.ctrl || mods.alt || mods.logo) => Key::Left,
+            Keysym::Right | Keysym::KP_Right if !(mods.ctrl || mods.alt || mods.logo) => Key::Right,
             Keysym::n if ctrl => Key::Roll(1),
             Keysym::p if ctrl => Key::Roll(-1),
             Keysym::w if ctrl => Key::DeleteWord,
@@ -116,6 +138,8 @@ pub enum Scope {
     Actions,
     /// A plugin's launcher source, by its key (sources.rs).
     Source(u32),
+    /// A folder's entries (`Query::dir`), by a browse trigger or Right.
+    Browse,
 }
 
 impl Scope {
@@ -124,16 +148,16 @@ impl Scope {
     fn has_way_back(self) -> bool {
         matches!(
             self,
-            Scope::Files | Scope::Bang | Scope::Windows | Scope::Source(_)
+            Scope::Files | Scope::Bang | Scope::Windows | Scope::Source(_) | Scope::Browse
         )
     }
 }
 
 /// Which scope a character typed first into an empty app query enters,
 /// in order: the first to claim a character keeps it. Spaces never
-/// trigger.
+/// trigger. A browse trigger enters its folder too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Triggers(Vec<(char, Scope)>);
+pub struct Triggers(Vec<(char, Scope, Option<PathBuf>)>);
 
 impl Triggers {
     /// The files trigger, then the windows trigger.
@@ -150,18 +174,29 @@ impl Triggers {
     /// `c` enters `scope`, unless it is a space or taken; whether it
     /// does.
     pub fn add(&mut self, c: char, scope: Scope) -> bool {
-        if c.is_whitespace() || self.0.iter().any(|(t, _)| *t == c) {
+        self.push(c, scope, None)
+    }
+
+    /// `c` browses the folder `path`, unless it is a space or taken;
+    /// whether it does.
+    pub fn add_dir(&mut self, c: char, path: PathBuf) -> bool {
+        self.push(c, Scope::Browse, Some(path))
+    }
+
+    fn push(&mut self, c: char, scope: Scope, dir: Option<PathBuf>) -> bool {
+        if c.is_whitespace() || self.0.iter().any(|(t, ..)| *t == c) {
             return false;
         }
-        self.0.push((c, scope));
+        self.0.push((c, scope, dir));
         true
     }
 
-    /// The scope `text` enters with its first character, and the rest.
-    fn find<'a>(&self, text: &'a str) -> Option<(Scope, &'a str)> {
+    /// The scope `text` enters with its first character (and its
+    /// folder), and the rest.
+    fn find<'a>(&self, text: &'a str) -> Option<(Scope, Option<&Path>, &'a str)> {
         let c = text.chars().next()?;
-        let (_, scope) = self.0.iter().find(|(t, _)| *t == c)?;
-        Some((*scope, &text[c.len_utf8()..]))
+        let (_, scope, dir) = self.0.iter().find(|(t, ..)| *t == c)?;
+        Some((*scope, dir.as_deref(), &text[c.len_utf8()..]))
     }
 }
 
@@ -172,16 +207,31 @@ pub struct Query {
     text: String,
     scope: Scope,
     engine: Option<String>,
+    /// The folder browsed (only for `Scope::Browse`).
+    dir: Option<PathBuf>,
 }
 
 impl Query {
     /// An empty query for a level's choices.
     pub fn actions() -> Self {
         Self {
-            text: String::new(),
             scope: Scope::Actions,
-            engine: None,
+            ..Self::default()
         }
+    }
+
+    /// An empty query browsing `dir`.
+    pub fn browse(dir: PathBuf) -> Self {
+        Self {
+            scope: Scope::Browse,
+            dir: Some(dir),
+            ..Self::default()
+        }
+    }
+
+    /// The folder browsed.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref().filter(|_| self.scope == Scope::Browse)
     }
 
     pub fn text(&self) -> &str {
@@ -245,8 +295,9 @@ impl Query {
             Key::Text(t) => {
                 let first = self.scope == Scope::Apps && self.text.is_empty();
                 match triggers.find(t).filter(|_| first) {
-                    Some((scope, rest)) => {
+                    Some((scope, dir, rest)) => {
                         self.scope = scope;
+                        self.dir = dir.map(Path::to_path_buf);
                         self.text.push_str(rest);
                     }
                     None => self.text.push_str(t),
@@ -272,7 +323,14 @@ impl Query {
                 self.text.truncate(start);
             }
             Key::Clear => self.text.clear(),
-            Key::Roll(_) | Key::Open { .. } | Key::Search | Key::Tab | Key::Back | Key::Escape => {}
+            Key::Roll(_)
+            | Key::Open { .. }
+            | Key::Search
+            | Key::Tab
+            | Key::Back
+            | Key::Escape
+            | Key::Left
+            | Key::Right => {}
         }
         // Every edit of the text changes its length.
         (self.text.len(), self.scope) != before
@@ -299,18 +357,30 @@ pub enum Act {
     Into,
     /// Back out of the level.
     Out,
+    /// Into the front folder (a file's: its folder).
+    Descend,
+    /// To the parent folder.
+    Ascend,
+    /// Nothing.
+    None,
 }
 
 /// What `key` does with the launcher `depth` levels deep (0: searching)
 /// and `query` typed.
 pub fn act(key: Key, depth: usize, query: &Query) -> Act {
+    let browsing = query.scope() == Scope::Browse;
     match key {
         Key::Roll(by) => Act::Roll(by),
         Key::Open { other } => Act::Open { other },
         Key::Search => Act::Search,
+        Key::Right if browsing || query.scope() == Scope::Files => Act::Descend,
+        Key::Left if browsing => Act::Ascend,
+        Key::Left | Key::Right => Act::None,
         Key::Escape | Key::Back if depth > 0 => Act::Out,
         Key::Backspace | Key::DeleteWord if depth > 0 && query.is_empty() => Act::Out,
         Key::Tab => Act::Into,
+        // Browsing from a trigger: Escape goes back to the apps too.
+        Key::Escape if browsing => Act::Edit(Key::Back),
         Key::Escape if query.is_empty() => Act::Close,
         Key::Escape => Act::Clear,
         key => Act::Edit(key),
@@ -393,6 +463,50 @@ impl<T, S> Nav<T, S> {
         let (query, from, _) = self.levels.pop()?;
         self.query = query;
         Some(from)
+    }
+
+    /// Left while browsing: to the parent folder. If the level below
+    /// browses it, that level is to be popped (`leave`, which the caller
+    /// does). Otherwise this level is re-rooted in place: it browses the
+    /// parent with an empty query. At `/` (or not browsing), nothing.
+    pub fn ascend(&mut self) -> Ascend {
+        let Some(parent) = (self.query.dir()).and_then(Path::parent) else {
+            return Ascend::Top;
+        };
+        let parent = parent.to_path_buf();
+        let below = self.levels.last().map(|(q, ..)| q);
+        if below.is_some_and(|q| q.dir() == Some(parent.as_path())) {
+            return Ascend::Pop;
+        }
+        self.query.dir = Some(parent.clone());
+        self.query.text.clear();
+        Ascend::Reroot(parent)
+    }
+}
+
+/// What Left does while browsing (`Nav::ascend`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ascend {
+    /// Back out of the level: the one below browses the parent.
+    Pop,
+    /// The level browses this parent folder now.
+    Reroot(PathBuf),
+    /// At `/`: nothing to go up to.
+    Top,
+}
+
+/// A path typed or pasted into a browse query, split at its slashes: the
+/// complete components (without empty ones and `.`), and what follows
+/// the last slash. `..` is a component (the parent).
+pub fn split_path(text: &str) -> (Vec<&str>, &str) {
+    match text.rfind('/') {
+        None => (Vec::new(), text),
+        Some(i) => {
+            let comps = (text[..i].split('/'))
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            (comps, &text[i + 1..])
+        }
     }
 }
 
@@ -822,6 +936,181 @@ mod tests {
         // Tab on an app enters its actions too.
         assert_eq!(l.key(Key::Tab), Act::Into);
         assert_eq!(l.nav.depth(), 1);
+    }
+
+    #[test]
+    fn left_and_right() {
+        let k = |sym, mods: &Modifiers| Key::from(sym, None, mods);
+        let none = Modifiers::default();
+        assert_eq!(k(Keysym::Left, &none), Some(Key::Left));
+        assert_eq!(k(Keysym::KP_Left, &none), Some(Key::Left));
+        assert_eq!(k(Keysym::Right, &none), Some(Key::Right));
+        assert_eq!(k(Keysym::KP_Right, &none), Some(Key::Right));
+        assert_eq!(k(Keysym::Left, &mods(true)), None);
+        assert!(Key::Left.repeats() && Key::Right.repeats());
+        // What they do, by scope.
+        let q = |text: &str, files: bool| {
+            let mut q = Query::default();
+            let mut t = Triggers::new(Some('\''), Some('@'));
+            t.add_dir('~', "/home/u".into());
+            let first = if files { "'" } else { "~" };
+            q.edit_with(&Key::Text(format!("{first}{text}")), &t);
+            q
+        };
+        assert_eq!(act(Key::Right, 0, &q("", false)), Act::Descend);
+        assert_eq!(act(Key::Left, 0, &q("x", false)), Act::Ascend);
+        assert_eq!(act(Key::Right, 0, &q("x", true)), Act::Descend);
+        assert_eq!(act(Key::Left, 0, &q("x", true)), Act::None);
+        for q in [Query::default(), Query::actions()] {
+            assert_eq!(act(Key::Right, 1, &q), Act::None);
+            assert_eq!(act(Key::Left, 0, &q), Act::None);
+        }
+        // Escape while browsing from a trigger: back to the apps.
+        assert_eq!(act(Key::Escape, 0, &q("x", false)), Act::Edit(Key::Back));
+        assert_eq!(act(Key::Escape, 1, &q("x", false)), Act::Out);
+        assert_eq!(act(Key::Backspace, 1, &q("", false)), Act::Out);
+        // Editing ignores them.
+        let mut x = q("x", false);
+        assert!(!x.edit(&Key::Left, None) && !x.edit(&Key::Right, None));
+    }
+
+    #[test]
+    fn browse_triggers() {
+        let t = |s: &str| Key::Text(s.into());
+        let mut triggers = Triggers::new(Some('\''), Some('@'));
+        assert!(triggers.add_dir('~', "/home/u".into()));
+        assert!(triggers.add_dir('/', "/".into()));
+        // Taken by files or windows, a space, or taken by an earlier folder.
+        assert!(!triggers.add_dir('\'', "/srv".into()));
+        assert!(!triggers.add_dir('@', "/srv".into()));
+        assert!(!triggers.add_dir(' ', "/srv".into()));
+        assert!(!triggers.add_dir('/', "/srv".into()));
+        // A source can't take them either.
+        assert!(!triggers.add('~', Scope::Source(1)));
+        let edit = |q: &mut Query, key: Key| q.edit_with(&key, &triggers);
+        let mut q = Query::default();
+        assert!(edit(&mut q, t("~")));
+        assert_eq!((q.scope(), q.text()), (Scope::Browse, ""));
+        assert_eq!(q.dir(), Some(Path::new("/home/u")));
+        let mut root = Query::default();
+        edit(&mut root, t("/usr/share"));
+        assert_eq!((root.scope(), root.text()), (Scope::Browse, "usr/share"));
+        assert_eq!(root.dir(), Some(Path::new("/")));
+        // Mid-query, it is a character; in the browse query too.
+        let mut apps = Query::default();
+        edit(&mut apps, t("a~"));
+        assert_eq!((apps.scope(), apps.dir()), (Scope::Apps, None));
+        edit(&mut q, t("~x"));
+        assert_eq!(q.text(), "~x");
+        // The ways back, as for files; nothing browsed after.
+        edit(&mut q, Key::Clear);
+        assert!(edit(&mut q, Key::Backspace));
+        assert_eq!((q.scope(), q.dir()), (Scope::Apps, None));
+        edit(&mut q, t("~abc"));
+        assert!(edit(&mut q, Key::Back) && q == Query::default());
+        // Files win over a folder on the same character.
+        let mut both = Triggers::new(Some('~'), None);
+        assert!(!both.add_dir('~', "/home/u".into()));
+    }
+
+    #[test]
+    fn ascending() {
+        let mut nav: Nav<(), ()> = Nav::default();
+        let from = || Selection {
+            selected: None,
+            rolled: false,
+            shown: (),
+        };
+        *nav.query_mut() = Query::browse("/home/u".into());
+        nav.query_mut().edit(&Key::Text("doc".into()), None);
+        nav.enter_with(from(), (), Query::browse("/home/u/Documents".into()));
+        nav.query_mut().edit(&Key::Text("w".into()), None);
+        // The level below browses the parent: pop it.
+        assert_eq!(nav.ascend(), Ascend::Pop);
+        assert_eq!(nav.query().text(), "w");
+        nav.leave();
+        assert_eq!(nav.query().text(), "doc");
+        // The folder started in: re-rooted, with an empty query.
+        assert_eq!(nav.ascend(), Ascend::Reroot("/home".into()));
+        assert_eq!(
+            (nav.query().dir(), nav.query().text()),
+            (Some(Path::new("/home")), "")
+        );
+        assert_eq!(nav.ascend(), Ascend::Reroot("/".into()));
+        assert_eq!(nav.ascend(), Ascend::Top);
+        assert_eq!(nav.query().dir(), Some(Path::new("/")));
+        // Not browsing: nothing.
+        let mut apps: Nav<(), ()> = Nav::default();
+        assert_eq!(apps.ascend(), Ascend::Top);
+        // Entered from the file search: re-rooted at the bottom level.
+        let mut files: Nav<(), ()> = Nav::default();
+        files
+            .query_mut()
+            .edit(&Key::Text("'rep".into()), Some('\''));
+        files.enter_with(from(), (), Query::browse("/home/u/a".into()));
+        assert_eq!(files.ascend(), Ascend::Reroot("/home/u".into()));
+        assert_eq!(files.depth(), 1);
+    }
+
+    #[test]
+    fn splitting_paths() {
+        assert_eq!(split_path("rep"), (vec![], "rep"));
+        assert_eq!(split_path("/a/b/"), (vec!["a", "b"], ""));
+        assert_eq!(split_path("usr/share"), (vec!["usr"], "share"));
+        assert_eq!(split_path("../x"), (vec![".."], "x"));
+        assert_eq!(split_path("a//./b/rep"), (vec!["a", "b"], "rep"));
+        assert_eq!(split_path("/"), (vec![], ""));
+    }
+
+    /// Right, Right, Left, Backspace while browsing, as app.rs drives
+    /// the levels: each Right enters a level, Left pops it, and the
+    /// queries come back.
+    #[test]
+    fn browsing_levels() {
+        let mut nav: Nav<(), ()> = Nav::default();
+        let mut triggers = Triggers::default();
+        triggers.add_dir('~', "/h".into());
+        // What going back restored as selected.
+        let key = |nav: &mut Nav<(), ()>, key: Key, front: &str| -> Option<String> {
+            match act(key, nav.depth(), nav.query()) {
+                Act::Descend => {
+                    let dir = nav.query().dir().unwrap().join(front);
+                    let from = Selection {
+                        selected: Some(front.to_string()),
+                        rolled: false,
+                        shown: (),
+                    };
+                    nav.enter_with(from, (), Query::browse(dir));
+                }
+                Act::Ascend if nav.ascend() == Ascend::Pop => return nav.leave()?.selected,
+                Act::Out => return nav.leave()?.selected,
+                Act::Edit(k) => {
+                    nav.query_mut().edit_with(&k, &triggers);
+                }
+                _ => {}
+            }
+            None
+        };
+        let dir = |nav: &Nav<(), ()>| nav.query().dir().map(Path::to_path_buf);
+        key(&mut nav, Key::Text("~do".into()), "");
+        key(&mut nav, Key::Right, "Documents");
+        key(&mut nav, Key::Text("wo".into()), "");
+        key(&mut nav, Key::Right, "Work");
+        assert_eq!(nav.depth(), 2);
+        assert_eq!(dir(&nav), Some("/h/Documents/Work".into()));
+        let back = key(&mut nav, Key::Left, "");
+        assert_eq!((nav.depth(), nav.query().text()), (1, "wo"));
+        assert_eq!(back.as_deref(), Some("Work"));
+        key(&mut nav, Key::Clear, "");
+        let back = key(&mut nav, Key::Backspace, "");
+        assert_eq!((nav.depth(), nav.query().text()), (0, "do"));
+        assert_eq!(back.as_deref(), Some("Documents"));
+        assert_eq!(dir(&nav), Some("/h".into()));
+        // Left past the start: re-rooted at the same depth.
+        key(&mut nav, Key::Left, "");
+        assert_eq!((nav.depth(), dir(&nav)), (0, Some("/".into())));
+        key(&mut nav, Key::Left, "");
+        assert_eq!(dir(&nav), Some("/".into()));
     }
 
     #[test]

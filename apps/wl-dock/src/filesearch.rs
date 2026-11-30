@@ -10,9 +10,9 @@
 //!   aren't followed, the walk stays on the root's file system, and it
 //!   stops after `max` entries. Directories are results too, and are
 //!   still descended into. Paths that aren't UTF-8 are left out.
-//! - Every entry is pushed into a `nucleo::Nucleo` through its injector.
-//!   The one column is the path relative to the root, which is all an
-//!   item holds (with whether it is a directory). Matching uses
+//! - Every entry is pushed into a `nucleo::Nucleo` through its injector
+//!   (`Matches`). The one column is the path relative to the root, which
+//!   is all an item holds (with whether it is a directory). Matching uses
 //!   `match_paths()` and ignores case and accents; the query is nucleo's
 //!   pattern syntax (`^`, `$`, `!`, `'`, atoms split by spaces).
 //! - Nucleo's notify (new items, or a match pass done) and the walk's end
@@ -20,11 +20,21 @@
 //!   the `top` matches.
 //! - Dropping it cancels the walk (its visitors quit on a flag) and frees
 //!   the items once the walk's threads let go of them.
+//!
+//! Browsing a folder (`DirSearch`) feeds the same matcher from a
+//! `Listing`: one thread reads the folder, sorts it (folders first, then
+//! by name in natural order, ignoring case; a symlink to a folder is a
+//! folder) and pushes the entries in that order, each named by its file
+//! name. Hidden entries are listed but flagged: the matches leave them
+//! out unless `hidden`, or unless the query starts with `.`. Matches of
+//! equal score keep the listing's order, so an empty query shows the
+//! folder as sorted. A folder that can't be read is an `error`.
 
+use std::cmp::Ordering as Order;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
@@ -48,12 +58,16 @@ pub struct Settings {
     pub max: usize,
 }
 
-/// An entry the walk found.
+/// An entry the walk (or a listing) found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Its path relative to the root.
     pub rel: Box<str>,
     pub dir: bool,
+    /// Its name starts with a dot (only flagged by a listing).
+    pub hidden: bool,
+    /// Its place in a listing.
+    pub order: u32,
 }
 
 /// A walk on its own threads.
@@ -137,6 +151,8 @@ impl Walk {
                             sink(Entry {
                                 rel: rel.into(),
                                 dir,
+                                hidden: false,
+                                order: 0,
                             });
                         }
                         WalkState::Continue
@@ -178,43 +194,36 @@ pub struct Found {
     pub dir: bool,
 }
 
-/// A search: the walk, and the matcher it feeds.
-pub struct FileSearch {
-    // The walk goes first, so it is cancelled before the matcher goes.
-    walk: Walk,
+/// A matcher fed with entries: nucleo's, on threads of its own.
+pub struct Matches {
     nucleo: Nucleo<Entry>,
-    root: PathBuf,
     query: String,
     matcher: Matcher,
     buf: Vec<char>,
+    /// A folder's listing (with whether hidden entries show): ties keep
+    /// its order, and hidden entries are left out unless they show or the
+    /// query starts with a dot. None: nucleo's order, everything.
+    listing: Option<bool>,
 }
 
-impl FileSearch {
-    /// Start walking `settings.root`; `notify` is called (from other
-    /// threads) whenever there is something new to `tick` for.
-    pub fn start(settings: &Settings, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+impl Matches {
+    fn new(notify: Arc<dyn Fn() + Send + Sync>, listing: Option<bool>) -> Self {
         let config = Config::DEFAULT.match_paths();
-        let nucleo = Nucleo::new(config.clone(), notify.clone(), Some(threads()), 1);
-        let injector = nucleo.injector();
-        let walk = Walk::start(
-            settings,
-            move |entry| {
-                injector.push(entry, |e, cols| cols[0] = e.rel.as_ref().into());
-            },
-            move || notify(),
-        )?;
-        Ok(Self {
-            walk,
-            nucleo,
-            root: settings.root.clone(),
+        Self {
+            nucleo: Nucleo::new(config.clone(), notify, Some(threads()), 1),
             query: String::new(),
             matcher: Matcher::new(config),
             buf: Vec::new(),
-        })
+            listing,
+        }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// Something that pushes entries in.
+    fn sink(&self) -> impl Fn(Entry) + Send + Sync + 'static {
+        let injector = self.nucleo.injector();
+        move |entry| {
+            injector.push(entry, |e, cols| cols[0] = e.rel.as_ref().into());
+        }
     }
 
     /// Match `query` from now on. Appending to the last query only
@@ -234,9 +243,49 @@ impl FileSearch {
         self.nucleo.tick(0).changed
     }
 
+    /// A listing's hidden entries show.
+    fn hidden_shown(&self) -> bool {
+        self.listing.is_none_or(|hidden| hidden) || self.query.starts_with('.')
+    }
+
+    /// Every match of a listing, best first, ties in its order.
+    fn listed(&mut self) -> Vec<Found> {
+        let shown = self.hidden_shown();
+        let snapshot = self.nucleo.snapshot();
+        let (pattern, matcher) = (snapshot.pattern(), &mut self.matcher);
+        let mut all: Vec<(u32, &Entry)> = (snapshot.matched_items(..))
+            .filter(|i| shown || !i.data.hidden)
+            .map(|i| {
+                (
+                    pattern.score(i.matcher_columns, matcher).unwrap_or(0),
+                    i.data,
+                )
+            })
+            .collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.order.cmp(&b.1.order)));
+        (all.into_iter())
+            .map(|(_, e)| Found {
+                rel: e.rel.to_string(),
+                dir: e.dir,
+            })
+            .collect()
+    }
+
     /// The best `n` matches. `keep` (a relative path) stays among them if
     /// it matches at all: it takes the last place if it isn't in the top.
-    pub fn top(&self, n: usize, keep: Option<&str>) -> Vec<Found> {
+    pub fn top(&mut self, n: usize, keep: Option<&str>) -> Vec<Found> {
+        if self.listing.is_some() {
+            let all = self.listed();
+            let mut top: Vec<Found> = all.iter().take(n).cloned().collect();
+            if let Some(keep) = keep
+                && !top.iter().any(|f| f.rel == keep)
+                && let Some(kept) = all.iter().find(|f| f.rel == keep)
+                && let Some(last) = top.last_mut()
+            {
+                *last = kept.clone();
+            }
+            return top;
+        }
         let snapshot = self.nucleo.snapshot();
         let count = snapshot.matched_item_count();
         let n = (n as u32).min(count);
@@ -286,6 +335,76 @@ impl FileSearch {
         ranges
     }
 
+    /// Entries taken in.
+    fn items(&self) -> usize {
+        self.nucleo.snapshot().item_count() as usize
+    }
+
+    /// The matches are the query's, not an earlier one's (matching a new
+    /// query takes a moment).
+    pub fn current(&self) -> bool {
+        let shown = self.nucleo.snapshot().pattern().column_pattern(0);
+        shown.atoms == self.nucleo.pattern.column_pattern(0).atoms
+    }
+
+    /// Matches in the last snapshot (that show, for a listing).
+    pub fn matched(&self) -> usize {
+        let snapshot = self.nucleo.snapshot();
+        match self.hidden_shown() {
+            true => snapshot.matched_item_count() as usize,
+            false => (snapshot.matched_items(..))
+                .filter(|i| !i.data.hidden)
+                .count(),
+        }
+    }
+}
+
+/// A search: the walk, and the matcher it feeds.
+pub struct FileSearch {
+    // The walk goes first, so it is cancelled before the matcher goes.
+    walk: Walk,
+    matches: Matches,
+    root: PathBuf,
+}
+
+impl FileSearch {
+    /// Start walking `settings.root`; `notify` is called (from other
+    /// threads) whenever there is something new to `tick` for.
+    pub fn start(settings: &Settings, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+        let matches = Matches::new(notify.clone(), None);
+        let walk = Walk::start(settings, matches.sink(), move || notify())?;
+        Ok(Self {
+            walk,
+            matches,
+            root: settings.root.clone(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Match `query` from now on.
+    pub fn set_query(&mut self, query: &str) {
+        self.matches.set_query(query);
+    }
+
+    /// Take in what the matcher has; never blocks. Returns whether the
+    /// matches changed.
+    pub fn tick(&mut self) -> bool {
+        self.matches.tick()
+    }
+
+    /// The best `n` matches, with `keep` among them (`Matches::top`).
+    pub fn top(&mut self, n: usize, keep: Option<&str>) -> Vec<Found> {
+        self.matches.top(n, keep)
+    }
+
+    /// The parts of `rel` the query matches, as byte ranges, in order.
+    pub fn highlight(&mut self, rel: &str) -> Vec<Range<usize>> {
+        self.matches.highlight(rel)
+    }
+
     /// Entries walked so far.
     pub fn seen(&self) -> usize {
         self.walk.seen()
@@ -298,19 +417,227 @@ impl FileSearch {
 
     /// Everything walked has been matched.
     pub fn settled(&self) -> bool {
-        self.walk.done() && self.nucleo.snapshot().item_count() as usize >= self.walk.seen()
+        self.walk.done() && self.matches.items() >= self.walk.seen()
     }
 
-    /// The matches are the query's, not an earlier one's (matching a new
-    /// query takes a moment).
+    /// The matches are the query's (`Matches::current`).
     pub fn current(&self) -> bool {
-        let shown = self.nucleo.snapshot().pattern().column_pattern(0);
-        shown.atoms == self.nucleo.pattern.column_pattern(0).atoms
+        self.matches.current()
     }
 
     /// Matches in the last snapshot.
     pub fn matched(&self) -> usize {
-        self.nucleo.snapshot().matched_item_count() as usize
+        self.matches.matched()
+    }
+}
+
+/// Compare names in natural order, ignoring case: runs of digits compare
+/// as numbers (`file2` before `file10`). Names equal so compare as they
+/// are.
+pub fn natural(a: &str, b: &str) -> Order {
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        let (c, d) = match (x.peek(), y.peek()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Order::Less,
+            (Some(_), None) => return Order::Greater,
+            (Some(&c), Some(&d)) => (c, d),
+        };
+        let order = if c.is_ascii_digit() && d.is_ascii_digit() {
+            let digits = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                let mut s = String::new();
+                while let Some(c) = it.next_if(char::is_ascii_digit) {
+                    s.push(c);
+                }
+                s
+            };
+            let (n, m) = (digits(&mut x), digits(&mut y));
+            let (n, m) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+            n.len().cmp(&m.len()).then_with(|| n.cmp(m))
+        } else {
+            x.next();
+            y.next();
+            c.to_lowercase().cmp(d.to_lowercase())
+        };
+        if order != Order::Equal {
+            return order;
+        }
+    }
+}
+
+/// The entries of the folder `dir` (at most `max` of them), named by
+/// their file names, sorted: folders (and symlinks to folders) first,
+/// then by name in natural order. Names that aren't UTF-8 are left out.
+pub fn list(dir: &Path, max: usize) -> Result<Vec<Entry>, String> {
+    let read = std::fs::read_dir(dir).map_err(|e| e.kind().to_string())?;
+    let mut entries: Vec<Entry> = Vec::new();
+    for entry in read.flatten().take(max) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let file_type = entry.file_type().ok();
+        let dir = file_type.is_some_and(|t| t.is_dir())
+            || (file_type.is_some_and(|t| t.is_symlink())
+                && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+        entries.push(Entry {
+            hidden: name.starts_with('.'),
+            rel: name.into(),
+            dir,
+            order: 0,
+        });
+    }
+    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| natural(&a.rel, &b.rel)));
+    for (i, e) in entries.iter_mut().enumerate() {
+        e.order = i as u32;
+    }
+    Ok(entries)
+}
+
+/// A folder's listing, on a thread of its own.
+pub struct Listing {
+    cancel: Arc<AtomicBool>,
+    pushed: Arc<AtomicUsize>,
+    done: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl Listing {
+    /// List `dir` (`list`), giving every entry to `sink` in order, and
+    /// calling `done` once it ends (listed, failed, or cancelled).
+    pub fn start(
+        dir: &Path,
+        max: usize,
+        sink: impl Fn(Entry) + Send + 'static,
+        done: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
+        let listing = Self {
+            cancel: Arc::default(),
+            pushed: Arc::default(),
+            done: Arc::default(),
+            error: Arc::default(),
+        };
+        let (cancel, pushed, finished, error) = (
+            listing.cancel.clone(),
+            listing.pushed.clone(),
+            listing.done.clone(),
+            listing.error.clone(),
+        );
+        let dir = dir.to_path_buf();
+        std::thread::Builder::new()
+            .name("wl-dock-listing".into())
+            .spawn(move || {
+                match list(&dir, max) {
+                    Ok(entries) => {
+                        for e in entries {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // Counted first, so `settled` waits for it.
+                            pushed.fetch_add(1, Ordering::Relaxed);
+                            sink(e);
+                        }
+                    }
+                    Err(e) => *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e),
+                }
+                finished.store(true, Ordering::Release);
+                done();
+            })
+            .map_err(|e| format!("cannot list the folder: {e}"))?;
+        Ok(listing)
+    }
+
+    /// Entries pushed so far.
+    pub fn pushed(&self) -> usize {
+        self.pushed.load(Ordering::Relaxed)
+    }
+
+    pub fn done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Why the folder couldn't be read, once done.
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok()?.clone()
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Browsing a folder: its listing, and the matcher it feeds.
+pub struct DirSearch {
+    listing: Listing,
+    matches: Matches,
+    dir: PathBuf,
+}
+
+impl DirSearch {
+    /// List `dir`; hidden entries match with `hidden` (or a query
+    /// starting with `.`). `notify` is called (from other threads)
+    /// whenever there is something new to `tick` for.
+    pub fn start(
+        dir: &Path,
+        hidden: bool,
+        max: usize,
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
+        let matches = Matches::new(notify.clone(), Some(hidden));
+        let listing = Listing::start(dir, max, matches.sink(), move || notify())?;
+        Ok(Self {
+            listing,
+            matches,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// The folder listed.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        self.matches.set_query(query);
+    }
+
+    pub fn tick(&mut self) -> bool {
+        self.matches.tick()
+    }
+
+    /// The best `n` entries for the query, ties in the listing's order,
+    /// with `keep` (a name) among them if it matches.
+    pub fn top(&mut self, n: usize, keep: Option<&str>) -> Vec<Found> {
+        self.matches.top(n, keep)
+    }
+
+    pub fn highlight(&mut self, rel: &str) -> Vec<Range<usize>> {
+        self.matches.highlight(rel)
+    }
+
+    /// Everything listed has been matched.
+    pub fn settled(&self) -> bool {
+        self.listing.done() && self.matches.items() >= self.listing.pushed()
+    }
+
+    pub fn current(&self) -> bool {
+        self.matches.current()
+    }
+
+    /// Entries that match and show.
+    pub fn matched(&self) -> usize {
+        self.matches.matched()
+    }
+
+    /// Entries listed, hidden ones too.
+    pub fn listed(&self) -> usize {
+        self.listing.pushed()
+    }
+
+    /// Why the folder couldn't be read.
+    pub fn error(&self) -> Option<String> {
+        self.listing.error()
     }
 }
 
@@ -611,7 +938,7 @@ mod tests {
         s.set_query(query);
         for _ in 0..1000 {
             let changed = s.tick();
-            if s.settled() && !changed && !s.nucleo.tick(0).running {
+            if s.settled() && !changed && !s.matches.nucleo.tick(0).running {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -668,6 +995,108 @@ mod tests {
         assert!(s.current());
         s.set_query("pdf x");
         assert!(!s.current());
+    }
+
+    /// A folder search's top 10 for `query`, once everything is matched;
+    /// folders end with `/`.
+    fn browse(s: &mut DirSearch, query: &str, keep: Option<&str>) -> Vec<String> {
+        s.set_query(query);
+        for _ in 0..1000 {
+            let changed = s.tick();
+            if s.settled() && s.current() && !changed && !s.matches.nucleo.tick(0).running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (s.top(10, keep).into_iter())
+            .map(|f| format!("{}{}", f.rel, if f.dir { "/" } else { "" }))
+            .collect()
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut names = ["b10", "B2", "a", "b1", "file02", "file1", "Ab"];
+        names.sort_by(|a, b| natural(a, b));
+        assert_eq!(names, ["a", "Ab", "b1", "B2", "b10", "file1", "file02"]);
+        assert_eq!(natural("A", "a"), "A".cmp("a"));
+    }
+
+    #[test]
+    fn browsing_a_folder() {
+        let t = Tree::new("browse");
+        for f in [
+            "a.txt",
+            "c.txt",
+            "Zed",
+            ".hidden",
+            "b10/x",
+            "b2/x",
+            "A/x",
+            ".config/x",
+        ] {
+            t.file(f);
+        }
+        std::os::unix::fs::symlink(t.0.join("b2"), t.0.join("link")).unwrap();
+        std::os::unix::fs::symlink(t.0.join("nowhere"), t.0.join("dangling")).unwrap();
+        // Folders (a symlink to one too) first, natural order, ignoring case.
+        let all = list(&t.0, 100).unwrap();
+        let names: Vec<&str> = all.iter().map(|e| &*e.rel).collect();
+        assert_eq!(
+            names,
+            [
+                ".config", "A", "b2", "b10", "link", ".hidden", "a.txt", "c.txt", "dangling", "Zed"
+            ]
+        );
+        assert!(all[4].dir && !all[8].dir && all[0].hidden && !all[1].hidden);
+        let mut s = DirSearch::start(&t.0, false, 100, Arc::new(|| {})).unwrap();
+        assert_eq!(s.dir(), t.0);
+        // An empty query: the listing as it is, without hidden entries.
+        assert_eq!(
+            browse(&mut s, "", None),
+            [
+                "A/", "b2/", "b10/", "link/", "a.txt", "c.txt", "dangling", "Zed"
+            ]
+        );
+        assert_eq!((s.matched(), s.listed()), (8, 10));
+        // Equal scores keep its order.
+        assert_eq!(browse(&mut s, "b", None)[..2], ["b2/", "b10/"]);
+        // A leading dot shows them.
+        assert_eq!(browse(&mut s, ".", None)[..2], [".config/", ".hidden"]);
+        assert!(browse(&mut s, "hid", None).is_empty());
+        assert_eq!(s.matched(), 0);
+        // The kept entry takes the last place.
+        let top = s.top(2, Some("Zed"));
+        assert!(top.is_empty());
+        browse(&mut s, "", None);
+        let top: Vec<String> = s.top(2, Some("Zed")).into_iter().map(|f| f.rel).collect();
+        assert_eq!(top, ["A", "Zed"]);
+        assert_eq!(s.highlight("c.txt"), Vec::<Range<usize>>::new());
+        assert!(s.error().is_none());
+        // With `hidden`, they always show.
+        let mut h = DirSearch::start(&t.0, true, 100, Arc::new(|| {})).unwrap();
+        assert_eq!(browse(&mut h, "", None)[..2], [".config/", "A/"]);
+        // At most `max` entries.
+        assert_eq!(list(&t.0, 3).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read() {
+        let t = Tree::new("unreadable");
+        t.file("file");
+        let mut s = DirSearch::start(&t.0.join("nope"), false, 100, Arc::new(|| {})).unwrap();
+        assert!(browse(&mut s, "", None).is_empty());
+        assert!(
+            s.error().is_some_and(|e| e.contains("not found")),
+            "{:?}",
+            s.error()
+        );
+        let mut f = DirSearch::start(&t.0.join("file"), false, 100, Arc::new(|| {})).unwrap();
+        browse(&mut f, "", None);
+        assert!(f.error().is_some() && f.listed() == 0);
+        // An empty folder is no error.
+        std::fs::create_dir(t.0.join("empty")).unwrap();
+        let mut e = DirSearch::start(&t.0.join("empty"), false, 100, Arc::new(|| {})).unwrap();
+        assert!(browse(&mut e, "", None).is_empty() && e.error().is_none());
     }
 
     #[test]

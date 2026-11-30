@@ -226,6 +226,8 @@ pub struct LauncherConfig {
     pub files: LauncherFiles,
     /// Window search (`[launcher.windows]`).
     pub windows: LauncherWindows,
+    /// Browsing folders (`[launcher.browse]`).
+    pub browse: LauncherBrowse,
 }
 
 impl Default for LauncherConfig {
@@ -241,6 +243,7 @@ impl Default for LauncherConfig {
             web: crate::engines::Web::default(),
             files: LauncherFiles::default(),
             windows: LauncherWindows::default(),
+            browse: LauncherBrowse::default(),
         }
     }
 }
@@ -258,6 +261,46 @@ impl Default for LauncherWindows {
     fn default() -> Self {
         Self { trigger: Some('@') }
     }
+}
+
+/// The launcher's folder browsing.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LauncherBrowse {
+    /// Typed first, each browses its folder (`~/` expands); in the order
+    /// of their characters.
+    #[serde(deserialize_with = "browse_triggers")]
+    pub triggers: Vec<(char, String)>,
+    /// List hidden entries (a query starting with `.` always does).
+    pub hidden: bool,
+}
+
+impl Default for LauncherBrowse {
+    fn default() -> Self {
+        Self {
+            triggers: vec![('/', "/".into()), ('~', "~".into())],
+            hidden: false,
+        }
+    }
+}
+
+impl LauncherBrowse {
+    /// The triggers and their folders, with `~` expanded.
+    pub fn folders(&self) -> Vec<(char, std::path::PathBuf)> {
+        (self.triggers.iter())
+            .map(|(c, path)| (*c, expand_dir(path)))
+            .collect()
+    }
+}
+
+/// A folder in the config, with `~` expanded and no trailing slash.
+fn expand_dir(path: &str) -> std::path::PathBuf {
+    let path = match path.trim() {
+        "~" => "~/",
+        p => p,
+    };
+    let expanded: std::path::PathBuf = wl_shell_render::icons::expand_home(path).into();
+    expanded.components().collect()
 }
 
 /// The launcher's file search.
@@ -1303,6 +1346,33 @@ pub(crate) fn files_trigger<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ch
     }
 }
 
+/// The browse triggers: a table of one character (not a space) to a
+/// folder (absolute, or under `~`).
+fn browse_triggers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(char, String)>, D::Error> {
+    use serde::de::Error;
+    let map = BTreeMap::<String, String>::deserialize(d)?;
+    let mut triggers = Vec::new();
+    for (key, path) in map {
+        let mut chars = key.chars();
+        let c = match (chars.next(), chars.next()) {
+            (Some(c), None) if !c.is_whitespace() && !c.is_control() => c,
+            _ => {
+                return Err(D::Error::custom(format!(
+                    "browse triggers are one character that isn't a space, got {key:?}"
+                )));
+            }
+        };
+        let p = path.trim();
+        if !(p.starts_with('/') || p == "~" || p.starts_with("~/")) {
+            return Err(D::Error::custom(format!(
+                "browse trigger {key:?}: expected an absolute folder or one under ~, got {path:?}"
+            )));
+        }
+        triggers.push((c, path));
+    }
+    Ok(triggers)
+}
+
 /// Entries the file search walks at most, 1 to 100 million.
 fn files_max<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     de::bounded(d, 1, 100_000_000)
@@ -1745,6 +1815,35 @@ mod tests {
         assert!(err("[launcher.windows]\ntrigger = \" \""));
         assert!(err("[launcher.windows]\ntrigger = \"ab\""));
         assert!(err("[launcher.windows]\nunknown = 1"));
+    }
+
+    #[test]
+    fn browsing() {
+        let d = Config::default().launcher.browse;
+        assert!(!d.hidden);
+        let folders = d.folders();
+        assert_eq!(folders[0], ('/', "/".into()));
+        if let Ok(home) = std::env::var("HOME") {
+            let home: std::path::PathBuf = std::path::Path::new(&home).components().collect();
+            assert_eq!(folders[1], ('~', home.clone()));
+            let c =
+                parse("[launcher.browse]\ntriggers = { \"%\" = \"~/projects/\" }\nhidden = true")
+                    .unwrap()
+                    .launcher
+                    .browse;
+            assert_eq!(c.folders(), [('%', home.join("projects"))]);
+            assert!(c.hidden);
+        }
+        let off = parse("[launcher.browse]\ntriggers = {}").unwrap();
+        assert!(off.launcher.browse.triggers.is_empty());
+        let err = |s: &str| parse(s).is_err();
+        assert!(err("[launcher.browse]\ntriggers = { \" \" = \"/\" }"));
+        assert!(err("[launcher.browse]\ntriggers = { \"ab\" = \"/\" }"));
+        assert!(err("[launcher.browse]\ntriggers = { \"\" = \"/\" }"));
+        assert!(err(
+            "[launcher.browse]\ntriggers = { \"%\" = \"relative\" }"
+        ));
+        assert!(err("[launcher.browse]\nunknown = 1"));
     }
 
     fn id(name: &str) -> Ident {

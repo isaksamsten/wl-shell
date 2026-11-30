@@ -89,6 +89,16 @@
 //! matches (`set_source`). An item's pill has its title and its
 //! subtitle dimmed after it (`Match::detail`).
 //!
+//! Browsing a folder (`Scope::Browse`): the bar is laid out as for
+//! files, without a placeholder, and under the query the front entry's
+//! path, else the folder's with how its listing went.
+//! Right on a folder enters it as a level (`enter_dir`): the folder flies
+//! into the pill as the subject (from the search) or a crumb; a file's
+//! folder (from the file search) fades in there instead. Left past the
+//! folder a level started in re-roots it (`reroot`): what entered it
+//! drops back into the front, where the folder come from shows once the
+//! parent is listed (`want`), and the parent fades in in its place.
+//!
 //! Texts (the query, the completion, the name) are lines from the worker;
 //! a line shows its last text until the new one arrives. Icons come from
 //! the shared cache.
@@ -691,6 +701,20 @@ struct Pinned {
     t: Spring,
     /// Dropping back into the drum, after which it goes.
     leaving: bool,
+    /// The depth whose front it drops into, while leaving: `depth` going
+    /// back out of a level, the level's own when it was re-rooted.
+    into: usize,
+    /// It shows, 0 to 1: one put into the pill without flying there (a
+    /// file's folder, or the parent a level was re-rooted to) fades in.
+    appear: Spring,
+}
+
+/// The same match: the same file, or else the same ID.
+fn same_match(a: &Match, b: &Match) -> bool {
+    match (&a.file, &b.file) {
+        (Some(f), Some(g)) => f.path == g.path,
+        _ => a.id == b.id,
+    }
 }
 
 impl Pinned {
@@ -850,6 +874,9 @@ pub struct LauncherView {
     roll: Spring,
     /// Rolled since the matches were last ranked anew.
     rolled: bool,
+    /// The match (its ID) the next matches that hold it put in front, as
+    /// if it had been rolled to (`want`).
+    wanted: Option<String>,
     /// Scrolling not yet rolled, in steps.
     scrolled: f64,
     files: FilesStatus,
@@ -958,6 +985,7 @@ impl LauncherView {
             ring: Vec::new(),
             roll: Spring::new(0.0, response),
             rolled: false,
+            wanted: None,
             scrolled: 0.0,
             files: FilesStatus::default(),
             source: SourceLook::default(),
@@ -1195,12 +1223,12 @@ impl LauncherView {
     }
 
     /// The front's icon while there is no match: a search icon, a
-    /// folder for files, or a source's own.
+    /// folder for files and folders, or a source's own.
     fn search_key(&self, scope: Scope) -> Option<NamedIcon> {
         let a = self.attached.as_ref()?;
         let names: &[&str] = match scope {
             Scope::Apps | Scope::Actions | Scope::Web => SEARCH_ICONS,
-            Scope::Files => &files::FOLDER_ICONS,
+            Scope::Files | Scope::Browse => &files::FOLDER_ICONS,
             Scope::Windows => WINDOWS_ICONS,
             Scope::Bang => &["web-browser"],
             Scope::Source(_) => {
@@ -1288,8 +1316,8 @@ impl LauncherView {
 
     /// The subject of the actions, while entered.
     pub fn subject(&self) -> Option<&Match> {
-        (self.pinned.first())
-            .filter(|p| p.depth == 0 && !p.leaving)
+        (self.pinned.iter())
+            .find(|p| p.depth == 0 && !p.leaving)
             .map(|p| &p.m)
     }
 
@@ -1298,16 +1326,105 @@ impl LauncherView {
     /// flies out of the front into the pill: from the search it is the
     /// subject, else a crumb.
     pub fn enter(&mut self, level: Level) {
-        self.enter_level(Some(level), Query::actions());
+        self.enter_level(Some(level), Query::actions(), None);
     }
 
     pub fn enter_web(&mut self, keyword: String, text: &str) {
         let mut query = Query::default();
         query.commit_engine(keyword, text);
-        self.enter_level(None, query);
+        self.enter_level(None, query, None);
     }
 
-    fn enter_level(&mut self, level: Option<Level>, query: Query) {
+    /// Browse the folder `dir` as a level, entered from the front: the
+    /// front (that folder) flies into the pill. With `folder` (the
+    /// folder of a file in front), that one fades in in the pill instead.
+    pub fn enter_dir(&mut self, dir: PathBuf, folder: Option<Match>) {
+        let parent = dir.parent().map(folder_name).unwrap_or_default();
+        let depth = self.nav.depth();
+        self.enter_level(None, Query::browse(dir), folder);
+        // In the pill, the folder's name has its parent's after it.
+        if let Some(p) = (self.pinned.iter_mut().rev()).find(|p| p.depth == depth && !p.leaving)
+            && let Some(f) = &mut p.m.file
+        {
+            f.parent = parent;
+            f.parent_matched.clear();
+        }
+        self.sync_texts();
+    }
+
+    /// Left while browsing (`Nav::ascend`): a re-rooted level is to be
+    /// shown with `reroot`, a pop with `leave`.
+    pub fn ascend(&mut self) -> crate::launcher::Ascend {
+        self.nav.ascend()
+    }
+
+    /// The level was re-rooted (`ascend`) to the folder `folder` (a match
+    /// of it, as its parent lists it): what entered the level drops back
+    /// into the front of the drum, where the folder it browsed
+    /// (`came_from`, its ID in the new listing) shows once listed
+    /// (`want`), and `folder` fades in in its place. With no pill (from a
+    /// trigger), nothing flies.
+    pub fn reroot(&mut self, folder: Match, came_from: Option<String>) {
+        let depth = self.nav.depth();
+        if depth > 0 {
+            let entered = (self.pinned.iter_mut())
+                .rev()
+                .find(|p| p.depth == depth - 1 && !p.leaving);
+            if let Some(p) = entered {
+                p.leaving = true;
+                p.into = depth;
+                p.t.retarget(0.0);
+            }
+            let mut folder = folder;
+            if let Some(f) = &mut folder.file {
+                f.parent = f.path.parent().map(folder_name).unwrap_or_default();
+            }
+            self.pin_fading(folder, depth - 1);
+        }
+        self.slide_texts(-1.0);
+        self.ring.clear();
+        self.roll.snap(0.0);
+        self.rolled = false;
+        self.wanted = came_from;
+        self.request_icons();
+        self.sync_texts();
+        self.kick();
+    }
+
+    /// Put `m` into the pill as entered from `depth`, fading in there.
+    fn pin_fading(&mut self, m: Match, depth: usize) {
+        let a = self.attached.as_ref();
+        let response = a.map_or(150.0, |a| a.style.response);
+        let (key, standin) = Self::icon_keys(a, &m, self.scale, &self.file_icons, false);
+        let (small, small_standin) = Self::icon_keys(a, &m, self.scale, &self.file_icons, true);
+        let mut appear = Spring::new(0.0, response);
+        appear.retarget(1.0);
+        self.pinned.push(Pinned {
+            m,
+            key,
+            standin,
+            small,
+            small_standin,
+            depth,
+            t: Spring::new(1.0, response),
+            leaving: false,
+            into: depth,
+            appear,
+        });
+    }
+
+    /// The next matches that hold the match `id` put it in front, as if
+    /// it had been rolled to (None: none is wanted).
+    pub fn want(&mut self, id: Option<String>) {
+        self.wanted = id;
+    }
+
+    /// The match wanted in front (`want`), until it got there.
+    pub fn wanted(&self) -> Option<&str> {
+        self.wanted.as_deref()
+    }
+
+    fn enter_level(&mut self, level: Option<Level>, query: Query, fading: Option<Match>) {
         let depth = self.nav.depth();
         let selected = self.selected().and_then(|i| self.ring.get(i));
         let from = Selection {
@@ -1316,24 +1433,31 @@ impl LauncherView {
             shown: self.ring.iter().map(|r| r.m.clone()).collect(),
         };
         // Any still dropping back into this level (or deeper) are gone.
-        self.pinned.retain(|p| !(p.leaving && p.depth >= depth));
-        if let Some(r) = selected {
-            let a = self.attached.as_ref();
-            let response = a.map_or(150.0, |a| a.style.response);
-            let mut t = Spring::new(0.0, response);
-            t.retarget(1.0);
-            let (small, small_standin) =
-                Self::icon_keys(a, &r.m, self.scale, &self.file_icons, true);
-            self.pinned.push(Pinned {
-                m: r.m.clone(),
-                key: r.key.clone(),
-                standin: r.standin.clone(),
-                small,
-                small_standin,
-                depth,
-                t,
-                leaving: false,
-            });
+        self.pinned
+            .retain(|p| !(p.leaving && (p.depth >= depth || p.into >= depth)));
+        match (fading, selected) {
+            (Some(m), _) => self.pin_fading(m, depth),
+            (None, Some(r)) => {
+                let a = self.attached.as_ref();
+                let response = a.map_or(150.0, |a| a.style.response);
+                let mut t = Spring::new(0.0, response);
+                t.retarget(1.0);
+                let (small, small_standin) =
+                    Self::icon_keys(a, &r.m, self.scale, &self.file_icons, true);
+                self.pinned.push(Pinned {
+                    m: r.m.clone(),
+                    key: r.key.clone(),
+                    standin: r.standin.clone(),
+                    small,
+                    small_standin,
+                    depth,
+                    t,
+                    leaving: false,
+                    into: depth,
+                    appear: Spring::new(1.0, response),
+                });
+            }
+            (None, None) => {}
         }
         self.pill_in.retarget(1.0);
         self.nav.enter_with(from, level, query);
@@ -1342,6 +1466,7 @@ impl LauncherView {
         self.ring.clear();
         self.roll.snap(0.0);
         self.rolled = false;
+        self.wanted = None;
         self.request_icons();
         self.sync_texts();
         self.kick();
@@ -1361,6 +1486,7 @@ impl LauncherView {
         let depth = self.nav.depth();
         for p in self.pinned.iter_mut().filter(|p| p.depth >= depth) {
             p.leaving = true;
+            p.into = p.depth;
             p.t.retarget(0.0);
         }
         if depth == 0 {
@@ -1375,8 +1501,11 @@ impl LauncherView {
         self.slide_texts(-1.0);
         self.ring.clear();
         self.roll.snap(0.0);
-        // The selection stays while results stream in.
-        self.rolled = from.rolled || (depth == 0 && from.selected.is_some());
+        // The selection stays while results stream in (a folder's listing
+        // comes anew too).
+        let browsing = self.nav.query().scope() == Scope::Browse;
+        self.rolled = from.rolled || ((depth == 0 || browsing) && from.selected.is_some());
+        self.wanted = None;
         self.replace(from.shown, front);
         true
     }
@@ -1402,8 +1531,15 @@ impl LauncherView {
 
     /// Matches streamed in, best first: like `set_matches`, but once the
     /// drum was rolled, the selection stays in front as long as it is
-    /// among them. Nothing happens if they are the ones shown.
+    /// among them, and a match wanted (`want`) comes to the front once it
+    /// is among them. Nothing happens if they are the ones shown.
     pub fn stream_matches(&mut self, matches: Vec<Match>) {
+        let wanted = (self.wanted.as_deref()).and_then(|id| front_after(Some(id), &matches));
+        if let Some(front) = wanted {
+            self.wanted = None;
+            self.rolled = true;
+            return self.replace(matches, front);
+        }
         let same = matches.len() == self.ring.len()
             && matches.iter().zip(&self.ring).all(|(m, r)| *m == r.m);
         if same {
@@ -1568,11 +1704,14 @@ impl LauncherView {
         // Zero-width spaces keep the query's own spaces at its ends.
         let query = (!q.is_empty()).then(|| line(format!("\u{200b}{q}\u{200b}"), style.text));
         // The subject's name in the pill (while it is there at all).
-        let pill_name = (self.pinned.first())
-            .filter(|p| p.depth == 0)
+        let pill_name = (self.pinned.iter().filter(|p| p.depth == 0))
+            .min_by_key(|p| p.leaving)
             .map(|p| name_request(&p.m, style, max / 2, scale));
         let (path, inline, after) = match scope {
-            Scope::Files => {
+            Scope::Files | Scope::Browse => {
+                // Browsing, the empty query needs no placeholder: the
+                // folder's path is under it.
+                let placeholder = (scope == Scope::Files).then(|| FILES_PLACEHOLDER.to_string());
                 let file = selected.and_then(|m| Some((m, m.file.as_ref()?)));
                 // Under the query: the selection's path, else the progress.
                 let path = match file {
@@ -1588,7 +1727,7 @@ impl LauncherView {
                 let name = file.map(|(m, _)| m.name.as_str());
                 let (inline, after) = match (completion(q, name), file) {
                     (Completion::None, _) if q.is_empty() => {
-                        (Some(line(FILES_PLACEHOLDER.into(), style.completion)), None)
+                        (placeholder.map(|p| line(p, style.completion)), None)
                     }
                     (Completion::Inline(rest), _) if !rest.is_empty() => {
                         (Some(line(rest, style.completion)), None)
@@ -1705,7 +1844,7 @@ impl LauncherView {
         let assets = self.assets.clone();
         // The query first, so its width is there when the rest arrives.
         let texts = &mut self.texts;
-        texts.two_lines = scope == Scope::Files;
+        texts.two_lines = matches!(scope, Scope::Files | Scope::Browse);
         texts.query.want(&assets, query, &mut self.stale);
         texts.inline.want(&assets, inline, &mut self.stale);
         texts.after.want(&assets, after, &mut self.stale);
@@ -2014,7 +2153,10 @@ impl LauncherView {
             || self.fly.is_some()
             || !self.pill_in.settled()
             || !self.slide.settled()
-            || self.pinned.iter().any(|p| !p.t.settled())
+            || self
+                .pinned
+                .iter()
+                .any(|p| !p.t.settled() || !p.appear.settled())
     }
 
     /// The frame callback, with its timestamp: advance the springs and draw.
@@ -2039,6 +2181,7 @@ impl LauncherView {
         moving |= self.pill_in.advance(dt);
         for p in &mut self.pinned {
             moving |= p.t.advance(dt);
+            moving |= p.appear.advance(dt);
         }
         // Those dropped back are gone, the subject once the pill is too.
         let pill_out = self.pill_in.settled();
@@ -2135,8 +2278,8 @@ impl LauncherView {
         // What drops back into the front hides the match it lands on.
         let depth = self.nav.depth();
         let dropping = (self.pinned.iter())
-            .find(|p| p.leaving && p.depth == depth)
-            .map(|p| p.m.id.clone());
+            .find(|p| p.leaving && p.into == depth)
+            .map(|p| p.m.clone());
         for (i, subs) in self.ring_subs.iter_mut().enumerate() {
             let Some(r) = self.ring.get(i) else {
                 subs.icon.clear();
@@ -2154,8 +2297,8 @@ impl LauncherView {
             let rect = Rect::new(center.0 - size / 2.0, center.1 - size / 2.0, size, size);
             // The front one is flying to the dock, or what was entered
             // with is dropping back into its place.
-            let flying =
-                (fly_key.as_ref() == Some(&r.key) || dropping.as_ref() == Some(&r.m.id)) && t < 0.5;
+            let dropped = dropping.as_ref().is_some_and(|d| same_match(d, &r.m));
+            let flying = (fly_key.as_ref() == Some(&r.key) || dropped) && t < 0.5;
             let gate = |a: f64| match self.g.alpha_modifier {
                 Some(_) => a.clamp(0.0, 1.0),
                 None if a >= 0.5 => 1.0,
@@ -2229,7 +2372,7 @@ impl LauncherView {
         };
         let pill_in = self.pill_in.value.clamp(0.0, 1.0);
         let pill_alpha = gate(pill_in * open);
-        let has_subject = self.pinned.first().is_some_and(|p| p.depth == 0);
+        let subject = (self.pinned.iter().filter(|p| p.depth == 0)).min_by_key(|p| p.leaving);
         let weights: Vec<f64> = (self.pinned.iter())
             .filter(|p| p.depth > 0)
             .map(|p| p.t.value)
@@ -2258,7 +2401,7 @@ impl LauncherView {
             self.pill_at = Some(pill);
         }
         // The subject's name fades in as its icon gets there.
-        let subject_t = (self.pinned.first().filter(|_| has_subject)).map_or(0.0, |p| p.t.value);
+        let subject_t = subject.map_or(0.0, |p| p.t.value * p.appear.value.clamp(0.0, 1.0));
         let name_alpha = match shown {
             true => gate(pill_alpha * subject_t),
             false => 0.0,
@@ -2302,7 +2445,12 @@ impl LauncherView {
             };
             match p.icon(&cache) {
                 Some((buffer, pad)) => {
-                    sub.present(Some(&buffer), r.outset(pad * r.w), gate(open * dim))
+                    let appear = p.appear.value.clamp(0.0, 1.0);
+                    sub.present(
+                        Some(&buffer),
+                        r.outset(pad * r.w),
+                        gate(open * dim * appear),
+                    )
                 }
                 None => sub.clear(),
             }
@@ -2547,6 +2695,19 @@ fn name_request(m: &Match, style: &LauncherStyle, max: i32, scale: i32) -> PillR
         max_width: max.max(1),
         scale,
         style: style.path_style(style.text),
+    }
+}
+
+/// How a folder is named in the bar and the pill: `~` for the home
+/// folder, `/` for the root, else its own name.
+pub fn folder_name(dir: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if home.as_deref() == Some(dir) {
+        return "~".into();
+    }
+    match dir.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => dir.display().to_string(),
     }
 }
 
