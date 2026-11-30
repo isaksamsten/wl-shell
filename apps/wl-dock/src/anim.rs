@@ -84,10 +84,8 @@ impl<B> Sheets<B> {
                 None => {
                     paint.push((self.layers.len(), request));
                     // The same node drawn anew: its old frames meanwhile.
-                    let named = (part.node.key.as_ref()).and_then(|k| {
-                        old.iter()
-                            .position(|l| l.part.node.key.as_ref() == Some(k))
-                    });
+                    let named = (part.node.key.as_ref())
+                        .and_then(|k| old.iter().position(|l| l.part.node.key.as_ref() == Some(k)));
                     let sheet = named.and_then(|i| old.remove(i).sheet);
                     SheetLayer {
                         part,
@@ -315,4 +313,3 @@ mod tests {
         assert!(p.arm(Some(0.05)).is_some());
     }
 }
-

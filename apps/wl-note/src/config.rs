@@ -599,7 +599,7 @@ impl Config {
 }
 
 /// `rgba` with its color channels times `f`.
-fn dim(rgba: u32, f: f64) -> u32 {
+pub(crate) fn dim(rgba: u32, f: f64) -> u32 {
     let [r, g, b, a] = rgba.to_be_bytes();
     let d = |c: u8| (c as f64 * f).round().clamp(0.0, 255.0) as u8;
     u32::from_be_bytes([d(r), d(g), d(b), a])

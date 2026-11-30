@@ -311,9 +311,7 @@ impl Player {
                         Some(period as f64 / per.max(1.0))
                     }
                     Drive::Value { .. } if easing => Some(fastest),
-                    Drive::Value {
-                        live: Some(l), ..
-                    } if l.rate != 0.0 && l.rate.is_finite() => {
+                    Drive::Value { live: Some(l), .. } if l.rate != 0.0 && l.rate.is_finite() => {
                         Some((1.0 / (steps * l.rate.abs())).min(1.0))
                     }
                     Drive::Value { .. } => None,
@@ -358,12 +356,7 @@ pub fn sheet_step(n: usize, bytes: usize, cap: usize) -> usize {
 
 /// Paint every frame of the animated canvas `req.tree` (a live part,
 /// `Request::part`), within `cap` bytes. Anything else is painted once.
-pub fn render_sheet(
-    req: &Request,
-    text: &mut Text,
-    res: &mut dyn Resources,
-    cap: usize,
-) -> Sheet {
+pub fn render_sheet(req: &Request, text: &mut Text, res: &mut dyn Resources, cap: usize) -> Sheet {
     let n = &*req.tree;
     let Kind::Canvas {
         viewbox,
@@ -583,4 +576,3 @@ mod tests {
         assert_eq!((s.image_of(5), s.image_of(23), s.image_of(99)), (2, 11, 11));
     }
 }
-

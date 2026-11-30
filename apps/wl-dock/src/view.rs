@@ -1071,7 +1071,8 @@ impl DockView {
         let s = key.scale.max(1) as f32;
         // Its animated canvases play over it, from frame sheets.
         let apart = self.style.animations
-            && (tree.walk().iter()).any(|n| matches!(n.kind, ui::Kind::Canvas { anim: Some(_), .. }));
+            && (tree.walk().iter())
+                .any(|n| matches!(n.kind, ui::Kind::Canvas { anim: Some(_), .. }));
         Some(ui::Request {
             // A standalone widget has no app of its own.
             app: dock::widget_name(&key.app_id)
@@ -1126,8 +1127,8 @@ impl DockView {
     /// canvases `live` (painted with `request`): play them over it, if
     /// it is this dock's.
     pub fn tile_painted(&mut self, key: &icons::Key, request: &ui::Request, live: &[ui::LivePart]) {
-        let ours = (self.slots.iter())
-            .any(|s| !s.leaving && self.icon_key(&s.item).as_ref() == Some(key));
+        let ours =
+            (self.slots.iter()).any(|s| !s.leaving && self.icon_key(&s.item).as_ref() == Some(key));
         if !ours {
             return;
         }
@@ -1196,7 +1197,10 @@ impl DockView {
                 }
                 continue;
             };
-            let (kx, ky) = (r.w / a.size.0.max(1.0) as f64, r.h / a.size.1.max(1.0) as f64);
+            let (kx, ky) = (
+                r.w / a.size.0.max(1.0) as f64,
+                r.h / a.size.1.max(1.0) as f64,
+            );
             while subs.anims.len() < a.sheets.layers.len() {
                 let sub = Sub::new(&self.g, self.layer.wl_surface(), &self.no_input, &self.qh);
                 sub.place_above(subs.icon.surface());

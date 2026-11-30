@@ -554,7 +554,10 @@ impl WidgetView {
     fn moves(&self, now: f64) -> bool {
         let lives = (self.surface.iter()).flat_map(|s| &s.lives);
         (lives.into_iter()).any(|l| self.live_due(l, now).is_some())
-            || self.sheets.due(&self.player, now, anim::POPUP_FPS).is_some()
+            || self
+                .sheets
+                .due(&self.player, now, anim::POPUP_FPS)
+                .is_some()
     }
 
     /// If the live layers or animated canvases move and none is being

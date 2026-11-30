@@ -1195,8 +1195,7 @@ mod tests {
         };
         step(&mut w, "count");
         let mut again = None;
-        while again.is_none() || w.labels().get("demo").map(String::as_str) != Some("Clicked 1")
-        {
+        while again.is_none() || w.labels().get("demo").map(String::as_str) != Some("Clicked 1") {
             let fx = w.event(recv.recv_timeout(end - Instant::now()).unwrap());
             if let Some((_, tree)) = fx.popup {
                 again = tree;
@@ -1215,7 +1214,10 @@ mod tests {
                 _ => None,
             })
         };
-        assert!(matches!(ring(&again), Some(Drive::Value { value: 0.25, .. })));
+        assert!(matches!(
+            ring(&again),
+            Some(Drive::Value { value: 0.25, .. })
+        ));
         assert!(matches!(
             ring(&stepped),
             Some(Drive::Value {

@@ -709,10 +709,7 @@ impl<'a> Builder<'a> {
         let drive = match (looped, value) {
             (Some(period), None) => {
                 if period < anim::MIN_LOOP as f64 {
-                    return Err(p.err(
-                        "loop",
-                        &format!("at least {} seconds", anim::MIN_LOOP),
-                    ));
+                    return Err(p.err("loop", &format!("at least {} seconds", anim::MIN_LOOP)));
                 }
                 if transition.is_some() || lv.is_some() {
                     return Err(p.err("loop", "a loop takes no `transition` or `live`"));
@@ -1032,7 +1029,13 @@ mod tests {
                c:rotate(t)
              end }",
         );
-        assert_eq!(a.drive, Drive::Loop { period: 1.2, mirror: false });
+        assert_eq!(
+            a.drive,
+            Drive::Loop {
+                period: 1.2,
+                mirror: false
+            }
+        );
         let ts: Vec<Cmd> = a.frames.iter().map(|f| f[0].clone()).collect();
         assert_eq!(
             ts,

@@ -119,7 +119,7 @@ use wl_shell_ui::{IRect, Rect, Sub, cache, lerp};
 use crate::app::WlNote;
 use crate::bar;
 use crate::complete;
-use crate::config::{ColumnLayout, Config, Edge, NoteLayer};
+use crate::config::{ColumnLayout, Config, Edge, NoteLayer, dim};
 use crate::deck::{Card, Deck, Group, Item, LIFT, Look, Metrics, On, Role};
 use crate::draft::Draft;
 use crate::drawer::{self, Drawer};
@@ -5705,12 +5705,17 @@ impl Column {
     }
 
     fn place_completion(&mut self, area: Option<Rect>, surface: Rect, alpha: f64) {
-        let Some((rect, count)) = area.and_then(|a| self.completion_rect(a, surface)) else {
+        let popup = area.and_then(|a| {
+            let (rect, count) = self.completion_rect(a, surface)?;
+            let note = self.notes.get(&self.draft.as_ref()?.key)?;
+            Some((rect, count, note.paper))
+        });
+        let Some((rect, count, paper_color)) = popup else {
             self.clear_completion_view();
             return;
         };
-        let color = self.style.drawer;
-        let ink = self.drawer_ink();
+        let color = dim(paper_color, 0.88);
+        let ink = Config::ink_on(color);
         let badge = (rect.w as i32, rect.h as i32, color, self.scale);
         if self
             .completion

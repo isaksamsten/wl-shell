@@ -93,7 +93,10 @@ impl Plugin {
 
     fn click(&self, key: String) {
         let event = PopupEvent::Click;
-        assert_eq!(self.ask(RequestKind::Interaction { key, event }), Reply::Done);
+        assert_eq!(
+            self.ask(RequestKind::Interaction { key, event }),
+            Reply::Done
+        );
     }
 
     /// Until `check` holds.
@@ -398,7 +401,11 @@ fn on_a_browser_only_its_own_downloads_show() {
         let want = format!("file://{}", dir.join("b%20z.zip").display());
         let end = Instant::now() + WAIT;
         while !shown.lock().unwrap().contains(&want) {
-            assert!(Instant::now() < end, "{want} not in {:?}", shown.lock().unwrap());
+            assert!(
+                Instant::now() < end,
+                "{want} not in {:?}",
+                shown.lock().unwrap()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     } else {

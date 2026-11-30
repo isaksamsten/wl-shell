@@ -288,9 +288,10 @@ mod tests {
                 assert!(pair[0].1.right() <= pair[1].1.x, "{w}: items overlap");
             }
             assert!(row.iter().all(|(_, b, _)| b.w <= ITEM_MAX));
-            assert!(row
-                .iter()
-                .all(|(_, b, l)| inside(b, &s.rows) && inside(l, &s.rows)));
+            assert!(
+                row.iter()
+                    .all(|(_, b, l)| inside(b, &s.rows) && inside(l, &s.rows))
+            );
         }
     }
 
@@ -332,10 +333,11 @@ mod tests {
                         seen[*i] = true;
                     }
                 }
-                assert!(s
-                    .boards
-                    .iter()
-                    .all(|r| r.bottom() > s.rows.y && r.y < s.rows.bottom()));
+                assert!(
+                    s.boards
+                        .iter()
+                        .all(|r| r.bottom() > s.rows.y && r.y < s.rows.bottom())
+                );
             }
             assert!(seen.iter().all(|s| *s), "{h} {count}: {seen:?}");
             // Scrolled to the end, the oldest is there.
