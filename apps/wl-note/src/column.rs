@@ -643,6 +643,8 @@ struct BarSubs {
     icons: Vec<Sub>,
     badge: Sub,
     name: Sub,
+    /// A hovered control's tooltip.
+    tip: Sub,
     archive: Sub,
     pin: Sub,
     labels: Vec<Sub>,
@@ -1054,6 +1056,7 @@ impl BarSubs {
             icons: Vec::new(),
             badge: Sub::new(g, parent, no_input, qh),
             name: Sub::new(g, parent, no_input, qh),
+            tip: Sub::new(g, parent, no_input, qh),
             pin: Sub::new(g, parent, no_input, qh),
             archive: Sub::new(g, parent, no_input, qh),
             labels: Vec::new(),
@@ -1068,6 +1071,7 @@ impl BarSubs {
             .chain([
                 &mut self.badge,
                 &mut self.name,
+                &mut self.tip,
                 &mut self.archive,
                 &mut self.pin,
             ])
@@ -1107,6 +1111,7 @@ impl BarSubs {
         };
         one(&mut self.badge, &plan.badge);
         one(&mut self.name, &plan.name);
+        one(&mut self.tip, &plan.tip);
         let icon = |sub: &mut Sub, part: &Option<(Option<WlBuffer>, Rect, f64)>| match part {
             Some((buffer, rect, a)) => sub.present(buffer.as_ref(), *rect, plan.alpha * a),
             None => sub.clear(),
@@ -1128,7 +1133,7 @@ impl BarSubs {
                 _ => sub.clear(),
             }
         }
-        (plan.badge.iter().chain(&plan.name))
+        (plan.badge.iter().chain(&plan.name).chain(&plan.tip))
             .map(|(b, _)| b.clone())
             .chain(plan.labels.iter().map(|(b, _, _)| b.clone()))
             .chain(plan.shelf.iter().map(|p| p.buffer.clone()))
@@ -6139,6 +6144,7 @@ impl Column {
             true => UNZOOM_LABEL,
             false => ZOOM_LABEL,
         };
+        let detailed = details.is_some();
         let name = match hover {
             _ if details.is_some() => details,
             Some(BarHit::File(i)) => files.get(i).map(|f| bar::name(&f.path)),
@@ -6153,7 +6159,6 @@ impl Column {
                 }
                 .into(),
             ),
-            Some(BarHit::Swatch(color)) => Some(bar::color_name(color)),
             Some(BarHit::Clock) => Some(
                 if pin == Pin::Locked {
                     "The frontmatter doesn't parse"
@@ -6204,42 +6209,58 @@ impl Column {
                 plan.name = Some((l.buffer, r));
             }
         } else if let Some(text) = name {
-            let control = matches!(
-                hover,
-                Some(
-                    BarHit::Pin
-                        | BarHit::Archive
-                        | BarHit::Screenshot
-                        | BarHit::Trash
-                        | BarHit::Color
-                        | BarHit::Swatch(_)
-                        | BarHit::Clock
-                        | BarHit::Due(_)
-                )
-            );
-            let area = self.bar_rect(self.face(key)?);
-            let start = if control { area.x } else { layout.name_x };
-            let end = layout.name_end;
-            let above =
-                end - start < 90.0 || !layout.swatches.is_empty() || !layout.due_row.is_empty();
-            let width = if above { area.w } else { end - start };
-            if let Some(l) = self.line(LineKey {
-                text,
-                color: ink,
-                width: width as i32,
-                strike: false,
-                tooltip: false,
-                badge: false,
-            }) {
-                let (x, y) = if above {
-                    (area.right() - l.w, area.y - l.h - 3.0)
-                } else {
-                    (
-                        if control { end - l.w } else { start },
-                        layout.mid - l.h / 2.0,
-                    )
-                };
-                plan.name = Some((l.buffer, Rect::new(x, y, l.w, l.h)));
+            // A control's name: a tooltip over it.
+            let anchor = match hover {
+                _ if detailed => None,
+                Some(BarHit::Shelf) => layout.shelf.map(|(_, r)| r),
+                Some(BarHit::Color) => layout.color,
+                Some(BarHit::Clock) => layout.clock,
+                Some(BarHit::Due(c)) => layout
+                    .due_row
+                    .iter()
+                    .find(|(d, _)| *d == c)
+                    .map(|(_, r)| *r),
+                Some(BarHit::Trash) => layout.trash,
+                Some(BarHit::Archive) => layout.archive,
+                Some(BarHit::Pin) => layout.pin,
+                Some(BarHit::Zoom) => layout.zoom.map(|(_, icon)| icon),
+                // The camera nearest the pointer (one on the bar, one
+                // on the shelf's caption line).
+                Some(BarHit::Screenshot) => {
+                    let (px, py) = self.pointer.unwrap_or_default();
+                    let dist = |r: &Rect| {
+                        let (cx, cy) = r.center();
+                        (cx - px).powi(2) + (cy - py).powi(2)
+                    };
+                    (layout.cameras.iter().copied()).min_by(|a, b| dist(a).total_cmp(&dist(b)))
+                }
+                _ => None,
+            };
+            if let Some(anchor) = anchor {
+                if let Some((l, r)) = self.tooltip(text, false, anchor) {
+                    plan.tip = Some((l.buffer, r));
+                }
+            } else {
+                let area = self.bar_rect(self.face(key)?);
+                let (start, end) = (layout.name_x, layout.name_end);
+                let above =
+                    end - start < 90.0 || !layout.swatches.is_empty() || !layout.due_row.is_empty();
+                let width = if above { area.w } else { end - start };
+                if let Some(l) = self.line(LineKey {
+                    text,
+                    color: ink,
+                    width: width as i32,
+                    strike: false,
+                    tooltip: false,
+                    badge: false,
+                }) {
+                    let (x, y) = if above {
+                        (area.right() - l.w, area.y - l.h - 3.0)
+                    } else {
+                        (start, layout.mid - l.h / 2.0)
+                    };
+                    plan.name = Some((l.buffer, Rect::new(x, y, l.w, l.h)));
+                }
             }
         }
         // With nothing hovered, the due time, beside the controls.
@@ -6577,6 +6598,8 @@ struct BarPlan {
     archive: Option<(Option<WlBuffer>, Rect, f64)>,
     pin: Option<(Option<WlBuffer>, Rect, f64)>,
     name: Option<(WlBuffer, Rect)>,
+    /// The hovered control's tooltip, over it.
+    tip: Option<(WlBuffer, Rect)>,
     /// The shelf, when it shows.
     shelf: Vec<Piece>,
 }
@@ -6587,7 +6610,7 @@ impl BarSubs {
         (self.shelf.iter())
             .chain(&self.icons)
             .chain(&self.labels)
-            .chain([&self.badge, &self.archive, &self.pin, &self.name])
+            .chain([&self.badge, &self.archive, &self.pin, &self.name, &self.tip])
     }
 }
 
