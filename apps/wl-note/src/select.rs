@@ -68,7 +68,7 @@ const KNOB: i32 = 10;
 const DIM: u32 = 0x00000066;
 const PILL_BG: u32 = 0x202020e6;
 const OK_BG: u32 = 0x3584e4ff;
-const HINT: &str = "Drag to select · Click for the whole screen · Esc to cancel";
+const HINT: &str = "Drag to select an area · Click to capture this display · Esc to cancel";
 
 // -- selecting (pure) ---------------------------------------------------------
 
@@ -610,7 +610,7 @@ impl Screenshot {
     /// One to take for `target`, starting with the column going away.
     pub fn new(core: &Core<WlNote>, target: Target, fonts: Fonts) -> Result<Self, String> {
         if core.g.output_source_manager.is_none() {
-            return Err("the compositor can't capture outputs".into());
+            return Err("Your compositor does not support screen capture".into());
         }
         let g = core.g.clone();
         let qh = core.qh.clone();
@@ -655,7 +655,7 @@ impl Screenshot {
             }
         }
         if self.shots.is_empty() {
-            return Err("no output to capture".into());
+            return Err("No display available to capture".into());
         }
         self.set_phase(Phase::Capturing);
         Ok(())
@@ -736,7 +736,7 @@ impl Screenshot {
             });
         }
         if self.shots.iter().all(|s| s.overlay.is_none()) {
-            return Err("no output was captured".into());
+            return Err("Could not capture any display".into());
         }
         self.set_phase(Phase::Selecting);
         Ok(())

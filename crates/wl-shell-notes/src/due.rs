@@ -389,7 +389,7 @@ impl Preset {
             Preset::Hour => "In an hour",
             Preset::Tonight => "Tonight",
             Preset::Tomorrow => "Tomorrow",
-            Preset::NextWeek => "Next week",
+            Preset::NextWeek => "Next Monday",
         }
     }
 
@@ -455,7 +455,9 @@ pub fn parse_when(
             let due = Due::Local(today.at(evening));
             return match due.at(zone) > now {
                 true => Ok(due),
-                false => Err(format!("{evening} has passed today")),
+                false => Err(format!(
+                    "Today's due time ({evening}) has passed. Use 'tomorrow' or specify a time."
+                )),
             };
         }
         "tomorrow" => return Ok(Due::Local(today.plus_days(1).at(morning))),
@@ -489,7 +491,7 @@ pub fn parse_when(
     }
     let dt: Datetime = s.parse().map_err(|_| {
         format!(
-            "'{s}': expected a date or datetime (2026-11-20, 2026-11-20T09:00), HH:MM, +30m, +2h, +3d, today or tomorrow"
+            "Invalid due time '{s}'. Use a date (2026-11-20), date and time (2026-11-20T09:00), HH:MM, +30m, +2h, +3d, +1w, 'today', or 'tomorrow'."
         )
     })?;
     Due::from_datetime(&dt).map_err(|_| format!("'{s}': a time needs a date as well"))

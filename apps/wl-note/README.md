@@ -80,8 +80,9 @@ A note's title is its first line if it is a heading, otherwise its file name.
 
 Changes are saved half a second after you stop typing, on Ctrl+S, and when the
 note closes. Ctrl+E opens the note in your own editor (`editor.command`). If
-the file changes on disk while you have unsaved edits, the note asks whether
-to reload or keep yours, so nothing is lost silently.
+the file changes on disk while you have unsaved edits, choose **Reload file**
+to discard your edits or **Overwrite file** to save them in place of the disk
+version. If the file was removed, choose **Discard draft** or **Restore note**.
 
 ### The bottom bar
 
@@ -89,12 +90,12 @@ An open note has a row of icons along its bottom:
 
 | Icon        | Does                                                                     |
 | ----------- | ------------------------------------------------------------------------ |
-| Camera      | Capture a screen area and add it to the note's stash                     |
+| Camera      | Capture part or all of a display and add it to the note                 |
 | Clock       | Set when it's due: in an hour, tonight, tomorrow, next Monday, or clear  |
 | Color dot   | Pick another paper color                                                 |
 | Trash       | Move it to the Trash; click twice to confirm                             |
-| Archive     | Hide it (see [Hiding](#hiding-and-undo))                                 |
-| Pin / unpin | Attach it to the focused app (Shift+click: to this window), or detach it |
+| Hide note   | Hide it without deleting the file (see [Hiding](#hiding-and-undo))      |
+| Pin / unpin | Attach it to the focused app (Shift+click: match its window title), or detach it |
 
 ### Making notes
 
@@ -103,16 +104,16 @@ An open note has a row of icons along its bottom:
 - **Rest on `+`** and a row of buttons slides out beside it, showing only the
   ones that have something to do:
 
-  | Button     | Does                                                   |
-  | ---------- | ------------------------------------------------------ |
-  | Undo       | Undo the last hide or trash, for a few seconds after it |
-  | Window     | A scratch note for the focused window                  |
-  | Global     | A note shown everywhere                                |
-  | Paste      | A note from the clipboard: text, a URL, or copied files |
-  | Screenshot | A new note with a screen capture in its stash          |
-  | Templates  | A note from a template                                 |
-  | Hidden     | Find and bring back hidden notes                       |
-  | Due        | Notes with a due time, overdue ones first              |
+  | Button       | Does                                                   |
+  | ------------ | ------------------------------------------------------ |
+  | Undo         | Undo the last hide or move to Trash                    |
+  | Window       | A scratch note for the focused window                  |
+  | Global       | A note shown everywhere                                |
+  | Paste        | A note from the clipboard: text, a URL, or copied files |
+  | Screenshot   | A new note with a screenshot                           |
+  | Templates    | A note from a template                                 |
+  | Hidden notes | Find and bring back hidden notes                       |
+  | Due notes    | Notes with a due time, overdue ones first              |
 
 - **`wl-note new`** from a key binding (see [The CLI](#the-cli)).
 - **Drop files** on the column's empty space or on `+`.
@@ -123,12 +124,12 @@ discarded.
 ### Files on notes
 
 Drop files from your file manager onto a note, or paste copied files with
-Ctrl+V, to add them to its **stash** without changing the text. The stash
-lives in the note's frontmatter under the [`files` key](#notes-on-disk).
+Ctrl+V, to attach them without changing the note's text. The list of attached
+files lives in the note's frontmatter under the [`files` key](#notes-on-disk).
 Existing files are referenced in place; dropped images and screenshots are
 saved in `.files/` under `notes-dir`. Use the camera icon to capture an area
-if your compositor supports screen capture. Markdown links don't add files
-to the stash, even in older notes. Missing files are hidden from the bar
+if your compositor supports screen capture. Markdown links don't attach
+files, even in older notes. Missing files are hidden from the bar
 and shelf but stay in `files`, so they reappear when available again.
 
 The bottom bar shows the most recently added files first. Click **All files**
@@ -143,8 +144,8 @@ and press Delete or Backspace. This doesn't edit any links in the text. Click
 After that, files wl-note created in `.files/` go to the Trash only if no
 note still lists or links to them. Other files are never touched on disk.
 
-To insert a link from the stash, type `[label](` and start typing the file
-name. Type `![` or `![alt](` to look up images only. Completion keeps the
+To link to an attached file, type `[label](` and start typing the file name.
+Type `![` or `![alt](` to look up images only. Completion keeps the
 label you typed, or fills in an empty one with the file name. An image link
 on its own line is displayed as an image. Use Up/Down (or Ctrl+P/Ctrl+N) to
 choose a result, Tab or Enter to insert it, or Escape to close just the list.
@@ -172,11 +173,10 @@ the app. You can also drag it into the app or global group.
 
 ### Hiding and undo
 
-The **archive** icon hides a note: the file stays as it is, but the note no
-longer shows. It's for notes that are done for now but worth keeping. Bring
-them back from the **Hidden** button beside `+`: type to filter, Enter to show
-the note again (Ctrl+Enter to bring back several), Tab to switch between the
-notes hidden here and all of them.
+**Hide note** keeps the file on disk but takes the note out of the column.
+To bring it back, open **Hidden notes** beside `+`. Type to search, then
+press Enter to show the selected note (or Ctrl+Enter to bring back several).
+Press Tab to switch between **Here** and **All**.
 
 Right after you hide or trash a note, an **Undo** button shows beside `+` for
 five seconds. Trashing only really happens once that time is over.
@@ -186,8 +186,8 @@ five seconds. Trashing only really happens once that time is over.
 Give a note a due time with its clock icon or `wl-note due`. Once it passes,
 the note's marker and margin turn red and pulse once, so the note becomes a
 reminder. This works across suspend. Clear the due time, hide the note or
-trash it when you're done. The **Due** button beside `+` lists every note
-with a due time, hidden ones included.
+trash it when you're done. Open **Due notes** beside `+` and switch to **All**
+to see every note with a due time, including hidden ones.
 
 ### Templates
 

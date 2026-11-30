@@ -3,11 +3,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Sticky notes along a screen edge, belonging to apps: the notes shown
-/// follow the focused window. Start it with the compositor. `new`,
-/// `keep`, `focus`, `screenshot` and `show --focus` ask the running
-/// wl-note; the other
-/// commands work directly with the files.
+/// Sticky notes at the edge of your screen. App notes follow the focused window.
+///
+/// Start wl-note with your Wayland compositor. The `new`, `keep`, `focus`,
+/// `screenshot`, and `show --focus` commands need wl-note to be running.
 #[derive(Parser, Debug)]
 #[command(version)]
 pub struct Options {
@@ -21,9 +20,8 @@ pub struct Options {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum Cmd {
-    /// Print the notes, in column order: all of them but the hidden ones,
-    /// or with --app or --title those shown for such a window (global
-    /// notes too)
+    /// List notes in column order. Use --app or --title to show notes for a
+    /// matching window, including notes shown everywhere.
     List {
         /// The window's app ID
         #[arg(long, value_name = "ID")]
@@ -31,13 +29,13 @@ pub enum Cmd {
         /// The window's title
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
-        /// Only the hidden notes
+        /// List only hidden notes
         #[arg(long, conflicts_with = "all")]
         hidden: bool,
-        /// The hidden notes too
+        /// Include hidden notes
         #[arg(long)]
         all: bool,
-        /// As a JSON array
+        /// Print a JSON array
         #[arg(long)]
         json: bool,
         /// List only window scratch notes
@@ -46,10 +44,10 @@ pub enum Cmd {
     },
     /// Print the notes directory
     Path,
-    /// Make a note for the focused app (or shown everywhere), and focus
-    /// it; without --text, open it in the editor
+    /// Create and open a note for the focused app. If no app is focused,
+    /// the note is shown everywhere.
     New {
-        /// Shown everywhere, not only for the focused app
+        /// Show this note everywhere
         #[arg(long)]
         global: bool,
         /// Scratch note for the focused window, not its app
@@ -59,18 +57,18 @@ pub enum Cmd {
         /// white) or #rrggbb
         #[arg(long, value_name = "COLOR")]
         color: Option<String>,
+        /// Set the note's title
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
-        /// The note's text; - reads it from stdin
+        /// Fill the note with TEXT, or use - to read from stdin
         #[arg(long, value_name = "TEXT")]
         text: Option<String>,
-        /// When it is due: a date or datetime (2026-11-20,
-        /// 2026-11-20T09:00), HH:MM, +30m, +2h, +3d, today or tomorrow
+        /// Set a due time: a date (2026-11-20), date and time
+        /// (2026-11-20T09:00), HH:MM, +30m, +2h, +3d, +1w, today, or tomorrow
         #[arg(long, value_name = "WHEN")]
         due: Option<String>,
     },
-    /// Set when a note is due (see `new --due` for WHEN), or clear it with
-    /// `none`; a note past its due time is overdue
+    /// Set a note's due time (see `new --due` for formats), or clear it with `none`
     Due {
         /// A path, file name or title
         #[arg(value_name = "NOTE")]
@@ -78,45 +76,42 @@ pub enum Cmd {
         #[arg(value_name = "WHEN|none")]
         when: String,
     },
-    /// Keep a scratch note as an app note (asks the running wl-note)
+    /// Keep a window's scratch note as an app note
     Keep {
         #[arg(value_name = "NOTE")]
         note: String,
     },
-    /// Focus a note (a path, file name or title), showing it again if it
-    /// is hidden; without one, the first note shown, or tuck the focused
-    /// one back
+    /// Open a note by path, file name, or title, unhiding it if needed.
+    /// With no note specified, close the open note or open the first visible one.
     Focus {
         #[arg(value_name = "NOTE")]
         note: Option<String>,
     },
-    /// Take a screenshot: select an area of the screen and put it on a
-    /// note (a path, file name or title); without one, on the open note,
-    /// else on a new one (asks the running wl-note)
+    /// Capture part of a display and add it to a note. With no note specified,
+    /// add it to the open note, or create one if none is open.
     Screenshot {
         #[arg(value_name = "NOTE", conflicts_with = "new")]
         note: Option<String>,
-        /// Onto a new note for the focused app
+        /// Add the screenshot to a new note for the focused app
         #[arg(long)]
         new: bool,
     },
-    /// Hide a note: it stays on disk, but isn't shown until `show`
+    /// Hide a note without deleting its file
     Hide {
         #[arg(value_name = "NOTE")]
         note: String,
     },
     /// Show a hidden note again
     Show {
-        /// Also focus it (asks the running wl-note)
+        /// Open the note after unhiding it
         #[arg(long)]
         focus: bool,
         #[arg(value_name = "NOTE")]
         note: String,
     },
-    /// Drop the lines naming no note from the order and hidden files
+    /// Remove missing notes from the saved order and hidden notes lists
     Prune,
-    /// List the outputs, what to call them in the config, and what the
-    /// config makes of each
+    /// List connected displays, their config names, and where notes will appear
     Outputs,
 }
 

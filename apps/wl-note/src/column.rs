@@ -153,8 +153,8 @@ const FOOT_SLOT: f64 = 24.0;
 /// The zoom button fades in and out over this.
 const ZOOM_FADE: Duration = Duration::from_millis(100);
 /// What the zoom button says it does.
-const ZOOM_LABEL: &str = "Enlarge";
-const UNZOOM_LABEL: &str = "Shrink";
+const ZOOM_LABEL: &str = "Enlarge note";
+const UNZOOM_LABEL: &str = "Restore note size";
 /// Between a label's letters, ems.
 const LABEL_SPACING: f32 = 0.12;
 /// The font titles, labels and names are set in.
@@ -186,7 +186,9 @@ const PAPER_FADE: f64 = 0.5;
 /// Icons for files whose own aren't known (yet).
 const FILE_ICONS: [&str; 3] = ["text-x-generic", "application-x-generic", "unknown"];
 /// What the archive icon says it does.
-const ARCHIVE_LABEL: &str = "Archive (hide this note)";
+const ARCHIVE_LABEL: &str = "Hide note";
+/// What disabled note controls say when the note's settings are invalid.
+const INVALID_SETTINGS_LABEL: &str = "Fix the note’s settings to use this control";
 /// A file without a preview on the shelf: its type icon, this large.
 const SHELF_ICON: f64 = 48.0;
 /// A preview is a print: a white border, and a small shadow, which grows
@@ -3092,8 +3094,9 @@ impl Column {
 
     fn notice_text(&self) -> Option<&str> {
         let draft = self.draft.as_ref()?;
-        if draft.conflict.is_some() {
-            Some("Changed on disk")
+        if let Some(disk) = &draft.conflict {
+            let (message, _) = conflict_copy(disk.is_some());
+            Some(message)
         } else {
             draft.error.as_deref().or(draft.base().error.as_deref())
         }
@@ -4273,7 +4276,7 @@ impl Column {
             match (d.filter().trim().is_empty(), d.elsewhere()) {
                 (true, elsewhere) => d.kind().empty(elsewhere),
                 (false, false) => "No matches",
-                (false, true) => "No matches here (Tab: all)",
+                (false, true) => "No matches here · Tab for all",
             }
             .to_owned()
         });
@@ -4287,7 +4290,10 @@ impl Column {
             ink,
             overdue: self.style.overdue,
             filter: field,
-            placeholder: "Filter",
+            placeholder: match d.kind() {
+                drawer::Kind::Templates => "Search templates",
+                _ => "Search notes",
+            },
             scope: match d.kind().scoped() {
                 true => d.scope().label().to_owned(),
                 false => String::new(),
@@ -4627,9 +4633,13 @@ impl Column {
             self.notice.clear();
             return;
         };
-        let conflict = self.has_conflict();
-        let label = if conflict {
-            format!("{message}\nReload\nKeep mine")
+        let actions = self.draft.as_ref().and_then(|d| {
+            d.conflict
+                .as_ref()
+                .map(|disk| conflict_copy(disk.is_some()).1)
+        });
+        let label = if let Some([left, right]) = actions {
+            format!("{message}\n{left}\n{right}")
         } else {
             message.to_owned()
         };
@@ -4648,7 +4658,7 @@ impl Column {
                     scale: self.scale,
                 };
                 let mut image = fonts.field(&field).image;
-                if conflict {
+                if let Some(actions) = actions {
                     let s = self.scale as usize;
                     let row = self.style.notice_line() as usize * s;
                     let width = image.width as usize;
@@ -4656,7 +4666,7 @@ impl Column {
                     image.height = height as u32;
                     image.data.resize(width * height * 4, 0);
                     field.width /= 2;
-                    for (i, name) in ["Reload", "Keep mine"].into_iter().enumerate() {
+                    for (i, name) in actions.into_iter().enumerate() {
                         field.text = name.into();
                         let button = fonts.field(&field).image;
                         let w = button.width as usize;
@@ -6148,12 +6158,12 @@ impl Column {
         let name = match hover {
             _ if details.is_some() => details,
             Some(BarHit::File(i)) => files.get(i).map(|f| bar::name(&f.path)),
-            Some(BarHit::RemoveFile(_)) => Some("Remove from stash".into()),
+            Some(BarHit::RemoveFile(_)) => Some("Remove file from note".into()),
             Some(BarHit::Shelf) if grid => Some("Back to note".into()),
             Some(BarHit::Shelf) => Some(format!("All files ({})", files.len())),
             Some(BarHit::Color) => Some(
                 if pin == Pin::Locked {
-                    "The frontmatter doesn't parse"
+                    INVALID_SETTINGS_LABEL
                 } else {
                     "Change color"
                 }
@@ -6161,15 +6171,15 @@ impl Column {
             ),
             Some(BarHit::Clock) => Some(
                 if pin == Pin::Locked {
-                    "The frontmatter doesn't parse"
+                    INVALID_SETTINGS_LABEL
                 } else if due.is_some() {
-                    "Change the due time"
+                    "Change due time"
                 } else {
-                    "Set a due time"
+                    "Set due time"
                 }
                 .into(),
             ),
-            Some(BarHit::Due(None)) => Some("Clear the due time".into()),
+            Some(BarHit::Due(None)) => Some("Clear due time".into()),
             Some(BarHit::Due(Some(preset))) => {
                 let now = due::now();
                 let all = due::presets(now, &Local, self.style.morning, self.style.evening);
@@ -6179,14 +6189,14 @@ impl Column {
             }
             Some(BarHit::Trash) => Some(
                 if armed {
-                    "Move to Trash?"
+                    "Click again to move to Trash"
                 } else {
                     "Move to Trash"
                 }
                 .into(),
             ),
             Some(BarHit::Archive) => Some(ARCHIVE_LABEL.to_string()),
-            Some(BarHit::Screenshot) => Some("Add a screenshot".into()),
+            Some(BarHit::Screenshot) => Some("Take screenshot for this note".into()),
             Some(BarHit::Zoom) => Some(zoom_label.into()),
             Some(BarHit::Pin) => Some(pin_label(&pin)),
             _ => None,
@@ -6753,6 +6763,15 @@ fn margin_ink(note: &NoteView) -> u32 {
     note.accent.map_or(note.text, Config::ink_on)
 }
 
+/// The same actions either reload and overwrite a file, or discard and restore a draft.
+fn conflict_copy(file_exists: bool) -> (&'static str, [&'static str; 2]) {
+    if file_exists {
+        ("File changed on disk", ["Reload file", "Overwrite file"])
+    } else {
+        ("Note file was removed", ["Discard draft", "Restore note"])
+    }
+}
+
 /// What a due choice says in the row.
 fn due_label(choice: Option<Preset>) -> &'static str {
     choice.map_or("×", Preset::short)
@@ -6761,11 +6780,11 @@ fn due_label(choice: Option<Preset>) -> &'static str {
 /// What the pin icon says it does.
 fn pin_label(pin: &Pin) -> String {
     match pin {
-        Pin::None => "No window to pin to".into(),
-        Pin::Locked => "The frontmatter doesn't parse".into(),
-        Pin::Keep => "Keep as app note (⇧: match window title)".into(),
-        Pin::Unpinned(app) => format!("Pin to {app} (⇧: this window)"),
-        Pin::Pinned { global_after: true } => "Unpin (show everywhere)".into(),
+        Pin::None => "No app to pin to".into(),
+        Pin::Locked => INVALID_SETTINGS_LABEL.into(),
+        Pin::Keep => "Keep as app note".into(),
+        Pin::Unpinned(app) => format!("Pin to {app}"),
+        Pin::Pinned { global_after: true } => "Unpin and show everywhere".into(),
         Pin::Pinned {
             global_after: false,
         } => "Unpin".into(),
@@ -6879,9 +6898,15 @@ mod tests {
     fn pin_labels() {
         assert_eq!(
             pin_label(&Pin::Pinned { global_after: true }),
-            "Unpin (show everywhere)"
+            "Unpin and show everywhere"
         );
         assert!(pin_label(&Pin::Unpinned("firefox".into())).starts_with("Pin to firefox"));
+    }
+
+    #[test]
+    fn conflict_labels_describe_the_effect_on_the_file() {
+        assert_eq!(conflict_copy(true).1, ["Reload file", "Overwrite file"]);
+        assert_eq!(conflict_copy(false).1, ["Discard draft", "Restore note"]);
     }
 
     /// A sheet's face, out 300 from the right or the left edge of a

@@ -1988,7 +1988,7 @@ impl WlNote {
                 let path = self.index.dir().join(&d.key);
                 match read_note(&path) {
                     Ok(disk) => d.observe(disk.as_deref()),
-                    Err(e) => d.error = Some(format!("Cannot read note: {e}")),
+                    Err(e) => d.error = Some(format!("Could not read note: {e}")),
                 }
                 c.draft_changed();
             }
@@ -2037,7 +2037,7 @@ impl WlNote {
             }
             Ok(SaveBody::Conflict) => false,
             Err(e) => {
-                let message = format!("Cannot save: {e}");
+                let message = format!("Could not save note: {e}");
                 self.columns[i].draft.as_mut().unwrap().error = Some(message.clone());
                 warn!("{}: {message}", path.display());
                 false
@@ -2254,7 +2254,7 @@ impl WlNote {
             let ctx = self
                 .scratch_context()
                 .cloned()
-                .ok_or("no window for a scratch note")?;
+                .ok_or("Focus a window before creating a scratch note")?;
             return self.write_scratch(&ctx, &new, &[]);
         }
         let app = match new.global {
@@ -3020,7 +3020,7 @@ impl WlNote {
     /// again.
     fn focus_request(&mut self, core: &mut Core<Self>, note: Option<&str>) -> Result<(), String> {
         let Some(main) = self.main_column() else {
-            return Err("no output to show notes on".into());
+            return Err("No display enabled for notes. See `wl-note outputs`.".into());
         };
         let key = match note {
             Some(q) => {
@@ -3098,7 +3098,7 @@ impl WlNote {
     /// first (`advance_screenshot` goes on once they are).
     fn start_screenshot(&mut self, core: &Core<Self>, target: ShotTarget) -> Result<(), String> {
         if self.screenshot.is_some() {
-            return Err("a screenshot is being taken already".into());
+            return Err("A screenshot is already in progress".into());
         }
         let shot = Screenshot::new(core, target, self.fonts.clone())?;
         for column in &mut self.columns {
@@ -3134,7 +3134,7 @@ impl WlNote {
             }
             Phase::Capturing if shot.captured() => shot.show(),
             Phase::Capturing if shot.since.elapsed() >= SHOT_CAPTURE_WAIT => {
-                Err("the outputs' frames didn't come".into())
+                Err("Timed out waiting for screen capture".into())
             }
             _ => Ok(()),
         };

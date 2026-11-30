@@ -430,8 +430,8 @@ mod tests {
             ink: 0x2b2b2bff,
             overdue: 0xd64541ff,
             filter,
-            placeholder: "Filter",
-            scope: "here".into(),
+            placeholder: "Search notes",
+            scope: drawer::Scope::Here.label().into(),
             scope_lit: false,
             rows,
             action: trash,
@@ -563,7 +563,7 @@ mod tests {
         v.action = None;
         v.above = 0;
         v.more = 0;
-        v.empty = Some("No hidden notes here (Tab: all)".into());
+        v.empty = Some(drawer::Kind::Hidden.empty(true).into());
         let (image, _) = compose(&mut fonts, &mut lines, &v);
         let top = layout.rows[0].y;
         assert!(painted(&image, 0.0, top, 248.0, 30.0, 1) > 50);
@@ -571,7 +571,7 @@ mod tests {
         let narrow = drawer::layout(60.0, 200.0, row_height(13.0), foot_height(13.0), 0);
         let mut v = view(&narrow, Vec::new(), 1);
         v.w = 60.0;
-        v.empty = Some("No hidden notes here (Tab: all)".into());
+        v.empty = Some(drawer::Kind::Hidden.empty(true).into());
         let (image, _) = compose(&mut fonts, &mut lines, &v);
         assert_eq!(image.width, 60);
     }

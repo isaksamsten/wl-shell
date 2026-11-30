@@ -16,7 +16,7 @@ pub fn find<'a>(
 ) -> Result<&'a Path, String> {
     let q = query.trim();
     if q.is_empty() {
-        return Err("no note named".into());
+        return Err("Specify a note by path, file name, or title".into());
     }
     let with_md = |p: &Path| -> PathBuf {
         match p.extension().is_some_and(|e| e == "md") {
@@ -40,7 +40,10 @@ pub fn find<'a>(
             [one] => Some(Ok(*one)),
             many => {
                 let list: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
-                Some(Err(format!("'{q}' could be any of: {}", list.join(", "))))
+                Some(Err(format!(
+                    "More than one note matches '{q}'. Use one of these paths: {}",
+                    list.join(", ")
+                )))
             }
         }
     };
@@ -57,7 +60,7 @@ pub fn find<'a>(
         .filter(|(_, t)| t.is_some_and(|t| t.trim().to_lowercase() == folded))
         .map(|(p, _)| *p)
         .collect();
-    unique(by_title).unwrap_or_else(|| Err(format!("no note '{q}'")))
+    unique(by_title).unwrap_or_else(|| Err(format!("No note found for '{q}'")))
 }
 
 #[cfg(test)]
@@ -94,8 +97,8 @@ mod tests {
             "{e}"
         );
         let e = f("GROCERIES ").unwrap_err();
-        assert!(e.contains("could be any of"), "{e}");
-        assert!(f("nope").unwrap_err().contains("no note"));
+        assert!(e.contains("More than one note matches"), "{e}");
+        assert_eq!(f("nope").unwrap_err(), "No note found for 'nope'");
         assert!(f(" ").is_err());
     }
 }

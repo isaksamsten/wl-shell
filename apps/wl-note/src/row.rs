@@ -91,23 +91,23 @@ pub fn label(button: Button, state: Available) -> String {
     match button {
         Button::Undo => match state.undo {
             Some(Removed::Hide) => "Undo hide".into(),
-            Some(Removed::Trash) => "Undo trash".into(),
+            Some(Removed::Trash) => "Undo move to Trash".into(),
             None => "Undo".into(),
         },
         Button::Window => "New scratch note for this window".into(),
-        Button::Global => "New note for all apps".into(),
+        Button::Global => "New note shown everywhere".into(),
         Button::Paste => "New note from clipboard".into(),
-        Button::Screenshot => "New note from a screenshot".into(),
-        Button::Templates => "New note from template".into(),
+        Button::Screenshot => "New note with a screenshot".into(),
+        Button::Templates => "Choose a note template".into(),
         Button::Hidden => match (state.hidden_here, state.hidden_all) {
             (0, all) => format!("Hidden notes (none here, {all} elsewhere)"),
             (here, all) if here == all => format!("Hidden notes ({here})"),
-            (here, all) => format!("Hidden notes ({here} here, {all} in all)"),
+            (here, all) => format!("Hidden notes ({here} here, {all} total)"),
         },
         Button::Due => match (state.due_overdue, state.due_all) {
             (0, all) => format!("Due notes ({all} upcoming)"),
             (over, all) if over == all => format!("Due notes ({over} overdue)"),
-            (over, all) => format!("Due notes ({over} overdue, {all} in all)"),
+            (over, all) => format!("Due notes ({over} overdue, {all} total)"),
         },
     }
 }
@@ -305,7 +305,7 @@ mod tests {
             hidden_all: 15,
             ..with(12)
         };
-        assert_eq!(label(Hidden, split), "Hidden notes (12 here, 15 in all)");
+        assert_eq!(label(Hidden, split), "Hidden notes (12 here, 15 total)");
         // Other buttons never carry it.
         assert_eq!(count(Paste, with(3)), None);
         assert_eq!(label(Paste, with(3)), "New note from clipboard");
@@ -318,7 +318,10 @@ mod tests {
             ..Available::default()
         };
         assert_eq!(label(Undo, with(Some(Removed::Hide))), "Undo hide");
-        assert_eq!(label(Undo, with(Some(Removed::Trash))), "Undo trash");
+        assert_eq!(
+            label(Undo, with(Some(Removed::Trash))),
+            "Undo move to Trash"
+        );
         assert_eq!(label(Undo, with(None)), "Undo");
     }
 
@@ -366,7 +369,7 @@ mod tests {
         assert!(buttons(&order, some, Mode::Drag).is_empty());
         assert!(buttons(&order, some, Mode::Closed).is_empty());
         assert_eq!(buttons(&order, some, Mode::Rest), [Screenshot]);
-        assert_eq!(label(Screenshot, some), "New note from a screenshot");
+        assert_eq!(label(Screenshot, some), "New note with a screenshot");
         assert_eq!(count(Screenshot, some), None);
         // After Paste by default.
         let all = Button::ALL;
@@ -387,7 +390,7 @@ mod tests {
         assert_eq!(count(Due, with(4, 2)).as_deref(), Some("2"));
         assert_eq!(count(Due, with(40, 9)).as_deref(), Some("9"));
         assert_eq!(count(Due, with(40, 10)).as_deref(), Some("9+"));
-        assert_eq!(label(Due, with(4, 2)), "Due notes (2 overdue, 4 in all)");
+        assert_eq!(label(Due, with(4, 2)), "Due notes (2 overdue, 4 total)");
         assert_eq!(label(Due, with(2, 2)), "Due notes (2 overdue)");
         // The hidden count isn't the due one, and the templates have none.
         let state = Available {
@@ -397,7 +400,7 @@ mod tests {
         };
         assert_eq!(count(Hidden, state).as_deref(), Some("3"));
         assert_eq!(count(Templates, state), None);
-        assert_eq!(label(Templates, state), "New note from template");
+        assert_eq!(label(Templates, state), "Choose a note template");
     }
 
     #[test]

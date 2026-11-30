@@ -48,7 +48,7 @@ use crate::ipc::{NewNote, NoteRequest};
 use crate::options::{Cmd, Options};
 
 /// What the commands that need it say without a running wl-note.
-const MISSING: &str = "wl-note isn't running (start it with the compositor)";
+const MISSING: &str = "wl-note isn't running. Start it with `wl-note` and try again.";
 
 fn main() -> ExitCode {
     wl_shell_log::set_name("wl-note");
