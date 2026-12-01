@@ -696,6 +696,8 @@ pub struct DockView {
     shown: Spring,
     /// Shows (true) or hides the dock when it fires.
     autohide_timer: Option<(bool, RegistrationToken)>,
+    /// Keep this dock visible while a file is dragged from its launcher.
+    drag_out_held: bool,
     /// The surface's keyboard interactivity is `on-demand` (else `none`).
     interactive: bool,
     /// Warned that the strip can't open.
@@ -839,6 +841,7 @@ impl DockView {
             pointer_at: None,
             shown: Spring::new(shown, response * SLIDE_RESPONSE),
             autohide_timer: None,
+            drag_out_held: false,
             interactive: true,
             warned_strip: false,
             drag: None,
@@ -2258,6 +2261,7 @@ impl DockView {
             || self.widget_open()
             || self.drag.is_some()
             || self.launcher.is_some()
+            || self.drag_out_held
             || self.keys;
         // A drag from outside counts as the pointer.
         let pointer_in = self.pointer_in || self.incoming.is_some();
@@ -2848,7 +2852,7 @@ impl DockView {
         // is open.
         let mut input = Vec::new();
         let autohide = self.style.autohide;
-        let present = if self.launcher.is_some() {
+        let present = if self.launcher.is_some() && !self.drag_out_held {
             0.0
         } else {
             present
@@ -2956,7 +2960,17 @@ impl DockView {
     pub fn launcher_gone(&mut self) {
         if self.launcher.take().is_some() {
             self.sync_autohide();
+            self.update_label();
             self.render();
+        }
+    }
+
+    /// Keep the dock visible and let it take drops during the handoff.
+    pub fn hold_shown(&mut self, held: bool) {
+        if self.drag_out_held != held {
+            self.drag_out_held = held;
+            self.sync_autohide();
+            self.kick();
         }
     }
 

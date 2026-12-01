@@ -2229,6 +2229,7 @@ impl Column {
         let icon = buffer.as_ref().map(|buffer| DragIcon {
             buffer,
             scale: self.scale,
+            size: None,
             hotspot: (ICON as i32 / 2, ICON as i32 / 2),
         });
         match core.start_drag(

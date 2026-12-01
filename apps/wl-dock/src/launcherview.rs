@@ -33,6 +33,11 @@
 //! gives up the keyboard and the input at once, so the app opened gets
 //! them.
 //!
+//! A left press on a match opens it only if released on it. Moving a file
+//! match past the drag threshold lifts its icon and closes the launcher;
+//! the closed surface stays transparent and mapped as the drag's origin
+//! until the compositor ends the drag.
+//!
 //! Files (the query's scope is files once the trigger was typed): the bar
 //! holds two lines. The first is the query and the selected file's name:
 //! inline after the caret if the query is the start of it, else dimmed at
@@ -110,7 +115,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind};
+use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerSurface,
@@ -195,6 +200,7 @@ pub struct LauncherStyle {
     /// The bar's width, of the output's.
     pub width: f64,
     pub response: f64,
+    pub drag_threshold: f64,
     pub font: String,
     pub font_size: f64,
     pub text: u32,
@@ -222,6 +228,7 @@ impl LauncherStyle {
             matches: (config.launcher.matches as usize).max(1),
             width: config.launcher.width,
             response: config.appearance.response as f64,
+            drag_threshold: config.drag_threshold as f64,
             font: config.appearance.font.clone(),
             font_size: config.launcher_font_size(),
             text: theme.launcher_text,
@@ -359,16 +366,71 @@ pub struct SourceLook {
 }
 
 /// What the pointer did on the launcher.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LauncherInput {
     None,
     /// The match at this ring index was clicked.
     Open(usize),
+    /// A file match was dragged, with its size and hotspot as pressed.
+    Drag {
+        index: usize,
+        serial: u32,
+        size: f64,
+        hotspot: (f64, f64),
+    },
     /// A crumb (or the subject) in the context pill was clicked: back to
     /// this depth.
     Back(usize),
     /// A click outside the bar and the matches.
     Close,
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    index: usize,
+    rect: Rect,
+    /// The icon's rect, even when the hit is on the label beside it.
+    icon: Rect,
+}
+
+struct Press {
+    index: usize,
+    matched: Match,
+    at: (f64, f64),
+    at_icon: (f64, f64),
+    size: f64,
+    serial: u32,
+    dragged: bool,
+}
+
+impl Press {
+    fn new(button: u32, serial: u32, at: (f64, f64), hit: Hit, matched: &Match) -> Option<Self> {
+        if button != BTN_LEFT {
+            return None;
+        }
+        // A press on the name takes the nearest point of the icon.
+        let at_icon = (
+            (at.0 - hit.icon.x).clamp(0.0, hit.icon.w),
+            (at.1 - hit.icon.y).clamp(0.0, hit.icon.h),
+        );
+        Some(Self {
+            index: hit.index,
+            matched: matched.clone(),
+            at,
+            at_icon,
+            size: hit.icon.w,
+            serial,
+            dragged: false,
+        })
+    }
+}
+
+fn press_moved(press: &Press, at: (f64, f64), threshold: f64, has_file: bool) -> bool {
+    !press.dragged && has_file && (at.0 - press.at.0).hypot(at.1 - press.at.1) > threshold
+}
+
+fn release_opens(press: &Press, hit: Option<usize>) -> Option<usize> {
+    hit.filter(|i| !press.dragged && *i == press.index)
 }
 
 /// A line of text from the worker, on its subsurface.
@@ -891,9 +953,14 @@ pub struct LauncherView {
     /// The search icon shows (an empty ring), 0 to 1.
     searching: Spring,
     closing: bool,
+    held: bool,
+    /// The last, fully transparent frame has been committed.
+    parked: bool,
+    lifted: Option<usize>,
     fly: Option<Fly>,
-    /// Where the matches were drawn, for clicks: ring index and rect.
-    hits: Vec<(usize, Rect)>,
+    /// Where the matches were drawn, for clicks and drags.
+    hits: Vec<Hit>,
+    pressed: Option<Press>,
     /// Where the pill's icons were drawn, for clicks: the depth each
     /// goes back to, and its rect; and the pill.
     pill_hits: Vec<(usize, Rect)>,
@@ -994,8 +1061,12 @@ impl LauncherView {
             morph: Spring::new(0.0, response),
             searching: Spring::new(1.0, FADE_RESPONSE),
             closing: false,
+            held: false,
+            parked: false,
+            lifted: None,
             fly: None,
             hits: Vec::new(),
+            pressed: None,
             pill_hits: Vec::new(),
             pill_at: None,
             bar_at: Rect::default(),
@@ -2047,6 +2118,7 @@ impl LauncherView {
             return;
         }
         self.closing = true;
+        self.pressed = None;
         self.sync_live();
         self.layer
             .set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -2080,11 +2152,52 @@ impl LauncherView {
 
     /// Closed and out of sight: it can go.
     pub fn gone(&self) -> bool {
-        let done = self.morph.settled() && self.fly.is_none();
-        self.closing && (done || self.attached.is_none())
+        !self.held && self.close_settled()
+    }
+
+    fn close_settled(&self) -> bool {
+        self.closing && ((self.morph.settled() && self.fly.is_none()) || self.attached.is_none())
+    }
+
+    /// Keep the layer surface mapped as the origin of a file drag.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    pub fn release(&mut self) {
+        self.held = false;
+    }
+
+    /// The dock can take back its panel even though the surface must stay.
+    pub fn parked(&self) -> bool {
+        self.parked
+    }
+
+    pub fn lift(&mut self, index: usize) {
+        self.lifted = Some(index);
+    }
+
+    /// The slot's icon (or stand-in), with its pad as a fraction of its size.
+    pub fn drag_icon(&self, index: usize) -> Option<(WlBuffer, f64)> {
+        self.ring.get(index)?.icon(&self.cache.borrow())
+    }
+
+    pub fn scale(&self) -> i32 {
+        self.scale
     }
 
     // -- input -----------------------------------------------------------------
+
+    fn match_hit(&self, x: f64, y: f64) -> Option<Hit> {
+        self.hits.iter().copied().find(|h| h.rect.contains(x, y))
+    }
+
+    fn crumb_hit(&self, x: f64, y: f64) -> Option<usize> {
+        self.pill_hits
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(i, _)| *i)
+    }
 
     /// A pointer event on the launcher.
     pub fn pointer(&mut self, event: &PointerEvent) -> LauncherInput {
@@ -2093,12 +2206,70 @@ impl LauncherView {
         }
         let (x, y) = event.position;
         match event.kind {
-            PointerEventKind::Release { .. } => {
-                if let Some((to, _)) = self.pill_hits.iter().find(|(_, r)| r.contains(x, y)) {
-                    return LauncherInput::Back(*to);
+            PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
+                self.pressed = self
+                    .match_hit(x, y)
+                    .filter(|_| self.crumb_hit(x, y).is_none())
+                    .and_then(|hit| {
+                        Press::new(
+                            button,
+                            serial,
+                            event.position,
+                            hit,
+                            self.match_at(hit.index)?,
+                        )
+                    });
+                LauncherInput::None
+            }
+            PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
+                // Streaming results can replace the match at a ring index.
+                if let (Some(p), Some(a)) = (&mut self.pressed, &self.attached)
+                    && let Some(r) = self
+                        .ring
+                        .get(p.index)
+                        .filter(|r| same_match(&r.m, &p.matched))
+                    && press_moved(
+                        p,
+                        event.position,
+                        a.style.drag_threshold,
+                        r.m.file.is_some(),
+                    )
+                {
+                    // Consume the click even if the drag cannot be started.
+                    p.dragged = true;
+                    return LauncherInput::Drag {
+                        index: p.index,
+                        serial: p.serial,
+                        size: p.size,
+                        hotspot: p.at_icon,
+                    };
                 }
-                if let Some((i, _)) = self.hits.iter().find(|(_, r)| r.contains(x, y)) {
-                    return LauncherInput::Open(*i);
+                LauncherInput::None
+            }
+            PointerEventKind::Leave { .. } => {
+                self.pressed = None;
+                LauncherInput::None
+            }
+            PointerEventKind::Release { button, .. } => {
+                let crumb = self.crumb_hit(x, y);
+                let hit = self.match_hit(x, y).map(|h| h.index);
+                if button == BTN_LEFT {
+                    if let Some(p) = self.pressed.take() {
+                        let hit = hit.filter(|&i| {
+                            crumb.is_none()
+                                && self.match_at(i).is_some_and(|m| same_match(m, &p.matched))
+                        });
+                        return release_opens(&p, hit)
+                            .map_or(LauncherInput::None, LauncherInput::Open);
+                    }
+                } else if self.pressed.is_some() {
+                    return LauncherInput::None;
+                }
+                if let Some(to) = crumb {
+                    return LauncherInput::Back(to);
+                }
+                if hit.is_some() {
+                    return LauncherInput::None;
                 }
                 let on_pill = self.pill_at.is_some_and(|r| r.contains(x, y));
                 if self.bar_at.contains(x, y) || on_pill || self.attached.is_none() {
@@ -2131,7 +2302,7 @@ impl LauncherView {
     // -- frames ------------------------------------------------------------------
 
     pub fn kick(&mut self) {
-        if !self.configured || self.frame_pending {
+        if self.parked || !self.configured || self.frame_pending {
             return;
         }
         self.clock.start();
@@ -2218,9 +2389,14 @@ impl LauncherView {
         if !self.configured || self.width <= 0.0 || self.height <= 0.0 {
             return;
         }
-        self.place_all();
-        if self.moving() && !self.frame_pending {
-            self.request_frame();
+        if !self.parked {
+            self.parked = self.held && self.close_settled();
+            self.place_all();
+            if self.parked {
+                self.clock.stop();
+            } else if self.moving() && !self.frame_pending {
+                self.request_frame();
+            }
         }
         self.layer.commit();
         for buffer in self.stale.drain(..) {
@@ -2244,7 +2420,8 @@ impl LauncherView {
         let (panel_shape, bar_shape, rendered) =
             (a.panel_shape.clone(), a.bar_shape.clone(), a.rendered);
         let (pill_shape, pill_rendered) = (a.pill_shape.clone(), a.pill_rendered);
-        let (pa, ba) = (self.gate(1.0 - m), self.gate(m));
+        let pa = if self.parked { 0.0 } else { self.gate(1.0 - m) };
+        let ba = self.gate(m);
         for (subs, shape, alpha) in [
             (&mut self.panel, panel_shape, pa),
             (&mut self.bar, bar_shape, ba),
@@ -2281,7 +2458,7 @@ impl LauncherView {
             .find(|p| p.leaving && p.into == depth)
             .map(|p| p.m.clone());
         for (i, subs) in self.ring_subs.iter_mut().enumerate() {
-            let Some(r) = self.ring.get(i) else {
+            let Some(r) = self.ring.get(i).filter(|_| self.lifted != Some(i)) else {
                 subs.icon.clear();
                 subs.old.clear();
                 subs.label.sub.clear();
@@ -2348,7 +2525,11 @@ impl LauncherView {
                 _ => subs.old.clear(),
             }
             if alpha > 0.3 {
-                self.hits.push((i, rect));
+                self.hits.push(Hit {
+                    index: i,
+                    rect,
+                    icon: rect,
+                });
             }
             // Its name beside it, scaled with it. The front's is in the
             // bar, so it fades in as the match rolls up out of it.
@@ -2359,7 +2540,11 @@ impl LauncherView {
             let h = subs.label.height() * k;
             let label = subs.label.present_scaled(x, y - h / 2.0, k, label_alpha);
             if let Some(label) = label.filter(|_| label_alpha > 0.3) {
-                self.hits.push((i, label));
+                self.hits.push(Hit {
+                    index: i,
+                    rect: label,
+                    icon: rect,
+                });
             }
         }
 
@@ -2743,6 +2928,62 @@ fn bar_rect(style: &LauncherStyle, rest_length: f64, width: f64, height: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn press(button: u32) -> Option<Press> {
+        let icon = Rect::new(10.0, 20.0, 40.0, 40.0);
+        let hit = Hit {
+            index: 2,
+            rect: icon,
+            icon,
+        };
+        Press::new(
+            button,
+            51,
+            (22.0, 35.0),
+            hit,
+            &window("1", "PLAN.md", "foot"),
+        )
+    }
+
+    #[test]
+    fn a_match_opens_only_on_release_over_the_same_match() {
+        let mut p = press(BTN_LEFT).unwrap();
+        assert_eq!(release_opens(&p, Some(2)), Some(2));
+        assert_eq!(release_opens(&p, Some(3)), None);
+        assert_eq!(release_opens(&p, None), None);
+        p.dragged = true;
+        assert_eq!(release_opens(&p, Some(2)), None);
+    }
+
+    #[test]
+    fn only_a_left_press_on_a_file_can_drag_past_the_threshold() {
+        use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
+
+        assert!(press(BTN_RIGHT).is_none());
+        let mut p = press(BTN_LEFT).unwrap();
+        assert!(!press_moved(&p, (25.0, 39.0), 6.0, true));
+        assert!(!press_moved(&p, (28.0, 35.0), 6.0, true));
+        assert!(press_moved(&p, (27.0, 40.0), 6.0, true));
+        assert!(!press_moved(&p, (27.0, 40.0), 6.0, false));
+        p.dragged = true;
+        assert!(!press_moved(&p, (27.0, 40.0), 6.0, true));
+    }
+
+    #[test]
+    fn a_label_press_uses_the_drum_icons_size_and_nearest_point() {
+        let icon = Rect::new(10.0, 20.0, 40.0, 40.0);
+        let label = Rect::new(60.0, 30.0, 90.0, 20.0);
+        let hit = Hit {
+            index: 1,
+            rect: label,
+            icon,
+        };
+        let m = window("1", "PLAN.md", "foot");
+        let p = Press::new(BTN_LEFT, 51, (80.0, 35.0), hit, &m).unwrap();
+        assert_eq!((p.size, p.at_icon), (40.0, (40.0, 15.0)));
+        let p = press(BTN_LEFT).unwrap();
+        assert_eq!(p.at_icon, (12.0, 15.0));
+    }
 
     fn style() -> LauncherStyle {
         let ident = wl_shell_config::output::Ident::default();

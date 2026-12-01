@@ -70,6 +70,17 @@ Shift+Tab or Backspace on an empty query go back a level. Hidden entries show
 once the query starts with `.`. `[launcher.browse] triggers` maps more
 characters to folders, such as `"%" = "~/projects"`.
 
+Drag a file or folder out of the launcher by holding the left button on
+its icon or name and moving past `drag-threshold`. This works for search
+results, browsed entries and file items from plugins. The launcher folds
+back into the dock, so you can drop into a pinned folder, onto an app that
+accepts files, or onto the Trash. The dock prefers Move for drops into a
+pinned folder on the same filesystem; use your compositor's Copy modifier
+to keep the original. Drop a folder between pinned folders to pin it. You
+can also drop into another application, such as a file manager or a browser
+upload field. Cancelling leaves the launcher closed. Sandboxed apps may not
+be able to read the offered file path.
+
 Tab on a file or application shows what you can do with it. Lua plugins can
 add their own actions there, and searches of their own behind a trigger
 character (say, `>` for SSH hosts); see

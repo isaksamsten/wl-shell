@@ -74,6 +74,11 @@
 //! drum. Enter opens the front match with `open-command`, Ctrl+Enter its
 //! folder.
 //!
+//! A pointer drag from a file match offers the same data as a folder
+//! popup. The launcher closes, but stays mapped as the drag's origin,
+//! and its dock stays shown and accepts the drag like any other. The
+//! launcher client gets its reply when the drag finishes or cancels.
+//!
 //! A browse trigger (`~`, `/`) browses its folder: it is listed on a
 //! thread (`DirSearch`), one folder at a time, with the same news and
 //! streaming, and filtered by the query (`show_browse`). Right enters the
@@ -259,6 +264,58 @@ struct Incoming {
     payload: Option<Payload>,
     /// What the dock was last told it takes, and what was accepted.
     accepted: Option<(DropTarget, DndAction)>,
+}
+
+/// The origin to keep alive until the compositor ends our file drag.
+enum DragOut {
+    Menu(WlOutput),
+    Launcher(PathBuf),
+}
+
+fn file_drag_offer(path: &Path) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            URI_LIST.into(),
+            files::uri_list(&[path.to_path_buf()]).into_bytes(),
+        ),
+        (
+            "text/plain;charset=utf-8".into(),
+            path.to_string_lossy().into_owned().into_bytes(),
+        ),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn file_drag_offer_used_by_both_sources() {
+    let path = Path::new("/tmp/a report.pdf");
+    assert_eq!(
+        file_drag_offer(path),
+        [
+            (URI_LIST.into(), b"file:///tmp/a%20report.pdf\r\n".to_vec()),
+            (
+                "text/plain;charset=utf-8".into(),
+                b"/tmp/a report.pdf".to_vec()
+            ),
+        ]
+    );
+}
+
+fn start_file_drag(
+    core: &mut Core<WlDock>,
+    surface: &WlSurface,
+    serial: u32,
+    path: &Path,
+    icon: Option<DragIcon<'_>>,
+) -> bool {
+    let actions = DndAction::Copy | DndAction::Move;
+    match core.start_drag(surface, serial, file_drag_offer(path), actions, icon) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("cannot drag {}: {e}", path.display());
+            false
+        }
+    }
 }
 
 /// A folder's popup waiting for its listing.
@@ -663,8 +720,7 @@ pub struct WlDock {
     incoming: Option<Incoming>,
     /// A folder's popup waiting for its listing.
     pending_folder: Option<PendingFolder>,
-    /// The dock a file is being dragged out of (its popup).
-    dragging_out: Option<WlOutput>,
+    dragging_out: Option<DragOut>,
     /// The socket `--launcher` talks to; None if it couldn't be bound.
     listener: Option<Listener<DockRequest>>,
     /// The launcher, while open (or closing).
@@ -1603,6 +1659,9 @@ impl WlDock {
 
     /// `--launcher`: open the launcher, or close it if it is open.
     fn toggle_launcher(&mut self, core: &mut Core<Self>, client: Client) {
+        if matches!(self.dragging_out, Some(DragOut::Launcher(_))) {
+            return client.answer(Reply::Error("a file is being dragged".into()));
+        }
         self.cancel_keys(core);
         if self.launcher.as_ref().is_some_and(|l| !l.closing()) {
             self.cancel_launcher(core);
@@ -3443,6 +3502,7 @@ impl WlDock {
         if let Some(output) = launcher.output()
             && let Some(dock) = self.docks.iter_mut().find(|d| d.output == *output)
         {
+            dock.hold_shown(false);
             dock.launcher_gone();
         }
         // The dock shows its panel before the launcher's surface goes.
@@ -3555,6 +3615,16 @@ impl WlDock {
         }
         if self.launcher.as_ref().is_some_and(LauncherView::gone) {
             self.drop_launcher();
+        } else if let Some(output) = self
+            .launcher
+            .as_ref()
+            .filter(|l| l.parked())
+            .and_then(LauncherView::output)
+            .cloned()
+            && let Some(dock) = self.dock_mut(&output)
+        {
+            // The overlay is now transparent, but the drag still needs it.
+            dock.launcher_gone();
         }
     }
 
@@ -4337,9 +4407,58 @@ impl WlDock {
         }
     }
 
+    /// Lift a file off the drum and return to the dock without opening it.
+    fn launcher_drag(
+        &mut self,
+        core: &mut Core<Self>,
+        index: usize,
+        serial: u32,
+        size: f64,
+        hotspot: (f64, f64),
+    ) {
+        if self.dragging_out.is_some() {
+            return;
+        }
+        let Some(launcher) = &mut self.launcher else {
+            return;
+        };
+        let Some(file) = launcher.match_at(index).and_then(|m| m.file.as_ref()) else {
+            return;
+        };
+        let path = file.path.clone();
+        let image = launcher.drag_icon(index);
+        let icon = image.as_ref().map(|(buffer, pad)| {
+            let pad = pad * size;
+            let edge = (size + 2.0 * pad).round().max(1.0) as i32;
+            DragIcon {
+                buffer,
+                scale: launcher.scale(),
+                size: Some((edge, edge)),
+                hotspot: (
+                    (hotspot.0 + pad).round() as i32,
+                    (hotspot.1 + pad).round() as i32,
+                ),
+            }
+        });
+        if start_file_drag(core, launcher.surface(), serial, &path, icon) {
+            self.dragging_out = Some(DragOut::Launcher(path));
+            launcher.lift(index);
+            launcher.hold();
+            if let Some(output) = launcher.output().cloned()
+                && let Some(dock) = self.dock_mut(&output)
+            {
+                dock.hold_shown(true);
+            }
+            self.close_launcher(core, None);
+        }
+    }
+
     /// A file's row was dragged out of a folder's popup on `output`:
     /// offer the file to whoever it is dropped on.
     fn drag_out(&mut self, core: &mut Core<Self>, output: &WlOutput, event: MenuEvent) {
+        if self.dragging_out.is_some() {
+            return;
+        }
         let MenuEvent::DragOut {
             path,
             serial,
@@ -4350,28 +4469,17 @@ impl WlDock {
         else {
             return;
         };
-        let uris = files::uri_list(std::slice::from_ref(&path));
-        let data = vec![
-            (URI_LIST.to_string(), uris.into_bytes()),
-            (
-                "text/plain;charset=utf-8".to_string(),
-                path.to_string_lossy().into_owned().into_bytes(),
-            ),
-        ];
         let icon = icon.as_ref().map(|(buffer, size)| DragIcon {
             buffer,
             scale,
+            size: None,
             hotspot: ((size / 2.0) as i32, (size / 2.0) as i32),
         });
-        let actions = DndAction::Copy | DndAction::Move;
-        match core.start_drag(&surface, serial, data, actions, icon) {
-            Ok(()) => {
-                self.dragging_out = Some(output.clone());
-                if let Some(dock) = self.dock_mut(output) {
-                    dock.hold_menu(core);
-                }
+        if start_file_drag(core, &surface, serial, &path, icon) {
+            self.dragging_out = Some(DragOut::Menu(output.clone()));
+            if let Some(dock) = self.dock_mut(output) {
+                dock.hold_menu(core);
             }
-            Err(e) => warn!("cannot drag {}: {e}", path.display()),
         }
     }
 
@@ -5201,13 +5309,31 @@ impl Program for WlDock {
         self.refresh_offer(core);
     }
 
-    /// A file dragged out of a folder's popup was dropped (or not): the
-    /// popup can go.
-    fn drag_source_done(&mut self, _: &mut Core<Self>, _: Option<DndAction>) {
-        if let Some(output) = self.dragging_out.take()
-            && let Some(dock) = self.dock_mut(&output)
-        {
-            dock.release_menu();
+    /// A file drag finished: the origin surface no longer needs holding.
+    fn drag_source_done(&mut self, _: &mut Core<Self>, action: Option<DndAction>) {
+        match self.dragging_out.take() {
+            Some(DragOut::Menu(output)) => {
+                if let Some(dock) = self.dock_mut(&output) {
+                    dock.release_menu();
+                }
+            }
+            Some(DragOut::Launcher(path)) => {
+                if let Some(launcher) = &mut self.launcher {
+                    launcher.release();
+                    if let Some(output) = launcher.output().cloned()
+                        && let Some(dock) = self.dock_mut(&output)
+                    {
+                        dock.hold_shown(false);
+                    }
+                }
+                if let Some(client) = self.launcher_client.take() {
+                    client.answer(match action {
+                        Some(_) => Reply::Picked(path.to_string_lossy().into_owned()),
+                        None => Reply::Cancelled,
+                    });
+                }
+            }
+            None => {}
         }
     }
 
@@ -5411,6 +5537,14 @@ impl Program for WlDock {
                     self.launcher_into(core, Some(i));
                 }
                 LauncherInput::Open(i) => self.launcher_pick(core, Some(i), false),
+                LauncherInput::Drag {
+                    index,
+                    serial,
+                    size,
+                    hotspot,
+                } => {
+                    self.launcher_drag(core, index, serial, size, hotspot);
+                }
                 LauncherInput::Back(depth) => self.launcher_back(core, depth),
                 LauncherInput::Close => self.cancel_launcher(core),
                 LauncherInput::None => {}

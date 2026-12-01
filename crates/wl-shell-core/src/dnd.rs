@@ -54,6 +54,7 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_manager_v1::ExtDataControlManagerV1,
     ext_data_control_offer_v1::{self as control_offer, ExtDataControlOfferV1},
 };
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 #[derive(Default)]
 struct Control {
@@ -80,6 +81,7 @@ impl Control {
 type OfferMimes = std::sync::Mutex<Vec<String>>;
 use wl_shell_log::warn;
 
+use crate::globals::Ignore;
 use crate::shell::{Core, Program, Shell};
 
 /// Data read from an offer at most.
@@ -109,7 +111,7 @@ struct Selection {
 /// One of the program's drags.
 struct Source {
     source: DragSource,
-    icon: Option<WlSurface>,
+    icon: Option<(WlSurface, Option<WpViewport>)>,
     data: Vec<(String, Vec<u8>)>,
     action: DndAction,
 }
@@ -119,6 +121,8 @@ pub struct DragIcon<'a> {
     pub buffer: &'a WlBuffer,
     /// The buffer's scale.
     pub scale: i32,
+    /// The logical destination size, if different from the scaled buffer.
+    pub size: Option<(i32, i32)>,
     /// Where the pointer is on the icon, logical pixels.
     pub hotspot: (i32, i32),
 }
@@ -364,6 +368,11 @@ impl<P: Program> Core<P> {
         let icon = icon.map(|icon| {
             let surface = self.g.compositor.create_surface(&self.qh);
             surface.set_buffer_scale(icon.scale.max(1));
+            let viewport = icon.size.map(|(w, h)| {
+                let viewport = self.g.viewporter.get_viewport(&surface, &self.qh, Ignore);
+                viewport.set_destination(w, h);
+                viewport
+            });
             let (x, y) = (-icon.hotspot.0, -icon.hotspot.1);
             match surface.version() >= 5 {
                 true => {
@@ -374,9 +383,9 @@ impl<P: Program> Core<P> {
             }
             surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surface.commit();
-            surface
+            (surface, viewport)
         });
-        source.start_drag(device, origin, icon.as_ref(), serial);
+        source.start_drag(device, origin, icon.as_ref().map(|(s, _)| s), serial);
         if let Some(old) = self.dnd.source.replace(Source {
             source,
             icon,
@@ -405,7 +414,10 @@ impl<P: Program> Core<P> {
 }
 
 fn drop_source(source: Source) {
-    if let Some(icon) = source.icon {
+    if let Some((icon, viewport)) = source.icon {
+        if let Some(viewport) = viewport {
+            viewport.destroy();
+        }
         icon.destroy();
     }
     // Dropping the DragSource destroys it.
