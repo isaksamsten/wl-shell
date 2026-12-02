@@ -67,6 +67,7 @@ use crate::mru::Mru;
 use crate::output::Seen;
 use crate::stream::LineStream;
 use crate::toplevel::Toplevel;
+use crate::windows::{self, Windows};
 
 pub type Error = Box<dyn std::error::Error>;
 
@@ -143,6 +144,11 @@ pub trait Program: Sized + 'static {
     /// the front of `core.mru` now.
     fn focus_changed(&mut self, core: &mut Core<Self>) {}
 
+    /// The `window-event-stream` changed what's known of `output`'s
+    /// windows (`core.windows.on(output)`); None: the stream exited, and
+    /// nothing is known any more.
+    fn windows_changed(&mut self, core: &mut Core<Self>, output: Option<&str>) {}
+
     /// Whether the program takes part in drag and drop (dnd.rs): a data
     /// device is only made for programs that do.
     const DATA_DEVICE: bool = false;
@@ -212,6 +218,10 @@ pub struct Core<P> {
     pub mru: Mru,
     /// The `mru-event-stream` command, while configured.
     pub focus_stream: LineStream<P>,
+    /// Where windows are, per output, fed by `window_stream`.
+    pub windows: Windows,
+    /// The `window-event-stream` command, while configured.
+    pub window_stream: LineStream<P>,
     /// Drag and drop.
     pub dnd: Dnd,
 }
@@ -249,6 +259,8 @@ impl<P: Program> Shell<P> {
             input: Input::default(),
             mru: Mru::default(),
             focus_stream: focus::stream(),
+            windows: Windows::default(),
+            window_stream: windows::stream(),
             dnd: Dnd::new(
                 P::DATA_DEVICE
                     .then(|| DataDeviceManagerState::bind(&globals, &qh).ok())
@@ -334,6 +346,17 @@ impl<P: Program> Core<P> {
     pub fn use_focus_stream(&mut self, command: Option<&str>) {
         let handle = self.loop_handle.clone();
         self.focus_stream.configure(command, &handle);
+    }
+
+    /// Run the `window-event-stream` command `command`: start it, restart
+    /// it if it changed, or stop it if None. Stopping it forgets what it
+    /// said without calling `windows_changed`; the caller knows.
+    pub fn use_window_stream(&mut self, command: Option<&str>) {
+        let handle = self.loop_handle.clone();
+        self.window_stream.configure(command, &handle);
+        if !self.window_stream.running() {
+            self.windows.clear();
+        }
     }
 }
 

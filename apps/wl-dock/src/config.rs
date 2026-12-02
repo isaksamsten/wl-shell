@@ -142,6 +142,8 @@ impl Default for ActivateConfig {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AutohideConfig {
     pub enabled: bool,
+    /// When the dock hides: always, or only under a window.
+    pub mode: AutohideMode,
     #[serde(deserialize_with = "de::duration")]
     pub reveal_delay: u32,
     #[serde(deserialize_with = "de::duration")]
@@ -155,11 +157,23 @@ impl Default for AutohideConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: AutohideMode::Always,
             reveal_delay: 150,
             hide_delay: 500,
             trigger: 2,
         }
     }
+}
+
+/// When an autohiding dock hides.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutohideMode {
+    /// Whenever the pointer isn't on it.
+    #[default]
+    Always,
+    /// Only while a window overlaps it, as `window-event-stream` reports.
+    Dodge,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -366,6 +380,9 @@ pub struct IntegrationConfig {
     pub launch_timeout: u32,
     pub mru_event_stream: Option<String>,
     pub output_event_stream: Option<String>,
+    /// Prints where windows are on each output (see
+    /// `wl_shell_core::windows`).
+    pub window_event_stream: Option<String>,
 }
 
 impl Default for IntegrationConfig {
@@ -379,6 +396,7 @@ impl Default for IntegrationConfig {
             launch_timeout: 10_000,
             mru_event_stream: None,
             output_event_stream: None,
+            window_event_stream: None,
         }
     }
 }
@@ -537,6 +555,7 @@ impl Overlay for OutputOverride {
         overlay_option(&mut self.reserve, &over.reserve);
         overlay_option(&mut self.margin, &over.margin);
         overlay_option(&mut self.autohide.enabled, &over.autohide.enabled);
+        overlay_option(&mut self.autohide.mode, &over.autohide.mode);
         overlay_option(&mut self.windows.scope, &over.windows.scope);
         overlay_option(&mut self.windows.max_columns, &over.windows.max_columns);
         overlay_option(&mut self.windows.max_rows, &over.windows.max_rows);
@@ -558,6 +577,7 @@ pub fn ident(ident: &wl_shell_core::output::Ident) -> Ident {
 #[serde(default, deny_unknown_fields)]
 pub struct OutputAutohide {
     pub enabled: Option<bool>,
+    pub mode: Option<AutohideMode>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
@@ -848,6 +868,7 @@ pub struct DockLayout {
     pub magnification: f64,
     pub reserve: bool,
     pub autohide: bool,
+    pub autohide_mode: AutohideMode,
     pub margin: u32,
     pub windows: Windows,
     pub strip_max_columns: u32,
@@ -1042,6 +1063,7 @@ impl Config {
             magnification: o.magnification.unwrap_or(self.magnification),
             reserve: o.reserve.unwrap_or(self.reserve),
             autohide: o.autohide.enabled.unwrap_or(self.autohide.enabled),
+            autohide_mode: o.autohide.mode.unwrap_or(self.autohide.mode),
             margin: o.margin.unwrap_or(self.margin),
             windows: o.windows.scope.unwrap_or(self.windows.scope),
             strip_max_columns: o.windows.max_columns.unwrap_or(self.windows.max_columns),
@@ -1412,6 +1434,7 @@ mod tests {
 
             [autohide]
             enabled = true
+            mode = "dodge"
             reveal-delay = 0
             hide-delay = 1000
             trigger = 4
@@ -1424,6 +1447,7 @@ mod tests {
             launch-timeout = 5000
             mru-event-stream = "focus.sh"
             output-event-stream = "outputs.sh"
+            window-event-stream = "windows.sh"
 
             [windows]
             scope = "output"
@@ -1462,6 +1486,8 @@ mod tests {
         assert_eq!((c.magnification, c.magnification_range), (2.5, 2.0));
         assert!(!c.reserve && !c.labels && c.label_style().is_none());
         assert!(c.autohide.enabled);
+        assert_eq!(c.autohide.mode, AutohideMode::Dodge);
+        assert_eq!(Config::default().autohide.mode, AutohideMode::Always);
         assert_eq!(
             (
                 c.autohide.reveal_delay,
@@ -1500,6 +1526,10 @@ mod tests {
         assert_eq!(
             c.integration.output_event_stream.as_deref(),
             Some("outputs.sh")
+        );
+        assert_eq!(
+            c.integration.window_event_stream.as_deref(),
+            Some("windows.sh")
         );
         assert_eq!(
             (c.windows.scope, c.windows.output_grace),
@@ -1885,6 +1915,7 @@ mod tests {
             margin = 2
             [outputs.eDP-1.autohide]
             enabled = true
+            mode = "dodge"
             [outputs.eDP-1.windows]
             scope = "output"
             max-rows = 1
@@ -1901,6 +1932,10 @@ mod tests {
         assert_eq!(edp.position, Position::Left);
         assert_eq!((edp.icon_size, edp.magnification, edp.margin), (40, 1.0, 2));
         assert!(edp.reserve && edp.autohide && !global.autohide);
+        assert_eq!(
+            (global.autohide_mode, edp.autohide_mode),
+            (AutohideMode::Always, AutohideMode::Dodge)
+        );
         assert_eq!(
             (global.windows, edp.windows),
             (Windows::All, Windows::Output)
@@ -2096,6 +2131,9 @@ mod tests {
             "[outputs.X]\nwindows = 'all'",
             "[outputs.X]\nstrip-max-columns = 3",
             "[outputs.X]\nstrip-max-rows = 3",
+            "[autohide]\nmode = 'overlap'",
+            "[outputs.X.autohide]\nmode = 'overlap'",
+            "[integration]\ncover-event-stream = 'cover.sh'",
         ] {
             assert!(parse(old).is_err(), "accepted old key: {old}");
         }
@@ -2144,6 +2182,8 @@ mod tests {
         assert!(err("[windows]\nscope = \"some\""));
         assert!(err("[integration]\nlaunch-timeout = 100000"));
         assert!(err("[autohide]\ntrigger = 0"));
+        assert!(err("[autohide]\nmode = 'never'"));
+        assert!(err("[outputs.X.autohide]\nmode = 'never'"));
         assert!(err("[outputs.X]\nhide-delay = 1"));
         assert!(err("[windows]\nmin-windows = 0"));
         assert!(err("drag-threshold = 0"));

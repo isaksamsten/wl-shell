@@ -16,6 +16,7 @@ pub mod shell;
 pub mod spawn;
 pub mod stream;
 pub mod toplevel;
+pub mod windows;
 
 pub use frame_clock::FrameClock;
 pub use shell::{Core, Error, Program, Shell};

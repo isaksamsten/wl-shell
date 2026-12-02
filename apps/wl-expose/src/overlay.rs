@@ -9,7 +9,10 @@
 //! `content`, a transparent subsurface that hides it all until the
 //! thumbnails start spreading out. With wp_alpha_modifier_v1, that starts
 //! early in the shrink, as the screenshot fades out and the thumbnails fade
-//! in; otherwise the screenshot disappears at once near its end.
+//! in; otherwise the screenshot disappears at once near its end. Thumbnails
+//! of windows the window stream placed on the output start as their
+//! windows in the screenshot, stacked like them (opening.rs); the others
+//! start smaller, pulled toward the center.
 //!
 //! Colors are single-pixel buffers (or 1x1 shm buffers if the compositor
 //! lacks wp_single_pixel_buffer_manager_v1) scaled with viewports;
@@ -61,6 +64,7 @@ use wayland_protocols::{
 use wl_shell_core::capture::{Capture, CaptureEvent, CaptureId, Frame};
 use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::toplevel::Toplevel;
+use wl_shell_core::windows::Placed;
 use wl_shell_core::{FrameClock, Shell};
 use wl_shell_log::warn;
 use wl_shell_render::worker::PillRequest;
@@ -73,6 +77,7 @@ use crate::close_button;
 use crate::config::Config;
 use crate::ipc::Request;
 use crate::layout::{self, Dir};
+use crate::opening::{self, Start};
 
 type Qh = QueueHandle<Shell<Expose>>;
 
@@ -97,6 +102,19 @@ impl IRect {
             && x < (self.x + self.w) as f64
             && y >= self.y as f64
             && y < (self.y + self.h) as f64
+    }
+}
+
+/// `r` rounded to whole pixels by its edges, so neighbors never overlap
+/// or leave gaps; at least 1x1.
+fn round_edges(r: layout::Rect) -> IRect {
+    let (x0, y0) = (r.x.round() as i32, r.y.round() as i32);
+    let (x1, y1) = ((r.x + r.w).round() as i32, (r.y + r.h).round() as i32);
+    IRect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(1),
+        h: (y1 - y0).max(1),
     }
 }
 
@@ -360,6 +378,8 @@ pub struct Window {
     zoom: f64,
     /// The running zoom animation, if any.
     anim: Option<ZoomAnim>,
+    /// Where its window is on the output, to open from; None: unknown.
+    start: Option<Start>,
 }
 
 /// A zoom animation from `from` to `to`, started at `start`.
@@ -830,6 +850,7 @@ impl Overlay {
                     shown: None,
                     zoom: 1.0,
                     anim: None,
+                    start: None,
                 }
             })
             .collect();
@@ -958,6 +979,20 @@ impl Overlay {
         }
         self.awaiting_output = false;
         self.screenshot = Screenshot::start(output, &self.g, &self.qh);
+    }
+
+    /// Where the shown windows are on the overlay's output, from the
+    /// window stream (None: unknown): those it lists open from there.
+    /// Only before mapping, as the opening starts then.
+    pub fn set_starts(&mut self, placed: Option<&[Placed]>) {
+        if self.mapped {
+            return;
+        }
+        let ids = self.windows.iter().map(|w| w.identifier.as_str());
+        let starts = opening::starts(ids, placed.unwrap_or_default());
+        for (win, start) in self.windows.iter_mut().zip(starts) {
+            win.start = start;
+        }
     }
 
     pub fn index_of(&self, id: CaptureId) -> Option<usize> {
@@ -1199,22 +1234,22 @@ impl Overlay {
         }
     }
 
-    /// The card at its current point of the shrink, and its shadow.
-    fn card_shown_rect(&self) -> IRect {
+    /// The card at its current point of the shrink, unrounded.
+    fn card_shown(&self) -> layout::Rect {
         let f = self.card_rect;
         let t = self.shrink;
-        let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * t).round() as i32;
+        let lerp = |a: i32, b: i32| a as f64 + (b - a) as f64 * t;
         let (x0, y0) = (lerp(0, f.x), lerp(0, f.y));
         let (x1, y1) = (
             lerp(self.width as i32, f.x + f.w),
             lerp(self.height as i32, f.y + f.h),
         );
-        IRect {
-            x: x0,
-            y: y0,
-            w: (x1 - x0).max(1),
-            h: (y1 - y0).max(1),
-        }
+        layout::Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// The card at its current point of the shrink, and its shadow.
+    fn card_shown_rect(&self) -> IRect {
+        round_edges(self.card_shown())
     }
 
     /// Place the card and its shadow where they are shown, and commit them.
@@ -1360,12 +1395,22 @@ impl Overlay {
         }
     }
 
-    /// Where `win` is shown: zoomed, and during the opening, smaller and
-    /// pulled toward the center on its way out to its place.
+    /// Where `win` is shown: zoomed, and during the opening on its way
+    /// to its place, from where its window is if known (as the card shows
+    /// it), else smaller and pulled toward the center.
     fn shown_rect(&self, win: &Window) -> IRect {
         let r = self.zoomed_rect(win);
         if self.slide >= 1.0 {
             return r;
+        }
+        if let Some(start) = win.start
+            && self.width > 0
+            && self.height > 0
+        {
+            let output = (self.width as f64, self.height as f64);
+            let from = opening::on_card(start.rect, output, self.card_shown());
+            let to = layout::Rect::new(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+            return round_edges(opening::lerp(from, to, self.slide));
         }
         let left = 1.0 - self.slide;
         let s = 1.0 - (1.0 - SLIDE_SCALE) * left;
@@ -1481,7 +1526,11 @@ impl Overlay {
         self.place_card();
         let done = started && card >= 1.0 && slide >= 1.0;
         if done {
+            let stacked = self.stacked_by_start();
             self.opening = None;
+            if stacked {
+                self.raise_selected();
+            }
         }
         !done
     }
@@ -1725,8 +1774,10 @@ impl Overlay {
 
     /// Raise and zoom the selection, and move the title pill to it.
     pub fn update_selection(&mut self) {
-        if let Some(win) = self.selected.and_then(|i| self.windows.get(i)) {
-            win.sub.subsurface.place_below(&self.stack_top.surface);
+        // During an opening from the windows' places, it is raised once
+        // that is done.
+        if !self.stacked_by_start() {
+            self.raise_selected();
         }
         self.animate(Instant::now());
         self.update_pill();
@@ -1882,9 +1933,36 @@ impl Overlay {
             self.slide = if animated { 0.0 } else { 1.0 };
             self.show_content();
         }
+        if self.opening.is_some() {
+            self.stack_starts();
+        }
         self.attach_card();
         self.attach_shot();
         self.relayout(); // commits the parent, mapping it
+    }
+
+    /// Whether thumbnails that start where their windows are keep their
+    /// windows' stacking: during the opening, if any do.
+    fn stacked_by_start(&self) -> bool {
+        self.opening.is_some() && self.windows.iter().any(|w| w.start.is_some())
+    }
+
+    /// Stack the thumbnails that start where their windows are like the
+    /// windows, the topmost on top, above the others. Applied on the
+    /// parent commit.
+    fn stack_starts(&self) {
+        let starts: Vec<Option<Start>> = self.windows.iter().map(|w| w.start).collect();
+        for i in opening::raise_order(&starts) {
+            (self.windows[i].sub.subsurface).place_below(&self.stack_top.surface);
+        }
+    }
+
+    /// Raise the selected thumbnail above the others. Applied on the
+    /// parent commit.
+    fn raise_selected(&self) {
+        if let Some(win) = self.selected.and_then(|i| self.windows.get(i)) {
+            win.sub.subsurface.place_below(&self.stack_top.surface);
+        }
     }
 
     /// The window whose thumbnail or icon is at (`x`, `y`). Windows are

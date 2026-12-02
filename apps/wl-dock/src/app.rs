@@ -184,7 +184,7 @@ use wl_shell_ui::Cache;
 use crate::actions::{self, Does, FileType, Icon, PluginRun, Subject};
 use crate::activate::{self, Press, Release};
 use crate::activateview::ActivateView;
-use crate::config::{Config, FolderView, LauncherEnter, Previews, Windows};
+use crate::config::{AutohideMode, Config, FolderView, LauncherEnter, Previews, Windows};
 use crate::dock::{self, Click, Item, Kind, Order, Placement};
 use crate::drag::{self, DropTarget, Payload};
 use crate::engines::{self, Engine, Place};
@@ -684,6 +684,9 @@ pub struct WlDock {
     /// Which output each window is on, from the output stream.
     placement: Placement,
     output_stream: LineStream<Self>,
+    /// Warned that a dock dodges windows without the window stream (since
+    /// the config was last read).
+    warned_windows: bool,
     /// Desktop entries from the worker, by app ID; None: it has none.
     entries: HashMap<String, Option<AppEntry>>,
     /// Apps to launch once their desktop entry arrives.
@@ -829,6 +832,7 @@ impl WlDock {
                     changed: |shell| shell.program.dirty = true,
                 },
             ),
+            warned_windows: false,
             entries: HashMap::new(),
             pending_launches: Vec::new(),
             launching: Vec::new(),
@@ -1192,6 +1196,10 @@ impl WlDock {
             self.config.integration.output_event_stream.as_deref(),
             &handle,
         );
+        core.use_window_stream(self.config.integration.window_event_stream.as_deref());
+        // Stopping it doesn't report a change.
+        self.push_windows(&core.windows, None);
+        self.warned_windows = false;
     }
 
     /// After every event loop dispatch: follow config, pins and theme
@@ -3815,6 +3823,9 @@ impl WlDock {
             }
         }
         self.sync_widget_tile();
+        // A connector may have changed, or a dock come.
+        self.push_windows(&core.windows, None);
+        self.warn_windows(core);
     }
 
     /// `output`'s logical size, if known.
@@ -3909,6 +3920,37 @@ impl WlDock {
     fn hovered_item(&self, output: &WlOutput) -> Option<Item> {
         let dock = self.docks.iter().find(|d| d.output == *output)?;
         dock.hovered_item().cloned()
+    }
+
+    // -- the window stream ---------------------------------------------------
+
+    /// Give the docks what windows are on their outputs: the dock on
+    /// `only` (a connector), or all. Unknown for an output the stream
+    /// hasn't named, or a dock without a connector to name it by.
+    fn push_windows(&mut self, windows: &wl_shell_core::windows::Windows, only: Option<&str>) {
+        for dock in &mut self.docks {
+            let connector = dock.connector.as_deref();
+            if only.is_some_and(|o| connector != Some(o)) {
+                continue;
+            }
+            dock.set_windows(connector.and_then(|c| windows.on(c)));
+        }
+    }
+
+    /// Warn once if a dock dodges windows without the stream to say where
+    /// they are: it autohides as usual meanwhile.
+    fn warn_windows(&mut self, core: &Core<Self>) {
+        let dodge = (self.docks.iter()).any(|d| {
+            let l = &d.style().layout;
+            l.autohide && l.autohide_mode == AutohideMode::Dodge
+        });
+        if dodge && !core.window_stream.configured() && !self.warned_windows {
+            self.warned_windows = true;
+            warn!(
+                "autohide mode \"dodge\" needs integration.window-event-stream; \
+                 hiding whenever the pointer leaves instead"
+            );
+        }
     }
 
     // -- the output stream ---------------------------------------------------
@@ -5218,6 +5260,10 @@ impl Program for WlDock {
         {
             self.keys_modifiers(core, modifiers);
         }
+    }
+
+    fn windows_changed(&mut self, core: &mut Core<Self>, output: Option<&str>) {
+        self.push_windows(&core.windows, output);
     }
 
     fn focus_changed(&mut self, _: &mut Core<Self>) {

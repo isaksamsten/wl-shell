@@ -25,6 +25,7 @@ use wl_shell_core::capture::{Capture, CaptureEvent, CaptureId};
 use wl_shell_core::globals::Globals;
 use wl_shell_core::spawn::{self, Output};
 use wl_shell_core::toplevel;
+use wl_shell_core::windows::Placed;
 use wl_shell_core::{Core, Program, Shell};
 use wl_shell_daemon::{Daemon, Outcome, Reply};
 use wl_shell_log::warn;
@@ -100,12 +101,18 @@ impl Expose {
         changed
     }
 
-    /// The config changed: forget icons, (re)start the focus stream.
+    /// The config changed: forget icons, (re)start the streams.
     fn config_changed(&mut self, core: &mut Core<Self>) {
         if let Some(assets) = &self.assets {
             assets.clear_icons();
         }
+        self.use_streams(core);
+    }
+
+    /// Run the streams the config names (restarting changed ones).
+    fn use_streams(&self, core: &mut Core<Self>) {
         core.use_focus_stream(self.config().mru_event_stream.as_deref());
+        core.use_window_stream(self.config().window_event_stream.as_deref());
     }
 
     /// The worker, started on first use; its results go to the overlay.
@@ -186,6 +193,13 @@ impl Expose {
         let mut outputs = core.outputs().into_iter();
         let first = outputs.next()?;
         outputs.next().is_none().then_some(first.wl)
+    }
+
+    /// What the window stream said last of the windows on `output`; None
+    /// while unknown.
+    fn windows_on<'a>(core: &'a Core<Self>, output: &WlOutput) -> Option<&'a [Placed]> {
+        let name = core.output(output)?.ident.name?;
+        core.windows.on(&name)
     }
 
     /// The first outcome wins.
@@ -333,12 +347,15 @@ impl Program for Expose {
     }
 
     /// The overlay is on the focused output now: take its screenshot.
+    /// The overlay is on the focused output now: take its screenshot, and
+    /// open from where its windows are.
     fn surface_enter(&mut self, core: &mut Core<Self>, surface: &WlSurface, output: &WlOutput) {
         if let Some(overlay) = &mut self.overlay
             && overlay.surface() == surface
         {
             let scale = core.output(output).map(|o| o.scale);
             overlay.entered(output, scale);
+            overlay.set_starts(Self::windows_on(core, output));
         }
     }
 
@@ -439,7 +456,7 @@ impl Daemon for Expose {
 
     fn started(&mut self, core: &mut Core<Self>) {
         self.reload(core, &mut |m| warn!("{m}"));
-        core.use_focus_stream(self.config().mru_event_stream.as_deref());
+        self.use_streams(core);
         // Start the worker now, so fonts and icons are ready for the first show.
         self.prefetch_icons(core);
     }
@@ -494,6 +511,10 @@ impl Daemon for Expose {
             }
         }
         overlay.selected = Some(selected);
+        // On the only output, its windows' places are known now.
+        if let Some(output) = &only_output {
+            overlay.set_starts(Self::windows_on(core, output));
+        }
         self.overlay = Some(overlay);
         self.outcome = None;
 

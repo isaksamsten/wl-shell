@@ -60,6 +60,10 @@ pub struct Config {
     /// window that gains focus, one per line; windows are then shown most
     /// recently focused first (see mru.rs).
     pub mru_event_stream: Option<String>,
+    /// A command the daemon runs with `sh -c`, printing where the windows
+    /// on each output are (see `wl_shell_core::windows`); thumbnails then
+    /// open from where their windows are.
+    pub window_event_stream: Option<String>,
     /// A command the daemon runs with `sh -c` to close a window, `{id}`
     /// replaced by its ID. Without it, there is no close button.
     pub close_command: Option<String>,
@@ -85,6 +89,7 @@ impl Default for Config {
             font: "sans-serif".into(),
             font_size: 14,
             mru_event_stream: None,
+            window_event_stream: None,
             close_command: None,
             close_radius: 13,
             appearance: Appearance::default(),
@@ -306,6 +311,7 @@ mod tests {
             font = "Inter"
             font-size = 12
             close-command = "niri msg action close-window --id {id}"
+            window-event-stream = "windows.sh"
             close-radius = 16
 
             [appearance]
@@ -346,6 +352,7 @@ mod tests {
             c.close_command.as_deref(),
             Some("niri msg action close-window --id {id}")
         );
+        assert_eq!(c.window_event_stream.as_deref(), Some("windows.sh"));
         let look = c.close_look();
         assert_eq!(look.radius, 16);
         assert_eq!(

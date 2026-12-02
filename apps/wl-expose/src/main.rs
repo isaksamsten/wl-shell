@@ -7,6 +7,7 @@ mod close_button;
 mod config;
 mod ipc;
 mod layout;
+mod opening;
 mod options;
 mod overlay;
 

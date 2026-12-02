@@ -119,6 +119,7 @@ use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::popup::PopupConfigure;
 use wl_shell_core::reexports::calloop::timer::{TimeoutAction, Timer};
 use wl_shell_core::reexports::calloop::{LoopHandle, RegistrationToken};
+use wl_shell_core::windows::{self, Placed};
 use wl_shell_core::{Core, FrameClock, Shell};
 use wl_shell_log::warn;
 use wl_shell_lua::channel::PopupEvent;
@@ -135,7 +136,9 @@ use crate::activate;
 use crate::anim::{self, Pacer, Sheets};
 use crate::app::WlDock;
 use crate::autohide;
-use crate::config::{Config, DockLayer, DockLayout, FolderView, Indicator, Position, Previews};
+use crate::config::{
+    AutohideMode, Config, DockLayer, DockLayout, FolderView, Indicator, Position, Previews,
+};
 use crate::dock::{self, Item, Kind, Window};
 use crate::drag::{self, Target};
 use crate::folder::{self, UserDirs};
@@ -315,6 +318,7 @@ impl Style {
             },
             autohide: autohide::Settings {
                 enabled: layout.autohide,
+                dodge: layout.autohide_mode == AutohideMode::Dodge,
                 reveal_delay: Duration::from_millis(config.autohide.reveal_delay.into()),
                 hide_delay: Duration::from_millis(config.autohide.hide_delay.into()),
                 trigger: config.autohide.trigger as f64,
@@ -696,6 +700,9 @@ pub struct DockView {
     shown: Spring,
     /// Shows (true) or hides the dock when it fires.
     autohide_timer: Option<(bool, RegistrationToken)>,
+    /// Where windows are on the output (output-local), from
+    /// `window-event-stream`; None while unknown.
+    window_rects: Option<Vec<windows::Rect>>,
     /// Keep this dock visible while a file is dragged from its launcher.
     drag_out_held: bool,
     /// The surface's keyboard interactivity is `on-demand` (else `none`).
@@ -841,6 +848,7 @@ impl DockView {
             pointer_at: None,
             shown: Spring::new(shown, response * SLIDE_RESPONSE),
             autohide_timer: None,
+            window_rects: None,
             drag_out_held: false,
             interactive: true,
             warned_strip: false,
@@ -926,6 +934,7 @@ impl DockView {
         self.output_size = size
             .filter(|(w, h)| *w > 0 && *h > 0)
             .map(|(w, h)| (w as f64, h as f64));
+        self.sync_cover();
     }
 
     pub fn configure(&mut self, width: u32, height: u32) {
@@ -942,6 +951,7 @@ impl DockView {
             self.pointer.snap(self.frame().length() / 2.0);
         }
         self.relayout();
+        self.sync_cover();
         self.render();
     }
 
@@ -1001,6 +1011,8 @@ impl DockView {
         }
         self.request_assets(false);
         self.sync_strip(core);
+        // The panel may have grown under a window, or out from under one.
+        self.sync_cover();
         self.kick();
     }
 
@@ -2253,6 +2265,47 @@ impl DockView {
         self.shown.target > 0.5
     }
 
+    /// Where windows are on the output now (None: unknown), from
+    /// `window-event-stream`.
+    pub fn set_windows(&mut self, windows: Option<&[Placed]>) {
+        let rects = windows.map(|w| w.iter().map(|p| p.rect).collect::<Vec<_>>());
+        if self.window_rects == rects {
+            return;
+        }
+        self.window_rects = rects;
+        self.sync_cover();
+    }
+
+    /// Follow what covers the dock, if it hides only when covered: its
+    /// resting place may have moved or grown.
+    fn sync_cover(&mut self) {
+        if self.style.autohide.dodge {
+            self.sync_autohide();
+        }
+    }
+
+    /// Whether a window overlaps the resting panel (from the panel to the
+    /// edge, so windows reaching into the margin count); true while
+    /// that's unknown, so the dock autohides as usual.
+    fn covered(&self) -> bool {
+        let (Some(rects), Some(output)) = (&self.window_rects, self.output_size) else {
+            return true;
+        };
+        if !self.configured || self.width == 0 || self.height == 0 {
+            return true;
+        }
+        let m = self.style.metrics();
+        let rest = self.lay(self.pointer.target, 0.0, true);
+        let (_, panel_u, length) = self.panel_at(&rest.row, 0.0);
+        let area = self
+            .frame()
+            .rect(panel_u, 0.0, length, m.panel_v() + m.panel());
+        let surface = (self.width as f64, self.height as f64);
+        let area = autohide::on_output(area, self.style.layout.position, surface, output);
+        let area = windows::Rect::new(area.x, area.y, area.w, area.h);
+        windows::overlaps(area, rects.iter().copied())
+    }
+
     /// Start (or keep, or cancel) the timer for where autohide wants the
     /// dock, or show or hide it at once if there is no delay.
     fn sync_autohide(&mut self) {
@@ -2265,7 +2318,14 @@ impl DockView {
             || self.keys;
         // A drag from outside counts as the pointer.
         let pointer_in = self.pointer_in || self.incoming.is_some();
-        let next = autohide::next(&self.style.autohide, self.showing(), pointer_in, held);
+        let covered = !self.style.autohide.dodge || self.covered();
+        let next = autohide::next(
+            &self.style.autohide,
+            self.showing(),
+            pointer_in,
+            held,
+            covered,
+        );
         let Some((show, delay)) = next else {
             return self.cancel_autohide_timer();
         };

@@ -180,6 +180,7 @@ delay = 150                    # Before anything shows; 0–2000
 
 [autohide]
 enabled = false
+mode = "always"                # always, dodge (only under a window; needs window-event-stream)
 reveal-delay = 150
 hide-delay = 500
 trigger = 2                    # Edge reveal band; 1–50
@@ -238,6 +239,7 @@ open-terminal-command = "cd {dir} && exec foot"  # Open terminal here; "" hides 
 launch-timeout = 10000          # Maximum launch bounce; 0–60000
 # mru-event-stream = "~/.config/wl-dock/focus-stream.sh"
 # output-event-stream = "~/.config/wl-dock/output-stream.sh"
+# window-event-stream = "~/.config/wl-shell/window-stream.sh"
 ```
 
 - `activate-command` and `close-command`: `{id}` is the window ID.
@@ -251,6 +253,38 @@ launch-timeout = 10000          # Maximum launch bounce; 0–60000
   line. Enables focus ordering and the active indicator.
 - `output-event-stream`: a long-running command printing `<output> <id>` when
   a window opens on or moves to an output. Used by `windows.scope = "output"`.
+- `window-event-stream`: a long-running command printing where the windows on
+  an output are, whenever anything about them changes: one line per output,
+  `<output> x,y,w,h[,id] …`, in logical pixels relative to the output's
+  top-left corner, not clipped to it. The optional `id` is the window's ID (as
+  in `mru-event-stream`); the dock doesn't need it, but wl-expose reads the
+  same stream. A line replaces all that was known about its output; one with
+  only the output name means it has no windows. Malformed lines are ignored,
+  and repeated lines are harmless. List the windows shown on the output now:
+  its active workspace's, not minimized, at least partly on it. Used by
+  `autohide.mode = "dodge"`: the dock then hides only while a window overlaps
+  it. Until the stream reports an output, its dock autohides as usual. For
+  umbriel:
+
+  ```sh
+  #!/bin/sh
+  umbriel subscribe outputs,windows | jq --unbuffered -nr '
+    foreach inputs as $e ({out: {}, win: []};
+      if $e.event == "outputs" then
+        .out = ($e.data | map(select(.enabled)
+          | {key: .name, value: (.position + .logical_size)}) | from_entries)
+      elif $e.event == "windows" then .win = $e.data
+      else . end;
+      . as $s
+      | $s.out | to_entries[] | .key as $o | .value as $r
+      | [ $s.win[]
+          | select(.output == $o and .visible and (.minimized | not))
+          # On screen at least in part (visible includes scrolled-off columns).
+          | select(.x < $r.x + $r.width and .x + .w > $r.x
+               and .y < $r.y + $r.height and .y + .h > $r.y)
+          | "\(.x - $r.x),\(.y - $r.y),\(.w),\(.h),\(.id)" ]
+      | ([$o] + .) | join(" "))'
+  ```
 
 ### Files, folders and Trash
 
@@ -299,6 +333,7 @@ margin = 6
 
 [outputs."eDP-1".autohide]
 enabled = false
+mode = "always"
 
 [outputs."eDP-1".windows]
 scope = "all"

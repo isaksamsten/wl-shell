@@ -83,6 +83,7 @@ titles = true               # show the selected window's title
 font = "sans-serif"
 font-size = 14
 # mru-event-stream = "..."  # see "Focus order"
+# window-event-stream = "..." # see "Opening from the windows"
 # close-command = "..."     # see "Closing windows"
 close-radius = 13           # close button radius, px
 
@@ -162,6 +163,48 @@ The daemon runs it with `sh -c` and restarts it if it exits. IDs passed on
 the command line still decide which windows are shown. Windows never seen
 focused come last, in the order given. Without a stream, the order is the
 one given on the command line.
+
+### Opening from the windows
+
+The opening shrinks a screenshot of the screen into the card. If the daemon
+knows where windows are, their previews start as the windows in that
+screenshot and move from there to their places. Others (on other workspaces
+or outputs) come in from the center. Set `window-event-stream` to a command
+that prints, for each output, where its windows are whenever anything about
+them changes:
+
+```toml
+window-event-stream = "~/.config/wl-shell/window-stream.sh"
+```
+
+Each line is `<output> x,y,w,h,id …`: the output's connector name (`eDP-1`),
+then each window shown on it (its active workspace's, not minimized, at least
+partly on it), in logical pixels relative to the output's top-left corner, not
+clipped to it, topmost first if the compositor tells. A line with only the
+output name means it has no windows. wl-dock reads the same stream (for
+`autohide.mode = "dodge"`), so one script serves both. For umbriel:
+
+```sh
+#!/bin/sh
+umbriel subscribe outputs,windows | jq --unbuffered -nr '
+  foreach inputs as $e ({out: {}, win: []};
+    if $e.event == "outputs" then
+      .out = ($e.data | map(select(.enabled)
+        | {key: .name, value: (.position + .logical_size)}) | from_entries)
+    elif $e.event == "windows" then .win = $e.data
+    else . end;
+    . as $s
+    | $s.out | to_entries[] | .key as $o | .value as $r
+    | [ $s.win[]
+        | select(.output == $o and .visible and (.minimized | not))
+        # On screen at least in part (visible includes scrolled-off columns).
+        | select(.x < $r.x + $r.width and .x + .w > $r.x
+             and .y < $r.y + $r.height and .y + .h > $r.y)
+        | "\(.x - $r.x),\(.y - $r.y),\(.w),\(.h),\(.id)" ]
+    | ([$o] + .) | join(" "))'
+```
+
+The daemon runs it with `sh -c` and restarts it if it exits.
 
 ## Building
 

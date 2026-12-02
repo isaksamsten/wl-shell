@@ -39,6 +39,8 @@
 
 #[autohide]
 #enabled = false
+#mode = "always"                 # always, dodge (hide only under a window;
+#                                # needs integration.window-event-stream)
 #reveal-delay = 150
 #hide-delay = 500
 #trigger = 2                     # Edge reveal band in pixels; 1–50
@@ -148,6 +150,7 @@
 #launch-timeout = 10000          # Maximum launch bounce; 0–60000
 #mru-event-stream = "~/.config/wl-dock/focus-stream.sh"     # Example
 #output-event-stream = "~/.config/wl-dock/output-stream.sh" # Example
+#window-event-stream = "~/.config/wl-shell/window-stream.sh" # Example; see README
 
 # --- Files, folders and Trash ---------------------------------------------
 # {paths} is the list of dropped files, {dest} the destination folder.
