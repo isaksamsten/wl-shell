@@ -76,7 +76,7 @@ zoom = 1.08                 # zoom on the selected window; 1 disables
 zoom-duration = 150         # ms
 max-scale = 1.0             # max preview scale
 open-duration = 400         # opening animation, ms; 0 disables
-close-duration = 150        # closing fade-out, ms; 0 disables
+close-duration = 250        # closing animation, ms; 0 disables
 card-scale = 0.9            # card size relative to the screen
 icon-size = 48              # px; 0 disables icons
 titles = true               # show the selected window's title
@@ -129,8 +129,10 @@ Like picking, closing a window is up to your compositor. Set `close-command`
 to a command that closes the window with ID `{id}`, and the selected window
 gets a close button on its top-right corner, whether you selected it with the
 mouse or the keyboard; `q` closes it too.
-The overview stays open, and the window leaves it once it is gone. The daemon
-runs the command with `sh -c`. For niri:
+The overview stays open. The window shrinks and dims until it is gone, then
+leaves, and the others move into the free space. If it is still there after
+two seconds (because it asked to save first, for example), it comes back.
+The daemon runs the command with `sh -c`. For niri:
 
 ```toml
 close-command = "niri msg action close-window --id {id}"
@@ -169,9 +171,11 @@ one given on the command line.
 The opening shrinks a screenshot of the screen into the card. If the daemon
 knows where windows are, their previews start as the windows in that
 screenshot and move from there to their places. Others (on other workspaces
-or outputs) come in from the center. Set `window-event-stream` to a command
-that prints, for each output, where its windows are whenever anything about
-them changes:
+or outputs) come in from the center. Closing plays this backwards: the
+previews go back to where the windows are by then, the picked one on top,
+and the overview is gone once they are there. Without the stream, it fades
+out. Set `window-event-stream` to a command that prints, for each output,
+where its windows are whenever anything about them changes:
 
 ```toml
 window-event-stream = "~/.config/wl-shell/window-stream.sh"

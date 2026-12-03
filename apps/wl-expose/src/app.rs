@@ -41,6 +41,10 @@ use crate::overlay::{Overlay, Wallpaper};
 /// linux/input-event-codes.h
 const BTN_LEFT: u32 = 0x110;
 
+/// How long a window whose close was requested is shown shrunk for, if it
+/// doesn't close (it asks first, or ignores the request).
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct Expose {
     /// The config, reloaded when its file changes.
     reloader: Reloader<Config>,
@@ -58,6 +62,8 @@ pub struct Expose {
     deadline: Option<RegistrationToken>,
     /// Set once the user picked or cancelled.
     outcome: Option<Outcome>,
+    /// The window picked, from the outcome taken until the show ends.
+    picked: Option<String>,
 }
 
 impl Expose {
@@ -72,6 +78,7 @@ impl Expose {
             closing: None,
             deadline: None,
             outcome: None,
+            picked: None,
         })
     }
 
@@ -215,18 +222,33 @@ impl Expose {
     }
 
     /// Close window `i` with `close-command`. The overlay stays open; the
-    /// window leaves it once the compositor reports it closed.
-    fn close(&self, core: &Core<Self>, i: usize) {
-        let Some(win) = self.overlay.as_ref().and_then(|o| o.windows.get(i)) else {
-            return;
-        };
-        let Some(template) = self.config().close_command.as_deref() else {
+    /// window is shown shrunk until the compositor reports it closed, and
+    /// then leaves it.
+    fn close(&mut self, core: &Core<Self>, i: usize) {
+        let Some(template) = self.config().close_command.clone() else {
             return warn!("closing windows needs a close-command");
         };
-        let command = spawn::fill(template, &[("id", &spawn::quote(&win.identifier))]);
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        let Some(win) = overlay.windows.get(i) else {
+            return;
+        };
+        let command = spawn::fill(&template, &[("id", &spawn::quote(&win.identifier))]);
         let output = Output::Prefixed("close-command".into());
         if let Err(e) = spawn::shell(&core.loop_handle, &command, output) {
-            warn!("close-command: {e}");
+            return warn!("close-command: {e}");
+        }
+        let Some(id) = overlay.mark_closing(i) else {
+            return;
+        };
+        let timer = core.timer(CLOSE_TIMEOUT, move |expose: &mut Self, _| {
+            if let Some(overlay) = &mut expose.overlay {
+                overlay.close_timed_out(id);
+            }
+        });
+        if let Err(e) = timer {
+            warn!("{e}");
         }
     }
 
@@ -544,16 +566,24 @@ impl Daemon for Expose {
     }
 
     fn take_outcome(&mut self) -> Option<Outcome> {
-        self.outcome.take()
+        let outcome = self.outcome.take();
+        self.picked = match &outcome {
+            Some(Outcome::Picked(id)) => Some(id.clone()),
+            _ => None,
+        };
+        outcome
     }
 
-    /// The overlay fades out, without keyboard focus or input, or goes
+    /// The overlay closes without keyboard focus or input: backwards to
+    /// where the window stream says the windows are now, or fading out, or
     /// right away.
     fn end_show(&mut self, core: &mut Core<Self>) {
-        if let Some(mut overlay) = self.overlay.take()
-            && overlay.start_closing()
-        {
-            self.closing = Some(overlay);
+        let picked = self.picked.take();
+        if let Some(mut overlay) = self.overlay.take() {
+            let placed = (overlay.output()).and_then(|o| Self::windows_on(core, o));
+            if overlay.start_closing(picked.as_deref(), placed) {
+                self.closing = Some(overlay);
+            }
         }
         if let Some(token) = self.deadline.take() {
             core.loop_handle.remove(token);

@@ -24,7 +24,7 @@ pub struct Config {
     /// Opening transition duration in milliseconds; 0: none.
     #[serde(deserialize_with = "de::duration")]
     pub open_duration: u32,
-    /// Closing fade-out duration in milliseconds; 0: none.
+    /// Closing transition duration in milliseconds; 0: none.
     #[serde(deserialize_with = "de::duration")]
     pub close_duration: u32,
     /// Card size relative to the output.
@@ -77,7 +77,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             open_duration: 400,
-            close_duration: 150,
+            close_duration: 250,
             card_scale: 0.9,
             gap: 24,
             margin: 48,

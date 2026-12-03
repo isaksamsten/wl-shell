@@ -28,8 +28,18 @@
 //! of everything. All subsurfaces have an empty input region, so pointer
 //! events arrive on the main surface and are hit-tested here.
 //!
-//! Closing fades everything out (with wp_alpha_modifier_v1) after giving up
-//! the keyboard and input, so the result can be acted on right away.
+//! Closing (picking or cancelling) gives up the keyboard and input first,
+//! so the result can be acted on right away. When the window stream says
+//! where the windows are, the opening then plays backwards: the card grows
+//! back to the output and the thumbnails return to their windows, the
+//! picked one on top, and once there it goes at once: it matches the
+//! desktop then, while fading would show what is below each surface
+//! through it (alpha is per surface). Otherwise it fades out (with
+//! wp_alpha_modifier_v1; else it goes at once).
+//!
+//! A window whose close was requested shrinks and dims until it goes. A
+//! closed window's thumbnail shrinks and fades out, and the others move to
+//! their new places.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -378,8 +388,13 @@ pub struct Window {
     zoom: f64,
     /// The running zoom animation, if any.
     anim: Option<ZoomAnim>,
-    /// Where its window is on the output, to open from; None: unknown.
+    /// Where its window is on the output, to open from and, closing
+    /// backwards, to return to; None: unknown.
     start: Option<Start>,
+    /// Moving to a new place after a relayout, if it is.
+    moving: Option<Move>,
+    /// Its close was requested: shown shrunk and dimmed until it goes.
+    pending_close: bool,
 }
 
 /// A zoom animation from `from` to `to`, started at `start`.
@@ -402,6 +417,62 @@ impl ZoomAnim {
     }
 }
 
+/// A thumbnail on its way from `from` to where it is laid out (zoomed),
+/// after a relayout.
+#[derive(Clone, Copy)]
+struct Move {
+    from: layout::Rect,
+    /// Set on the first frame.
+    start: Option<Instant>,
+    /// How far it is, eased, 0 to 1.
+    eased: f64,
+}
+
+/// How long thumbnails take to move to their new places.
+const MOVE_DURATION: Duration = Duration::from_millis(250);
+
+/// A closed window's thumbnail on its way out: it shrinks around its
+/// center and fades.
+struct Leaving {
+    win: Window,
+    /// Where it was shown when it closed.
+    from: IRect,
+    /// Set on the first frame.
+    start: Option<Instant>,
+    /// How far it is, 0 to 1.
+    t: f64,
+}
+
+/// How long a closed window's thumbnail takes to go, and how small it gets.
+const LEAVE_DURATION: Duration = Duration::from_millis(180);
+const LEAVE_SCALE: f64 = 0.85;
+
+impl Leaving {
+    fn rect(&self) -> IRect {
+        scaled(self.from, 1.0 - (1.0 - LEAVE_SCALE) * ease_out(self.t))
+    }
+
+    fn alpha(&self) -> f64 {
+        1.0 - smoothstep(self.t)
+    }
+}
+
+/// The zoom of a window whose close was requested, and its opacity there:
+/// it dims as it shrinks.
+const PENDING_ZOOM: f64 = 0.92;
+const PENDING_ALPHA: f64 = 0.55;
+
+/// `r` scaled by `s` around its center.
+fn scaled(r: IRect, s: f64) -> IRect {
+    let (cx, cy) = (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
+    let (w, h) = (r.w as f64 * s, r.h as f64 * s);
+    round_edges(layout::Rect::new(cx - w / 2.0, cy - h / 2.0, w, h))
+}
+
+fn rect_f(r: IRect) -> layout::Rect {
+    layout::Rect::new(r.x as f64, r.y as f64, r.w as f64, r.h as f64)
+}
+
 /// A window's app icon, centered on the thumbnail's bottom edge.
 struct Icon {
     sub: Sub,
@@ -416,6 +487,15 @@ impl Window {
         std::iter::once(&mut self.sub)
             .chain(self.shadow.iter_mut().flat_map(|s| s.strips.iter_mut()))
             .chain(self.icon.iter_mut().map(|i| &mut i.sub))
+    }
+
+    /// Its opacity from being shrunk for a requested close; 1 otherwise.
+    fn dim(&self) -> f64 {
+        if self.zoom >= 1.0 {
+            return 1.0;
+        }
+        let k = ((1.0 - self.zoom) / (1.0 - PENDING_ZOOM)).clamp(0.0, 1.0);
+        1.0 - (1.0 - PENDING_ALPHA) * k
     }
 
     /// Logical size of the window's content, for the layout.
@@ -463,7 +543,7 @@ struct Style {
     title: Option<text::Style>,
     /// The opening transition; 0: none.
     open_duration: Duration,
-    /// The closing fade-out; 0: none.
+    /// The closing transition; 0: none.
     close_duration: Duration,
     /// Card size relative to the output.
     card_scale: f64,
@@ -492,6 +572,40 @@ impl Style {
             Some(t) => (self.pill_offset() + text::pill_height(t.size)) as f64,
             None => self.icon_below() as f64,
         }
+    }
+
+    /// The icon of a thumbnail shown at `shown`: centered on its bottom edge.
+    fn icon_rect(&self, shown: IRect) -> IRect {
+        let s = self.icon_size;
+        IRect {
+            x: shown.x + (shown.w - s) / 2,
+            y: shown.y + shown.h - s / 2,
+            w: s,
+            h: s,
+        }
+    }
+}
+
+/// Place `win`'s thumbnail, shadow and icon for the thumbnail shown at
+/// `shown`, and commit them.
+fn place_parts(win: &mut Window, shown: IRect, style: &Style) {
+    let icon_rect = style.icon_rect(shown);
+    // The icon's image reaches past it by its shadow.
+    let pad = style.icon_shadow.map_or(0, |s| s.pad());
+    win.sub.place(shown);
+    win.sub.surface.commit();
+    if let Some(sh) = &win.shadow {
+        sh.place(win.rect, shown);
+    }
+    if let Some(icon) = &mut win.icon {
+        icon.rect = icon_rect;
+        icon.sub.place(IRect {
+            x: icon_rect.x - pad,
+            y: icon_rect.y - pad,
+            w: icon_rect.w + 2 * pad,
+            h: icon_rect.h + 2 * pad,
+        });
+        icon.sub.surface.commit();
     }
 }
 
@@ -627,6 +741,21 @@ struct Opening {
     crossfade: bool,
 }
 
+/// The closing transition.
+#[derive(Clone, Copy)]
+struct Closing {
+    start: Instant,
+    /// The opening backwards, to where the window stream says the windows
+    /// are; otherwise only the fade-out.
+    reverse: bool,
+    /// Closing backwards, the last frame (everything back) was shown: it
+    /// goes on the next.
+    arrived: bool,
+    /// The card's shrink and the thumbnails' slide it starts from: less
+    /// than 1 if the opening was still running.
+    from: (f64, f64),
+}
+
 /// The share of `open-duration` the card takes to shrink into place, as the
 /// screenshot over the blurred background; the thumbnails then slide in over
 /// the rest of it, on the wallpaper.
@@ -644,6 +773,8 @@ const FADE_START: f64 = 0.45;
 /// small they start; they spread outward to their places.
 const SPREAD_FROM_CENTER: f64 = 0.4;
 const SLIDE_SCALE: f64 = 0.88;
+/// Closing with only the fade-out, its share of `close-duration`.
+const PLAIN_FADE_SHARE: f64 = 0.6;
 
 /// Ease out (cubic), `t` clamped to 0..=1.
 fn ease_out(t: f64) -> f64 {
@@ -668,6 +799,8 @@ fn progress(elapsed: Duration, duration: Duration) -> f64 {
 pub struct Overlay {
     // Field order is drop order: children before their parent surface.
     pub windows: Vec<Window>,
+    /// Closed windows' thumbnails on their way out.
+    leaving: Vec<Leaving>,
     pub selected: Option<usize>,
     /// The selected window's title; None with titles disabled.
     pill_sub: Option<Sub>,
@@ -757,10 +890,12 @@ pub struct Overlay {
     /// The thumbnails' opacity in the opening crossfade, 0 to 1; the
     /// screenshot's is the rest.
     fade: f64,
-    /// When the closing fade-out started, once closing.
-    closing: Option<Instant>,
+    /// The closing transition, once closing.
+    closing: Option<Closing>,
     /// Everything's opacity in the closing fade-out, 1 to 0.
     close_alpha: f64,
+    /// The output the overlay is on, once known.
+    output: Option<WlOutput>,
 }
 
 impl Overlay {
@@ -851,6 +986,8 @@ impl Overlay {
                     zoom: 1.0,
                     anim: None,
                     start: None,
+                    moving: None,
+                    pending_close: false,
                 }
             })
             .collect();
@@ -881,6 +1018,7 @@ impl Overlay {
 
         Ok(Self {
             windows,
+            leaving: Vec::new(),
             selected: None,
             pill_sub,
             close_sub,
@@ -948,11 +1086,17 @@ impl Overlay {
             fade: 1.0,
             closing: None,
             close_alpha: 1.0,
+            output: only_output.cloned(),
         })
     }
 
     pub fn surface(&self) -> &WlSurface {
         self.layer.wl_surface()
+    }
+
+    /// The output the overlay is on, once known.
+    pub fn output(&self) -> Option<&WlOutput> {
+        self.output.as_ref()
     }
 
     pub fn mapped(&self) -> bool {
@@ -974,6 +1118,7 @@ impl Overlay {
         if let Some(scale) = scale {
             self.set_scale(scale);
         }
+        self.output = Some(output.clone());
         if !self.awaiting_output || self.mapped {
             return;
         }
@@ -1094,7 +1239,9 @@ impl Overlay {
                 .flat_map(|s| s.strips.iter_mut()),
         );
         let windows = self.windows.iter_mut().flat_map(Window::subs);
+        let leaving = self.leaving.iter_mut().flat_map(|l| l.win.subs());
         card.chain(windows)
+            .chain(leaving)
             .chain(self.pill_sub.iter_mut())
             .chain(self.close_sub.iter_mut())
     }
@@ -1126,8 +1273,16 @@ impl Overlay {
             self.fade = 1.0;
             self.release_shot();
             // While closing, they keep fading.
+            // While closing, they keep fading; windows shrunk for a close
+            // keep their dimming.
             if self.closing.is_none() {
-                for sub in self.content_subs() {
+                let windows = (self.windows.iter_mut())
+                    .filter(|w| !w.pending_close && w.zoom >= 1.0)
+                    .flat_map(Window::subs);
+                for sub in windows
+                    .chain(self.pill_sub.iter_mut())
+                    .chain(self.close_sub.iter_mut())
+                {
                     sub.end_fade();
                 }
             }
@@ -1140,8 +1295,9 @@ impl Overlay {
         }
     }
 
-    /// Set the opacity of every fading surface from the opening crossfade
-    /// and the closing fade-out. Committing is the caller's.
+    /// Set the opacity of every fading surface from the opening crossfade,
+    /// the closing transition, requested closes and closed windows.
+    /// Committing is the caller's.
     fn apply_alpha(&mut self) {
         let (fade, c) = (self.fade, self.close_alpha);
         if let Some(alpha) = &self.main_alpha {
@@ -1152,17 +1308,48 @@ impl Overlay {
         for sub in self.card_shadow.iter().flat_map(|s| &s.strips) {
             sub.set_alpha(c);
         }
-        for sub in self.content_subs() {
-            sub.set_alpha(fade * c);
+        // Closing backwards, what the desktop doesn't show fades on the
+        // way: icons, the pill, the close button, and the thumbnails of
+        // windows it doesn't place.
+        let going = match self.closing {
+            Some(cl) if cl.reverse => self.slide,
+            _ => 1.0,
+        };
+        let a = fade * c;
+        for win in &mut self.windows {
+            let dim = a * win.dim();
+            let thumb = if win.start.is_none() {
+                dim * going
+            } else {
+                dim
+            };
+            win.sub.set_alpha(thumb);
+            for sub in win.shadow.iter().flat_map(|s| &s.strips) {
+                sub.set_alpha(thumb);
+            }
+            if let Some(icon) = &win.icon {
+                icon.sub.set_alpha(dim * going);
+            }
+        }
+        for sub in self.pill_sub.iter().chain(&self.close_sub) {
+            sub.set_alpha(a * going);
+        }
+        for l in &mut self.leaving {
+            let la = a * l.alpha();
+            for sub in l.win.subs() {
+                sub.set_alpha(la);
+            }
         }
     }
 
-    /// Start fading out, after giving up the keyboard and letting input
-    /// through to what is below. False if it can't (not mapped, no
-    /// wp_alpha_modifier_v1, or no fade-out configured): the overlay should
-    /// go right away then. Otherwise it runs on frame callbacks until
-    /// `closed`.
-    pub fn start_closing(&mut self) -> bool {
+    /// Start closing, after giving up the keyboard and letting input
+    /// through to what is below: backwards to where `placed` (from the
+    /// window stream; None: unknown) says the windows are, the `picked`
+    /// one (an identifier) on top, then fading out; or only fading out.
+    /// False if it can't (not mapped, no wp_alpha_modifier_v1, or no
+    /// `close-duration`): the overlay should go right away then. Otherwise
+    /// it runs on frame callbacks until `closed`.
+    pub fn start_closing(&mut self, picked: Option<&str>, placed: Option<&[Placed]>) -> bool {
         if self.closing.is_some() {
             return true;
         }
@@ -1172,7 +1359,33 @@ impl Overlay {
         if !self.mapped || self.style.close_duration.is_zero() {
             return false;
         }
-        self.closing = Some(Instant::now());
+        let ids = self.windows.iter().map(|w| w.identifier.as_str());
+        let ends = placed.map(|p| opening::starts(ids, p));
+        let picked = picked.and_then(|id| self.windows.iter().position(|w| w.identifier == id));
+        // Backwards only if the picked window returns to its place: one
+        // that isn't there is on another workspace, which is shown next.
+        let reverse = self.width > 0
+            && self.height > 0
+            && ends.as_ref().is_some_and(|e| {
+                e.iter().any(Option::is_some) && picked.is_none_or(|i| e[i].is_some())
+            });
+        if reverse && let Some(ends) = ends {
+            for (win, end) in self.windows.iter_mut().zip(ends) {
+                win.start = end;
+            }
+            // Stacked like the windows, with the picked one raised.
+            self.stack_starts();
+            if let Some(win) = picked.map(|i| &self.windows[i]) {
+                win.sub.subsurface.place_below(&self.stack_top.surface);
+            }
+            self.opening = None;
+        }
+        self.closing = Some(Closing {
+            start: Instant::now(),
+            reverse,
+            arrived: false,
+            from: (self.shrink, self.slide),
+        });
         self.layer
             .set_keyboard_interactivity(KeyboardInteractivity::None);
         // Copied by set_input_region, so it can go right away.
@@ -1192,25 +1405,41 @@ impl Overlay {
         true
     }
 
-    /// Advance the closing fade-out to `now` and commit the subsurfaces;
-    /// the main surface is the caller's. Returns whether it is still running.
-    fn animate_closing(&mut self, now: Instant) -> bool {
-        let Some(start) = self.closing else {
+    /// Advance the closing transition to `now`: the card and thumbnails
+    /// backwards, then gone at once, or the fade-out. Places the card; the
+    /// rest is the caller's. Returns whether it is still running.
+    fn advance_closing(&mut self, now: Instant) -> bool {
+        let Some(c) = self.closing else {
             return false;
         };
         let t = progress(
-            now.saturating_duration_since(start),
+            now.saturating_duration_since(c.start),
             self.style.close_duration,
         );
-        self.close_alpha = 1.0 - smoothstep(t);
-        self.apply_alpha();
-        for sub in self.all_subs() {
-            sub.surface.commit();
+        if c.reverse {
+            if c.arrived {
+                self.close_alpha = 0.0;
+                return false;
+            }
+            let back = 1.0 - ease_out(t);
+            self.shrink = c.from.0 * back;
+            self.slide = c.from.1 * back;
+            self.place_card();
+            // Show it all the way back for a frame, then go.
+            if t >= 1.0
+                && let Some(closing) = &mut self.closing
+            {
+                closing.arrived = true;
+            }
+            true
+        } else {
+            let t = t / PLAIN_FADE_SHARE;
+            self.close_alpha = 1.0 - smoothstep(t);
+            t < 1.0
         }
-        t < 1.0
     }
 
-    /// The closing fade-out is done: the overlay can go.
+    /// The closing transition is done: the overlay can go.
     pub fn closed(&self) -> bool {
         self.closing.is_some() && self.close_alpha <= 0.0
     }
@@ -1280,6 +1509,12 @@ impl Overlay {
     }
 
     pub fn relayout(&mut self) {
+        self.relayout_with(false);
+    }
+
+    /// Lay out the windows again; with `moving`, those that move get to
+    /// their new places on an animation.
+    fn relayout_with(&mut self, moving: bool) {
         if !self.configured || self.width == 0 || self.height == 0 {
             self.commit_parent();
             return;
@@ -1326,6 +1561,11 @@ impl Overlay {
             self.commit_parent();
             return;
         }
+        // Where the windows are shown now, to move from.
+        let animate = moving && self.mapped && self.opening.is_none() && self.closing.is_none();
+        let from: Vec<Option<layout::Rect>> = (self.windows.iter())
+            .map(|w| (animate && w.rect.w > 0 && w.rect.h > 0).then(|| self.moved_rect(w)))
+            .collect();
 
         // Lay out in a canonical order, not the order the windows were passed
         // in (which may be e.g. most recently used), so the same windows always
@@ -1366,6 +1606,16 @@ impl Overlay {
                 sh.render(&self.g, settings, size, self.scale, &self.qh);
             }
         }
+        for (i, from) in from.into_iter().enumerate() {
+            let Some(from) = from else { continue };
+            if from != rect_f(self.zoomed_rect(&self.windows[i])) {
+                self.windows[i].moving = Some(Move {
+                    from,
+                    start: None,
+                    eased: 0.0,
+                });
+            }
+        }
         for i in 0..self.windows.len() {
             self.place_window(i); // commits the thumbnail, shadow and icon
         }
@@ -1395,11 +1645,21 @@ impl Overlay {
         }
     }
 
-    /// Where `win` is shown: zoomed, and during the opening on its way
-    /// to its place, from where its window is if known (as the card shows
-    /// it), else smaller and pulled toward the center.
+    /// Where `win` is on its way to its zoomed rect after a relayout.
+    fn moved_rect(&self, win: &Window) -> layout::Rect {
+        let to = rect_f(self.zoomed_rect(win));
+        match win.moving {
+            Some(m) => opening::lerp(m.from, to, m.eased),
+            None => to,
+        }
+    }
+
+    /// Where `win` is shown: zoomed, on its way to a new place after a
+    /// relayout, and during the opening on its way to its place, from where
+    /// its window is if known (as the card shows it), else smaller and
+    /// pulled toward the center. Closing backwards, the same way back.
     fn shown_rect(&self, win: &Window) -> IRect {
-        let r = self.zoomed_rect(win);
+        let r = round_edges(self.moved_rect(win));
         if self.slide >= 1.0 {
             return r;
         }
@@ -1433,38 +1693,14 @@ impl Overlay {
 
     /// The icon of a thumbnail shown at `shown`: centered on its bottom edge.
     fn icon_rect(&self, shown: IRect) -> IRect {
-        let s = self.style.icon_size;
-        IRect {
-            x: shown.x + (shown.w - s) / 2,
-            y: shown.y + shown.h - s / 2,
-            w: s,
-            h: s,
-        }
+        self.style.icon_rect(shown)
     }
 
     /// Place window `i`'s thumbnail, shadow and icon where it is shown, and
     /// commit them.
     fn place_window(&mut self, i: usize) {
         let shown = self.shown_rect(&self.windows[i]);
-        let icon_rect = self.icon_rect(shown);
-        // The icon's image reaches past it by its shadow.
-        let pad = self.style.icon_shadow.map_or(0, |s| s.pad());
-        let win = &mut self.windows[i];
-        win.sub.place(shown);
-        win.sub.surface.commit();
-        if let Some(sh) = &win.shadow {
-            sh.place(win.rect, shown);
-        }
-        if let Some(icon) = &mut win.icon {
-            icon.rect = icon_rect;
-            icon.sub.place(IRect {
-                x: icon_rect.x - pad,
-                y: icon_rect.y - pad,
-                w: icon_rect.w + 2 * pad,
-                h: icon_rect.h + 2 * pad,
-            });
-            icon.sub.surface.commit();
-        }
+        place_parts(&mut self.windows[i], shown, &self.style);
         if self.close_on == Some(self.windows[i].id) {
             self.place_close();
         }
@@ -1472,7 +1708,11 @@ impl Overlay {
 
     /// The zoom window `i` heads for.
     fn zoom_target(&self, i: usize) -> f64 {
-        if self.selected == Some(i) {
+        if self.closing.is_some() {
+            1.0 // as the window is
+        } else if self.windows[i].pending_close {
+            PENDING_ZOOM
+        } else if self.selected == Some(i) {
             self.style.zoom
         } else {
             1.0
@@ -1535,9 +1775,9 @@ impl Overlay {
         !done
     }
 
-    /// Advance the opening and start zoom animations toward the current
-    /// targets, advance them to `now` and place the windows that moved,
-    /// then advance the closing fade-out. Until mapped, zooms jump to their
+    /// Advance the opening and closing transitions, start zoom animations
+    /// toward the current targets, advance them, moves and closed windows
+    /// to `now`, and place what moved. Until mapped, zooms jump to their
     /// targets. The parent commit is the caller's.
     fn animate(&mut self, now: Instant) {
         // A frame's time can trail the clock that input (and with it a
@@ -1546,9 +1786,12 @@ impl Overlay {
         self.animated_to = now;
         let opening = self.opening.is_some();
         let mut running = self.animate_opening(now);
+        running |= self.advance_closing(now);
+        let exiting = self.closing.is_some_and(|c| c.reverse);
         let duration = self.style.zoom_duration;
         let can_animate = self.mapped && !duration.is_zero();
-        for i in 0..self.windows.len() {
+        let mut moved = vec![opening || exiting; self.windows.len()];
+        for (i, moved) in moved.iter_mut().enumerate() {
             let target = self.zoom_target(i);
             let win = &mut self.windows[i];
             let before = win.zoom;
@@ -1579,11 +1822,41 @@ impl Overlay {
                     }
                 }
             }
-            if win.zoom != before || opening {
+            if let Some(m) = &mut win.moving {
+                let start = *m.start.get_or_insert(now);
+                let t = progress(now.saturating_duration_since(start), MOVE_DURATION);
+                m.eased = ease_out(t);
+                if t >= 1.0 {
+                    win.moving = None;
+                } else {
+                    running = true;
+                }
+                *moved = true;
+            }
+            *moved |= win.zoom != before;
+        }
+        for l in &mut self.leaving {
+            let start = *l.start.get_or_insert(now);
+            l.t = progress(now.saturating_duration_since(start), LEAVE_DURATION).min(1.0);
+        }
+        self.leaving.retain(|l| l.t < 1.0);
+        running |= !self.leaving.is_empty();
+        // Before placing, whose commits apply it.
+        self.apply_alpha();
+        for (i, moved) in moved.into_iter().enumerate() {
+            if moved {
                 self.place_window(i);
             }
         }
-        running |= self.animate_closing(now);
+        for l in &mut self.leaving {
+            let shown = l.rect();
+            place_parts(&mut l.win, shown, &self.style);
+        }
+        if self.closing.is_some() {
+            for sub in self.all_subs() {
+                sub.surface.commit();
+            }
+        }
         if running && self.mapped && !self.frame_pending {
             let surface = self.layer.wl_surface();
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
@@ -1766,7 +2039,7 @@ impl Overlay {
         win.sub.surface.set_buffer_transform(frame.transform);
         win.sub.attach(&frame.buffer);
         if resized && self.mapped {
-            self.relayout(); // commits every thumbnail
+            self.relayout_with(true); // commits every thumbnail
         } else {
             win.sub.surface.commit();
         }
@@ -2023,9 +2296,24 @@ impl Overlay {
         self.select(next);
     }
 
-    /// Remove a closed window. The selection moves to its successor.
+    /// Remove a closed window: its thumbnail shrinks and fades out, and the
+    /// others move to their new places. The selection moves to its
+    /// successor.
     pub fn remove(&mut self, i: usize) {
-        self.windows.remove(i);
+        let from = self.shown_rect(&self.windows[i]);
+        let mut win = self.windows.remove(i);
+        if self.mapped && self.g.alpha_modifier.is_some() {
+            let (g, qh) = (self.g.clone(), self.qh.clone());
+            for sub in win.subs() {
+                sub.start_fade(&g, 1.0, &qh); // corrected by apply_alpha
+            }
+            self.leaving.push(Leaving {
+                win,
+                from,
+                start: None,
+                t: 0.0,
+            });
+        }
         let n = self.windows.len();
         self.selected = match self.selected {
             _ if n == 0 => None,
@@ -2034,10 +2322,38 @@ impl Overlay {
             other => other,
         };
         if n > 0 {
-            self.relayout(); // moves the close button
+            self.relayout_with(true); // moves the close button, animates
         } else {
             self.sync_close();
+            self.animate(Instant::now());
+            self.commit_parent();
         }
+    }
+
+    /// The close of window `i` was requested: it shrinks and dims until it
+    /// goes (`remove`) or the request times out (`close_timed_out`).
+    /// Returns its ID.
+    pub fn mark_closing(&mut self, i: usize) -> Option<CaptureId> {
+        let (g, qh) = (self.g.clone(), self.qh.clone());
+        let alpha = self.fade * self.close_alpha;
+        let win = self.windows.get_mut(i)?;
+        win.pending_close = true;
+        let id = win.id;
+        for sub in win.subs() {
+            sub.start_fade(&g, alpha, &qh); // corrected by apply_alpha
+        }
+        self.animate(Instant::now());
+        self.commit_parent();
+        Some(id)
+    }
+
+    /// The window `id` didn't close after all (it asked first, or ignored
+    /// the request): it comes back.
+    pub fn close_timed_out(&mut self, id: CaptureId) {
+        let Some(i) = self.index_of(id) else { return };
+        self.windows[i].pending_close = false;
+        self.animate(Instant::now());
+        self.commit_parent();
     }
 
     /// The pointer moved to (`x`, `y`): select the window under it, or
