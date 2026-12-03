@@ -352,6 +352,8 @@ wl-note new --window             # ...a scratch note for the focused window
 wl-note new --title "Call Bob" --color pink --due 17:30
 echo "milk, eggs" | wl-note new --global --title Groceries --text -
 wl-note focus [NOTE]             # Open a note; without one, the first, or close the open one
+wl-note focus --next | --prev    # Open the note after/before the open one, wrapping
+wl-note zoom [NOTE]              # Unfold a note (opening it), or fold it back
 wl-note list                     # All notes but the archived ones
 wl-note list --app firefox --title "GitHub"  # What that window would show
 wl-note list --archived | --all | --scratch | --json

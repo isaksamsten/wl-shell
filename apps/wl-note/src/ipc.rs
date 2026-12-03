@@ -17,9 +17,39 @@ pub enum NoteRequest {
     /// Focus the note named so (see find.rs); None: the first shown, or
     /// tuck the focused one back.
     Focus(Option<String>),
+    /// Open the note after (or before) the open one, in column order.
+    Step(Step),
+    /// Unfold the note named so, opening it, or fold it if it is the
+    /// unfolded one; None: toggle the open note, or the first shown.
+    Zoom(Option<String>),
     Keep(String),
     /// Take a screenshot onto a note.
     Screenshot(Screenshot),
+}
+
+/// Which way `focus --next`/`--prev` steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Next,
+    Prev,
+}
+
+impl Step {
+    /// The note to open from `keys` (the column, in order), stepping from
+    /// `open`, wrapping around. Nothing open (or not among `keys`): the
+    /// first for Next, the last for Prev.
+    pub fn pick<'a>(self, keys: &[&'a str], open: Option<&str>) -> Option<&'a str> {
+        let n = keys.len();
+        let at = open.and_then(|o| keys.iter().position(|k| *k == o));
+        let i = match (self, at) {
+            (_, _) if n == 0 => return None,
+            (Step::Next, Some(i)) => (i + 1) % n,
+            (Step::Prev, Some(i)) => (i + n - 1) % n,
+            (Step::Next, None) => 0,
+            (Step::Prev, None) => n - 1,
+        };
+        Some(keys[i])
+    }
 }
 
 /// Where a screenshot goes.
@@ -72,6 +102,9 @@ impl Request for NoteRequest {
                 out
             }
             NoteRequest::Focus(note) => line("focus", note.as_deref()),
+            NoteRequest::Step(Step::Next) => line("focus-next", None),
+            NoteRequest::Step(Step::Prev) => line("focus-prev", None),
+            NoteRequest::Zoom(note) => line("zoom", note.as_deref()),
             NoteRequest::Keep(note) => line("keep", Some(note)),
             NoteRequest::Screenshot(s) => {
                 let mut out = line("screenshot", s.note.as_deref());
@@ -98,6 +131,10 @@ impl Request for NoteRequest {
             }
             ("focus", None, _) => *self = NoteRequest::Focus(None),
             ("focus", p, _) => *self = NoteRequest::Focus(Some(payload(p, text)?)),
+            ("focus-next", None, _) => *self = NoteRequest::Step(Step::Next),
+            ("focus-prev", None, _) => *self = NoteRequest::Step(Step::Prev),
+            ("zoom", None, _) => *self = NoteRequest::Zoom(None),
+            ("zoom", p, _) => *self = NoteRequest::Zoom(Some(payload(p, text)?)),
             ("keep", p, _) => *self = NoteRequest::Keep(payload(p, text)?),
             ("global", None, NoteRequest::New(n)) => n.global = true,
             ("window", None, NoteRequest::New(n)) => n.window = true,
@@ -135,6 +172,10 @@ mod tests {
             NoteRequest::Keep("window/a.md".into()),
             NoteRequest::Focus(None),
             NoteRequest::Focus(Some("work/release.md".into())),
+            NoteRequest::Step(Step::Next),
+            NoteRequest::Step(Step::Prev),
+            NoteRequest::Zoom(None),
+            NoteRequest::Zoom(Some("work/release.md".into())),
             NoteRequest::Screenshot(Screenshot::default()),
             NoteRequest::Screenshot(Screenshot {
                 note: None,
@@ -153,6 +194,23 @@ mod tests {
         assert!(NoteRequest::decode(b"focus\ntitle x\nend\n").is_err());
         assert!(NoteRequest::decode(b"new\ncolor\nend\n").is_err());
         assert!(NoteRequest::decode(b"hide x\nend\n").is_err());
+        assert!(NoteRequest::decode(b"focus-next x\nend\n").is_err());
         assert!(NoteRequest::decode(b"screenshot\ncolor pink\nend\n").is_err());
+    }
+
+    #[test]
+    fn step_wraps() {
+        let keys = ["a", "b", "c"];
+        assert_eq!(Step::Next.pick(&keys, None), Some("a"));
+        assert_eq!(Step::Prev.pick(&keys, None), Some("c"));
+        assert_eq!(Step::Next.pick(&keys, Some("a")), Some("b"));
+        assert_eq!(Step::Next.pick(&keys, Some("c")), Some("a"));
+        assert_eq!(Step::Prev.pick(&keys, Some("a")), Some("c"));
+        assert_eq!(Step::Prev.pick(&keys, Some("b")), Some("a"));
+        // An open note not in the column: start from the end.
+        assert_eq!(Step::Next.pick(&keys, Some("x")), Some("a"));
+        assert_eq!(Step::Prev.pick(&keys, Some("x")), Some("c"));
+        assert_eq!(Step::Next.pick(&["a"], Some("a")), Some("a"));
+        assert_eq!(Step::Next.pick(&[], None), None);
     }
 }

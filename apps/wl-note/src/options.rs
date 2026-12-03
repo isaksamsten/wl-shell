@@ -83,7 +83,22 @@ pub enum Cmd {
     },
     /// Open a note by path, file name, or title, unarchiving it if needed.
     /// With no note specified, close the open note or open the first visible one.
+    /// With --next or --prev, open the note after or before the open one in
+    /// column order, wrapping around.
     Focus {
+        #[arg(value_name = "NOTE", conflicts_with_all = ["next", "prev"])]
+        note: Option<String>,
+        /// Open the next note in the column (the first if none is open)
+        #[arg(long, conflicts_with = "prev")]
+        next: bool,
+        /// Open the previous note in the column (the last if none is open)
+        #[arg(long)]
+        prev: bool,
+    },
+    /// Unfold a note to its zoomed size, opening it if needed, or fold it
+    /// back if it is the unfolded one. With no note specified, toggle the
+    /// open note, or open the first visible one unfolded.
+    Zoom {
         #[arg(value_name = "NOTE")]
         note: Option<String>,
     },
@@ -202,15 +217,42 @@ mod tests {
             })
         );
         let o = parse(&["focus"]).unwrap();
-        assert_eq!(o.command, Some(Cmd::Focus { note: None }));
+        assert_eq!(
+            o.command,
+            Some(Cmd::Focus {
+                note: None,
+                next: false,
+                prev: false
+            })
+        );
         let o = parse(&["focus", "work/release.md"]).unwrap();
         assert_eq!(
             o.command,
             Some(Cmd::Focus {
-                note: Some("work/release.md".into())
+                note: Some("work/release.md".into()),
+                next: false,
+                prev: false
             })
         );
         assert!(parse(&["focus", "a", "b"]).is_err());
+        assert!(matches!(
+            parse(&["focus", "--next"]).unwrap().command,
+            Some(Cmd::Focus {
+                note: None,
+                next: true,
+                prev: false
+            })
+        ));
+        assert!(matches!(
+            parse(&["focus", "--prev"]).unwrap().command,
+            Some(Cmd::Focus {
+                note: None,
+                next: false,
+                prev: true
+            })
+        ));
+        assert!(parse(&["focus", "--next", "--prev"]).is_err());
+        assert!(parse(&["focus", "--next", "groceries"]).is_err());
     }
 
     #[test]
@@ -271,6 +313,21 @@ mod tests {
         assert_eq!(o.command, Some(Cmd::Outputs));
         assert!(o.config.is_some());
         assert!(parse(&["outputs", "--output", "DP-1"]).is_err());
+    }
+
+    #[test]
+    fn zoom_command() {
+        assert_eq!(
+            parse(&["zoom"]).unwrap().command,
+            Some(Cmd::Zoom { note: None })
+        );
+        assert_eq!(
+            parse(&["zoom", "groceries"]).unwrap().command,
+            Some(Cmd::Zoom {
+                note: Some("groceries".into())
+            })
+        );
+        assert!(parse(&["zoom", "a", "b"]).is_err());
     }
 
     #[test]

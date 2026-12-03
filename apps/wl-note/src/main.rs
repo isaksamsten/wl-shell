@@ -114,9 +114,16 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
             });
             return wl_shell_daemon::client_to(&req, MISSING);
         }
-        Cmd::Focus { note } => {
-            let req = NoteRequest::Focus(note.clone());
+        Cmd::Focus { note, next, prev } => {
+            let req = match (next, prev) {
+                (true, _) => NoteRequest::Step(ipc::Step::Next),
+                (_, true) => NoteRequest::Step(ipc::Step::Prev),
+                _ => NoteRequest::Focus(note.clone()),
+            };
             return wl_shell_daemon::client_to(&req, MISSING);
+        }
+        Cmd::Zoom { note } => {
+            return wl_shell_daemon::client_to(&NoteRequest::Zoom(note.clone()), MISSING);
         }
         Cmd::Keep { note } => {
             return wl_shell_daemon::client_to(&NoteRequest::Keep(note.clone()), MISSING);
@@ -189,6 +196,7 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
     let result = match cmd {
         Cmd::New { .. }
         | Cmd::Focus { .. }
+        | Cmd::Zoom { .. }
         | Cmd::Keep { .. }
         | Cmd::Screenshot { .. }
         | Cmd::Path

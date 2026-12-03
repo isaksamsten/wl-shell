@@ -2992,6 +2992,8 @@ impl WlNote {
                 NoteRequest::Nothing => Err("nothing asked".into()),
                 NoteRequest::New(new) => self.new_note(core, new),
                 NoteRequest::Focus(note) => self.focus_request(core, note.as_deref()),
+                NoteRequest::Step(step) => self.step_request(core, step),
+                NoteRequest::Zoom(note) => self.zoom_request(core, note.as_deref()),
                 NoteRequest::Screenshot(s) => self.screenshot_request(core, s),
                 NoteRequest::Keep(query) => (|| {
                     self.scan_scratch();
@@ -3023,24 +3025,7 @@ impl WlNote {
             return Err("No display enabled for notes. See `wl-note outputs`.".into());
         };
         let key = match note {
-            Some(q) => {
-                // `show --focus` changed the state just now, maybe before
-                // its inotify event arrives.
-                self.state_touched = true;
-                self.reload_state();
-                self.notes_touched = true;
-                self.rescan(core);
-                let notes: Vec<(&Path, Option<&str>)> = self
-                    .index
-                    .iter()
-                    .map(|(p, e)| (p, e.note.title()))
-                    .collect();
-                let found = find::find(self.index.dir(), &notes, q)?.to_path_buf();
-                if self.state.hidden.remove(&found) {
-                    self.save_state(false, true);
-                }
-                found.to_string_lossy().into_owned()
-            }
+            Some(q) => self.find_to_open(core, q)?,
             // Toggles.
             None if self.columns.iter().any(|c| c.open_key().is_some()) => {
                 for i in 0..self.columns.len() {
@@ -3061,6 +3046,88 @@ impl WlNote {
             },
         };
         self.focus_note(core, &key);
+        Ok(())
+    }
+
+    /// The note `q` names (see find.rs), unarchived if it was archived:
+    /// for `focus` and `zoom`.
+    fn find_to_open(&mut self, core: &mut Core<Self>, q: &str) -> Result<String, String> {
+        // `show --focus` changed the state just now, maybe before its
+        // inotify event arrives.
+        self.state_touched = true;
+        self.reload_state();
+        self.notes_touched = true;
+        self.rescan(core);
+        let notes: Vec<(&Path, Option<&str>)> = self
+            .index
+            .iter()
+            .map(|(p, e)| (p, e.note.title()))
+            .collect();
+        let found = find::find(self.index.dir(), &notes, q)?.to_path_buf();
+        if self.state.hidden.remove(&found) {
+            self.save_state(false, true);
+        }
+        Ok(found.to_string_lossy().into_owned())
+    }
+
+    /// `wl-note zoom [note]`: unfold the note, opening it first, or fold
+    /// it if it is the unfolded one. Without a note: the open one, else
+    /// the first shown.
+    fn zoom_request(&mut self, core: &mut Core<Self>, note: Option<&str>) -> Result<(), String> {
+        let Some(main) = self.main_column() else {
+            return Err("No display enabled for notes. See `wl-note outputs`.".into());
+        };
+        let open =
+            (0..self.columns.len()).find_map(|i| Some((i, self.columns[i].open_key()?.to_owned())));
+        let key = match (note, &open) {
+            (Some(q), _) => self.find_to_open(core, q)?,
+            (None, Some((_, key))) => key.clone(),
+            (None, None) => match self.columns[main].keys().next() {
+                Some(k) => k.to_string(),
+                None => return Err("no notes shown".into()),
+            },
+        };
+        let i = match open {
+            Some((i, k)) if k == key => i,
+            _ => {
+                self.focus_note(core, &key);
+                main
+            }
+        };
+        let Some(column) = self.columns.get_mut(i) else {
+            return Ok(());
+        };
+        if column.open_key() != Some(key.as_str()) {
+            return Err("resolve the open note's unsaved changes before switching".into());
+        }
+        column.toggle_zoom();
+        Ok(())
+    }
+
+    /// `wl-note focus --next`/`--prev`: open the note after (before) the
+    /// open one in its column, else the first (last) in the main column.
+    fn step_request(&mut self, core: &mut Core<Self>, step: ipc::Step) -> Result<(), String> {
+        let Some(main) = self.main_column() else {
+            return Err("No display enabled for notes. See `wl-note outputs`.".into());
+        };
+        let i = (0..self.columns.len())
+            .find(|&i| self.columns[i].open_key().is_some())
+            .unwrap_or(main);
+        let column = &self.columns[i];
+        let keys: Vec<&str> = column.keys().collect();
+        let open = column.open_key();
+        let Some(key) = step.pick(&keys, open).map(str::to_owned) else {
+            return Err("no notes shown".into());
+        };
+        if open == Some(key.as_str()) {
+            return Ok(());
+        }
+        self.open_in(core, i, &key);
+        self.show_notes();
+        self.dirty = false;
+        if self.columns[i].open_key() != Some(key.as_str()) {
+            return Err("resolve the open note's unsaved changes before switching".into());
+        }
         Ok(())
     }
 
