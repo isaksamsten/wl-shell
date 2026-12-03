@@ -186,7 +186,7 @@ const PAPER_FADE: f64 = 0.5;
 /// Icons for files whose own aren't known (yet).
 const FILE_ICONS: [&str; 3] = ["text-x-generic", "application-x-generic", "unknown"];
 /// What the archive icon says it does.
-const ARCHIVE_LABEL: &str = "Hide note";
+const ARCHIVE_LABEL: &str = "Archive note";
 /// What disabled note controls say when the note's settings are invalid.
 const INVALID_SETTINGS_LABEL: &str = "Fix the note’s settings to use this control";
 /// A file without a preview on the shelf: its type icon, this large.

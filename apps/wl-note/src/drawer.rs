@@ -52,7 +52,7 @@ impl Kind {
     /// What the margin says (before it is uppercased).
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hidden => "Hidden notes",
+            Self::Hidden => "Archive",
             Self::Due => "Due notes",
             Self::Templates => "Templates",
         }
@@ -62,8 +62,8 @@ impl Kind {
     /// scope.
     pub fn empty(self, elsewhere: bool) -> &'static str {
         match (self, elsewhere) {
-            (Self::Hidden, false) => "No hidden notes",
-            (Self::Hidden, true) => "No hidden notes here · Tab for all",
+            (Self::Hidden, false) => "No archived notes",
+            (Self::Hidden, true) => "No archived notes here · Tab for all",
             (Self::Due, false) => "No notes with a due time",
             (Self::Due, true) => "No due notes here · Tab for all",
             (Self::Templates, _) => "No templates found",

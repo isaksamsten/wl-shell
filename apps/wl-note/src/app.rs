@@ -521,7 +521,7 @@ impl WlNote {
     fn open_state(&mut self, core: &Core<Self>) {
         let Some(dir) = state::dir() else {
             return warn!(
-                "neither XDG_STATE_HOME nor HOME is set: the order and hidden notes aren't kept"
+                "neither XDG_STATE_HOME nor HOME is set: the order and archive aren't kept"
             );
         };
         if let Err(e) = std::fs::create_dir_all(&dir) {

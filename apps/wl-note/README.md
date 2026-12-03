@@ -88,13 +88,13 @@ version. If the file was removed, choose **Discard draft** or **Restore note**.
 
 An open note has a row of icons along its bottom:
 
-| Icon        | Does                                                                     |
-| ----------- | ------------------------------------------------------------------------ |
-| Camera      | Capture part or all of a display and add it to the note                 |
-| Clock       | Set when it's due: in an hour, tonight, tomorrow, next Monday, or clear  |
-| Color dot   | Pick another paper color                                                 |
-| Trash       | Move it to the Trash; click twice to confirm                             |
-| Hide note   | Hide it without deleting the file (see [Hiding](#hiding-and-undo))      |
+| Icon        | Does                                                                             |
+| ----------- | -------------------------------------------------------------------------------- |
+| Camera      | Capture part or all of a display and add it to the note                          |
+| Clock       | Set when it's due: in an hour, tonight, tomorrow, next Monday, or clear          |
+| Color dot   | Pick another paper color                                                         |
+| Trash       | Move it to the Trash; click twice to confirm                                     |
+| Archive     | Archive it without deleting the file (see [Archive](#archive-and-undo))          |
 | Pin / unpin | Attach it to the focused app (Shift+click: match its window title), or detach it |
 
 ### Making notes
@@ -104,16 +104,16 @@ An open note has a row of icons along its bottom:
 - **Rest on `+`** and a row of buttons slides out beside it, showing only the
   ones that have something to do:
 
-  | Button       | Does                                                   |
-  | ------------ | ------------------------------------------------------ |
-  | Undo         | Undo the last hide or move to Trash                    |
-  | Window       | A scratch note for the focused window                  |
-  | Global       | A note shown everywhere                                |
-  | Paste        | A note from the clipboard: text, a URL, or copied files |
-  | Screenshot   | A new note with a screenshot                           |
-  | Templates    | A note from a template                                 |
-  | Hidden notes | Find and bring back hidden notes                       |
-  | Due notes    | Notes with a due time, overdue ones first              |
+  | Button     | Does                                                    |
+  | ---------- | ------------------------------------------------------- |
+  | Undo       | Undo the last archive or move to Trash                  |
+  | Window     | A scratch note for the focused window                   |
+  | Global     | A note shown everywhere                                 |
+  | Paste      | A note from the clipboard: text, a URL, or copied files |
+  | Screenshot | A new note with a screenshot                            |
+  | Templates  | A note from a template                                  |
+  | Archive    | Find and bring back archived notes                      |
+  | Due notes  | Notes with a due time, overdue ones first               |
 
 - **`wl-note new`** from a key binding (see [The CLI](#the-cli)).
 - **Drop files** on the column's empty space or on `+`.
@@ -152,14 +152,14 @@ choose a result, Tab or Enter to insert it, or Escape to close just the list.
 
 ### Linking notes
 
-Type `[[` in the editor to list other notes, including hidden ones but not
+Type `[[` in the editor to list other notes, including archived ones but not
 templates or the note you're editing. The most recently changed notes come
 first until you type a query, which searches titles and text, favoring titles.
 The same completion keys apply. The list doesn't open in code or frontmatter.
 
 Accepting a result inserts an ordinary relative Markdown link, such as
 `[Release](release.md)`, not a wikilink. Clicking a link to a note in
-`notes-dir` opens it in the column and unhides it if necessary. Other links
+`notes-dir` opens it in the column and unarchives it if necessary. Other links
 still open with `files.open-command`.
 
 ### Scratch notes
@@ -171,23 +171,23 @@ its scratch notes go to the Trash (empty ones are deleted). On a scratch
 note, the pin icon is **Keep**: it turns the note into an ordinary note for
 the app. You can also drag it into the app or global group.
 
-### Hiding and undo
+### Archive and undo
 
-**Hide note** keeps the file on disk but takes the note out of the column.
-To bring it back, open **Hidden notes** beside `+`. Type to search, then
-press Enter to show the selected note (or Ctrl+Enter to bring back several).
-Press Tab to switch between **Here** and **All**.
+**Archive note** keeps the file on disk but takes the note out of the column.
+To bring it back, open the **Archive** beside `+`. Type to search, then
+press Enter to bring back the selected note (or Ctrl+Enter to bring back
+several). Press Tab to switch between **Here** and **All**.
 
-Right after you hide or trash a note, an **Undo** button shows beside `+` for
-five seconds. Trashing only really happens once that time is over.
+Right after you archive or trash a note, an **Undo** button shows beside `+`
+for five seconds. Trashing only really happens once that time is over.
 
 ### Reminders
 
 Give a note a due time with its clock icon or `wl-note due`. Once it passes,
 the note's marker and margin turn red and pulse once, so the note becomes a
-reminder. This works across suspend. Clear the due time, hide the note or
+reminder. This works across suspend. Clear the due time, archive the note or
 trash it when you're done. Open **Due notes** beside `+` and switch to **All**
-to see every note with a due time, including hidden ones.
+to see every note with a due time, including archived ones.
 
 ### Templates
 
@@ -252,7 +252,7 @@ everywhere.
 | `match` | Finer matching on the app ID and the window title (see below)                        |
 | `color` | `yellow`, `orange`, `pink`, `purple`, `blue`, `green`, `gray`, `white`, or `#rrggbb` |
 | `due`   | A date (`2026-11-20`) or local datetime (`2026-11-20T09:00`)                         |
-| `files` | Stashed file paths, absolute or relative to the note's folder; newest last          |
+| `files` | Stashed file paths, absolute or relative to the note's folder; newest last           |
 
 To match a window's title, for example a terminal in a project or a browser
 tab, add `[[match]]` tables. Both `app` and `title` are globs; given both,
@@ -340,7 +340,7 @@ monitors yourself.
 
 ## The CLI
 
-`new`, `focus`, `keep` and `show --focus` talk to the running wl-note. The
+`new`, `focus`, `keep` and `unarchive --focus` talk to the running wl-note. The
 other commands work on the files directly, and the running wl-note picks up
 their changes.
 
@@ -352,14 +352,14 @@ wl-note new --window             # ...a scratch note for the focused window
 wl-note new --title "Call Bob" --color pink --due 17:30
 echo "milk, eggs" | wl-note new --global --title Groceries --text -
 wl-note focus [NOTE]             # Open a note; without one, the first, or close the open one
-wl-note list                     # All notes but the hidden ones
+wl-note list                     # All notes but the archived ones
 wl-note list --app firefox --title "GitHub"  # What that window would show
-wl-note list --hidden | --all | --scratch | --json
-wl-note hide NOTE                # Hide a note
-wl-note show [--focus] NOTE      # Show it again (and open it)
+wl-note list --archived | --all | --scratch | --json
+wl-note archive NOTE             # Archive a note
+wl-note unarchive [--focus] NOTE # Bring it back (and open it)
 wl-note due NOTE WHEN|none       # Set or clear when it's due
 wl-note keep NOTE                # Keep a scratch note as an app note
-wl-note prune                    # Drop stale entries from the order and hidden files
+wl-note prune                    # Drop stale entries from the order and archive
 wl-note path                     # Print the notes folder
 wl-note outputs                  # List monitors and what the config makes of them
 ```
@@ -418,8 +418,8 @@ evening = "18:00"                  # "Tonight"
 everywhere = false                 # Also show overdue notes in every app
 
 [row]
-buttons = ["undo", "window", "global", "paste", "screenshot", "templates", "hidden", "due"]
-undo-time = 5000                   # 0 disables hide/trash undo for notes
+buttons = ["undo", "window", "global", "paste", "screenshot", "templates", "archive", "due"]
+undo-time = 5000                   # 0 disables archive/trash undo for notes
 ```
 
 The `[appearance]` table sets the paper and text color of each preset

@@ -737,9 +737,12 @@ mod tests {
         let defaults = parse("").unwrap();
         assert!(defaults.row.buttons.contains(&Button::Hidden));
         assert_eq!(defaults.theme().drawer, 0xd4b483ff);
-        let c = parse("[row]\nbuttons = ['hidden', 'undo']\n\n[appearance]\ndrawer = '#102030'")
+        let c = parse("[row]\nbuttons = ['archive', 'undo']\n\n[appearance]\ndrawer = '#102030'")
             .unwrap();
         assert_eq!(c.row.buttons, [Button::Hidden, Button::Undo]);
+        // The old name still works.
+        let old = parse("[row]\nbuttons = ['hidden']").unwrap();
+        assert_eq!(old.row.buttons, [Button::Hidden]);
         assert_eq!(c.appearance.light.drawer, 0x102030ff);
         // Dimmed in dark mode, like paper.
         let mut c = parse("[appearance.dark]\ndrawer = '#804020'\ndark-dim = 0.5").unwrap();

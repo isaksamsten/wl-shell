@@ -1,13 +1,13 @@
 //! `wl-note list`: the notes, as text or JSON. Pure, unit tested.
 //!
 //! Text is one note per line: its path (relative to the notes directory),
-//! its title, and where it shows (`hidden` too, if it is, and `overdue` if
+//! its title, and where it shows (`archived` too, if it is, and `overdue` if
 //! its `due` has passed), tab-separated:
 //!
 //! ```text
 //! work/release.md<TAB>Release checklist<TAB>firefox, foot "*wl-shell*"
 //! groceries.md<TAB>Groceries<TAB>everywhere
-//! old.md<TAB>Old<TAB>everywhere, hidden, overdue
+//! old.md<TAB>Old<TAB>everywhere, archived, overdue
 //! ```
 
 use std::path::Path;
@@ -76,7 +76,7 @@ pub fn text(notes: &[Listed], now: i64) -> String {
         let name = name(path);
         let mut shows = shows(note);
         if *hidden {
-            shows.push_str(", hidden");
+            shows.push_str(", archived");
         }
         if overdue(note, now) {
             shows.push_str(", overdue");
@@ -107,7 +107,7 @@ pub fn shows(note: &Note) -> String {
 }
 
 /// A JSON array of objects: `path`, `title`, `color` (null: the
-/// default), `global`, `hidden`, `due` (a date or local datetime, null
+/// default), `global`, `archived`, `due` (a date or local datetime, null
 /// without one), `overdue`, `match` (`app` and `title`, null if not
 /// given), `tags`, `error` and `warnings`.
 pub fn json(notes: &[Listed], now: i64) -> String {
@@ -132,7 +132,7 @@ pub fn json(notes: &[Listed], now: i64) -> String {
         };
         let list = |items: Vec<String>| format!("[{}]", items.join(","));
         out.push_str(&format!(
-            "\n  {{\"path\":{},\"title\":{},\"color\":{},\"global\":{},\"hidden\":{},\"due\":{},\"overdue\":{},\"match\":{},\"tags\":{},\"error\":{},\"warnings\":{}}}",
+            "\n  {{\"path\":{},\"title\":{},\"color\":{},\"global\":{},\"archived\":{},\"due\":{},\"overdue\":{},\"match\":{},\"tags\":{},\"error\":{},\"warnings\":{}}}",
             string(&path.to_string_lossy()),
             string(note.title_or(&name)),
             color,
@@ -199,8 +199,8 @@ mod tests {
         assert_eq!(
             text(&notes, due::now()),
             "work/release.md\tRelease\tfirefox, foot \"*wl-shell*\", \"*Jira*\"\n\
-             groceries.md\tgroceries\teverywhere, hidden\n\
-             old.md\tOld\teverywhere, hidden, overdue\n\
+             groceries.md\tgroceries\teverywhere, archived\n\
+             old.md\tOld\teverywhere, archived, overdue\n\
              far.md\tFar\teverywhere\n"
         );
     }
@@ -215,8 +215,8 @@ mod tests {
             (Path::new("b.md"), &b, true),
         ];
         let out = json(&notes, due::now());
-        assert!(out.starts_with("[\n  {\"path\":\"a.md\",\"title\":\"Say \\\"hi\\\"\",\"color\":\"#0a0b0c\",\"global\":false,\"hidden\":false,\"due\":null,\"overdue\":false,\"match\":[{\"app\":\"ff\",\"title\":null}],\"tags\":[\"t\"],\"error\":null,\"warnings\":[]},\n"), "{out}");
-        assert!(out.contains("{\"path\":\"b.md\",\"title\":\"b\",\"color\":null,\"global\":true,\"hidden\":true,\"due\":null,\"overdue\":false,\"match\":[],\"tags\":[],\"error\":\"frontmatter, line 2: "), "{out}");
+        assert!(out.starts_with("[\n  {\"path\":\"a.md\",\"title\":\"Say \\\"hi\\\"\",\"color\":\"#0a0b0c\",\"global\":false,\"archived\":false,\"due\":null,\"overdue\":false,\"match\":[{\"app\":\"ff\",\"title\":null}],\"tags\":[\"t\"],\"error\":null,\"warnings\":[]},\n"), "{out}");
+        assert!(out.contains("{\"path\":\"b.md\",\"title\":\"b\",\"color\":null,\"global\":true,\"archived\":true,\"due\":null,\"overdue\":false,\"match\":[],\"tags\":[],\"error\":\"frontmatter, line 2: "), "{out}");
         assert!(out.ends_with("}\n]\n"));
         assert_eq!(json(&[], 0), "[]\n");
         assert_eq!(string("a\u{1}\n"), "\"a\\u0001\\n\"");

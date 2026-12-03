@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 /// Sticky notes at the edge of your screen. App notes follow the focused window.
 ///
 /// Start wl-note with your Wayland compositor. The `new`, `keep`, `focus`,
-/// `screenshot`, and `show --focus` commands need wl-note to be running.
+/// `screenshot`, and `unarchive --focus` commands need wl-note to be running.
 #[derive(Parser, Debug)]
 #[command(version)]
 pub struct Options {
@@ -29,10 +29,10 @@ pub enum Cmd {
         /// The window's title
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
-        /// List only hidden notes
-        #[arg(long, conflicts_with = "all")]
+        /// List only archived notes
+        #[arg(long = "archived", alias = "hidden", conflicts_with = "all")]
         hidden: bool,
-        /// Include hidden notes
+        /// Include archived notes
         #[arg(long)]
         all: bool,
         /// Print a JSON array
@@ -81,7 +81,7 @@ pub enum Cmd {
         #[arg(value_name = "NOTE")]
         note: String,
     },
-    /// Open a note by path, file name, or title, unhiding it if needed.
+    /// Open a note by path, file name, or title, unarchiving it if needed.
     /// With no note specified, close the open note or open the first visible one.
     Focus {
         #[arg(value_name = "NOTE")]
@@ -96,20 +96,22 @@ pub enum Cmd {
         #[arg(long)]
         new: bool,
     },
-    /// Hide a note without deleting its file
+    /// Archive a note: take it out of the column without deleting its file
+    #[command(name = "archive", alias = "hide")]
     Hide {
         #[arg(value_name = "NOTE")]
         note: String,
     },
-    /// Show a hidden note again
+    /// Bring an archived note back to the column
+    #[command(name = "unarchive", alias = "show")]
     Show {
-        /// Open the note after unhiding it
+        /// Open the note after unarchiving it
         #[arg(long)]
         focus: bool,
         #[arg(value_name = "NOTE")]
         note: String,
     },
-    /// Remove missing notes from the saved order and hidden notes lists
+    /// Remove missing notes from the saved order and archive lists
     Prune,
     /// List connected displays, their config names, and where notes will appear
     Outputs,
@@ -176,7 +178,11 @@ mod tests {
                 json: true
             })
         );
-        assert!(parse(&["list", "--hidden", "--all"]).is_err());
+        assert!(parse(&["list", "--archived", "--all"]).is_err());
+        assert!(matches!(
+            parse(&["list", "--hidden"]).unwrap().command,
+            Some(Cmd::List { hidden: true, .. })
+        ));
         assert_eq!(parse(&["path"]).unwrap().command, Some(Cmd::Path));
         assert!(parse(&["path", "x"]).is_err());
     }
@@ -233,21 +239,27 @@ mod tests {
 
     #[test]
     fn hide_show_prune() {
-        let o = parse(&["hide", "groceries"]).unwrap();
+        let o = parse(&["archive", "groceries"]).unwrap();
         assert_eq!(
             o.command,
             Some(Cmd::Hide {
                 note: "groceries".into()
             })
         );
-        assert!(parse(&["hide"]).is_err());
-        let o = parse(&["show", "--focus", "groceries"]).unwrap();
+        assert!(parse(&["archive"]).is_err());
+        // The old names still work.
+        assert_eq!(parse(&["hide", "groceries"]).unwrap().command, o.command);
+        let o = parse(&["unarchive", "--focus", "groceries"]).unwrap();
         assert_eq!(
             o.command,
             Some(Cmd::Show {
                 focus: true,
                 note: "groceries".into()
             })
+        );
+        assert_eq!(
+            parse(&["show", "--focus", "groceries"]).unwrap().command,
+            o.command
         );
         assert_eq!(parse(&["prune"]).unwrap().command, Some(Cmd::Prune));
     }

@@ -53,8 +53,8 @@ evening = "18:00"                  # Tonight's time
 everywhere = false                 # Also show overdue notes in the global group, everywhere
 
 [row]
-buttons = ["undo", "window", "global", "paste", "screenshot", "templates", "hidden", "due"] # Nearest + first; omit unwanted buttons
-undo-time = 5000                   # Note hide/trash undo; 0 disables it. Stash undo is always 5 seconds.
+buttons = ["undo", "window", "global", "paste", "screenshot", "templates", "archive", "due"] # Nearest + first; omit unwanted buttons
+undo-time = 5000                   # Note archive/trash undo; 0 disables it. Stash undo is always 5 seconds.
 # Paste without keyboard focus needs compositor support for ext-data-control.
 
 [integration]
@@ -88,7 +88,7 @@ shadow-softness = 8
 shadow-offset = [2, 3]             # [away from the edge, down]
 group-backdrop = "#00000026"       # Behind each group of markers; alpha 0 hides
 overdue = "#d64541"                # Marker and margin of an overdue note
-drawer = "#d4b483"                 # Paper of the Hidden drawer
+drawer = "#d4b483"                 # Paper of the Archive drawer
 # shelf = "#d4b483"                # Example: shelf boards use the drawer color unless overridden
 
 # Override appearance keys for a particular color scheme:

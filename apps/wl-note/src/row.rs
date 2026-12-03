@@ -16,6 +16,8 @@ pub enum Button {
     Paste,
     Screenshot,
     Templates,
+    /// Called the archive, for the user; `hidden` is the old name.
+    #[serde(rename = "archive", alias = "hidden")]
     Hidden,
     Due,
 }
@@ -90,7 +92,7 @@ pub fn count(button: Button, state: Available) -> Option<String> {
 pub fn label(button: Button, state: Available) -> String {
     match button {
         Button::Undo => match state.undo {
-            Some(Removed::Hide) => "Undo hide".into(),
+            Some(Removed::Hide) => "Undo archive".into(),
             Some(Removed::Trash) => "Undo move to Trash".into(),
             None => "Undo".into(),
         },
@@ -100,9 +102,9 @@ pub fn label(button: Button, state: Available) -> String {
         Button::Screenshot => "New note with a screenshot".into(),
         Button::Templates => "Choose a note template".into(),
         Button::Hidden => match (state.hidden_here, state.hidden_all) {
-            (0, all) => format!("Hidden notes (none here, {all} elsewhere)"),
-            (here, all) if here == all => format!("Hidden notes ({here})"),
-            (here, all) => format!("Hidden notes ({here} here, {all} total)"),
+            (0, all) => format!("Archive (none here, {all} elsewhere)"),
+            (here, all) if here == all => format!("Archive ({here})"),
+            (here, all) => format!("Archive ({here} here, {all} total)"),
         },
         Button::Due => match (state.due_overdue, state.due_all) {
             (0, all) => format!("Due notes ({all} upcoming)"),
@@ -286,7 +288,7 @@ mod tests {
         assert_eq!(buttons(&order, some, Mode::Rest), [Hidden]);
         // Hidden elsewhere only: still there, with no count.
         assert_eq!(count(Hidden, some), None);
-        assert_eq!(label(Hidden, some), "Hidden notes (none here, 2 elsewhere)");
+        assert_eq!(label(Hidden, some), "Archive (none here, 2 elsewhere)");
     }
 
     #[test]
@@ -300,12 +302,12 @@ mod tests {
         assert_eq!(count(Hidden, with(9)).as_deref(), Some("9"));
         assert_eq!(count(Hidden, with(10)).as_deref(), Some("9+"));
         assert_eq!(count(Hidden, with(300)).as_deref(), Some("9+"));
-        assert_eq!(label(Hidden, with(12)), "Hidden notes (12)");
+        assert_eq!(label(Hidden, with(12)), "Archive (12)");
         let split = Available {
             hidden_all: 15,
             ..with(12)
         };
-        assert_eq!(label(Hidden, split), "Hidden notes (12 here, 15 total)");
+        assert_eq!(label(Hidden, split), "Archive (12 here, 15 total)");
         // Other buttons never carry it.
         assert_eq!(count(Paste, with(3)), None);
         assert_eq!(label(Paste, with(3)), "New note from clipboard");
@@ -317,7 +319,7 @@ mod tests {
             undo,
             ..Available::default()
         };
-        assert_eq!(label(Undo, with(Some(Removed::Hide))), "Undo hide");
+        assert_eq!(label(Undo, with(Some(Removed::Hide))), "Undo archive");
         assert_eq!(
             label(Undo, with(Some(Removed::Trash))),
             "Undo move to Trash"

@@ -179,7 +179,7 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
         warn!("{e}");
     }
     let Some(state_dir) = state::dir() else {
-        warn!("neither XDG_STATE_HOME nor HOME is set: no order or hidden notes");
+        warn!("neither XDG_STATE_HOME nor HOME is set: no order or archive");
         return ExitCode::FAILURE;
     };
     let (mut state, errors) = State::load(&state_dir);
@@ -237,7 +237,7 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
         }
         Cmd::Hide { note } => find_note(&index, note).and_then(|path| {
             if !state.hidden.push(&path) {
-                println!("{} is hidden already", path.display());
+                println!("{} is archived already", path.display());
                 return Ok(());
             }
             save(state.save_hidden(&state_dir), &state_dir)
@@ -245,7 +245,7 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
         Cmd::Show { focus, note } => find_note(&index, note).and_then(|path| {
             match state.hidden.remove(&path) {
                 true => save(state.save_hidden(&state_dir), &state_dir)?,
-                false if !*focus => println!("{} isn't hidden", path.display()),
+                false if !*focus => println!("{} isn't archived", path.display()),
                 false => {}
             }
             if *focus {
@@ -266,7 +266,7 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
             if hidden > 0 {
                 result = result.and(save(state.save_hidden(&state_dir), &state_dir));
             }
-            println!("dropped {order} lines from the order and {hidden} from the hidden notes");
+            println!("dropped {order} lines from the order and {hidden} from the archive");
             result
         }
     };
