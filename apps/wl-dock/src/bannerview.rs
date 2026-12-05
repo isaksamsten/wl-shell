@@ -17,12 +17,15 @@
 //! springs back.
 //!
 //! What the stack shows comes from banners.rs (`sync`); a timeout pauses
-//! while the pointer is on its card (the owner asks `hovered`).
+//! while the pointer is on its card (the owner asks `hovered`). A card
+//! that times out may show a countdown: a thin bar along its bottom that
+//! shrinks from both ends toward the middle as its time runs, and stops
+//! while it is paused.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
 use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind};
@@ -38,14 +41,14 @@ use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::{Core, FrameClock, Shell};
 use wl_shell_lua::channel::{PopupEvent, Swipe};
 use wl_shell_render::shadow;
-use wl_shell_render::ui::{self, Kind};
+use wl_shell_render::ui::{self, Kind, ThemeColor};
 use wl_shell_render::worker::Assets;
 use wl_shell_ui::cache::{self, Cache};
 use wl_shell_ui::shapes::{self, ShapeKey};
 use wl_shell_ui::{IRect, Rect, Spring, Sub};
 
 use crate::app::WlDock;
-use crate::banners::BannerId;
+use crate::banners::{BannerId, Timer};
 use crate::config::Position;
 use crate::treeview::{self, TreeStyle, TreeView};
 use crate::view::DockPlace;
@@ -64,6 +67,10 @@ const SWIPE: f64 = 0.33;
 const DRAG: f64 = 6.0;
 /// The `×`'s inset from the card's corner.
 const CLOSE_INSET: f64 = 6.0;
+/// The countdown bar's thickness, and its distance from the card's
+/// bottom.
+const BAR_H: f64 = 2.0;
+const BAR_INSET: f64 = 5.0;
 
 /// How the banners look, from the dock's style and `[banners]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +84,9 @@ pub struct BannerStyle {
     /// The springs', ms.
     pub response: f64,
 }
+
+/// A banner to show: its tree, and its time if it counts down.
+pub type Shown = (BannerId, Arc<ui::Node>, Option<Timer>);
 
 /// What happened on the banners, for the plugins.
 #[derive(Debug, PartialEq)]
@@ -92,6 +102,9 @@ struct Card {
     id: BannerId,
     tree: TreeView,
     bg: [Sub; 9],
+    /// The countdown, and its time (None: it shows none).
+    bar: Sub,
+    timer: Option<Timer>,
     /// How far its near edge is from where the stack starts.
     pos: Spring,
     /// 0: in the dock, 1: out.
@@ -138,6 +151,8 @@ pub struct BannerView {
     layer: LayerSurface,
     viewport: WpViewport,
     transparent: WlBuffer,
+    /// The countdown's color.
+    bar_color: Option<WlBuffer>,
     no_input: Region,
     g: Rc<Globals>,
     qh: Qh,
@@ -176,6 +191,7 @@ impl BannerView {
         let g = core.g.clone();
         let qh = core.qh.clone();
         let transparent = cache::color_buffer(&g, 0, &qh).map_err(|e| e.to_string())?;
+        let bar_color = cache::color_buffer(&g, style.theme.get(ThemeColor::Muted), &qh).ok();
         let no_input = Region::new(&g.compositor).map_err(|e| e.to_string())?;
         let surface = g.compositor.create_surface(&qh);
         let viewport = g.viewporter.get_viewport(&surface, &qh, Ignore);
@@ -207,6 +223,7 @@ impl BannerView {
             layer,
             viewport,
             transparent,
+            bar_color,
             no_input,
             g,
             qh,
@@ -289,12 +306,16 @@ impl BannerView {
         }
     }
 
-    /// The banners to show, nearest the dock first, and how many wait.
-    /// New ones come out of the dock; those no longer shown go back.
-    pub fn sync(&mut self, shown: &[(BannerId, Arc<ui::Node>)], waiting: usize) {
-        for (id, tree) in shown {
+    /// The banners to show, nearest the dock first (with the time of
+    /// those that count down), and how many wait. New ones come out of
+    /// the dock; those no longer shown go back.
+    pub fn sync(&mut self, shown: &[Shown], waiting: usize) {
+        for (id, tree, timer) in shown {
             match self.cards.iter_mut().find(|c| c.id == *id && !c.leaving) {
-                Some(c) => c.tree.set_tree(tree.clone()),
+                Some(c) => {
+                    c.tree.set_tree(tree.clone());
+                    c.timer = *timer;
+                }
                 None => {
                     let style = tree_style(&self.style, self.tree_max());
                     let Ok(tree) = TreeView::new(
@@ -310,10 +331,13 @@ impl BannerView {
                     let parent = self.layer.wl_surface().clone();
                     let sub = || Sub::new(&self.g, &parent, &self.no_input, &self.qh);
                     let bg = std::array::from_fn(|_| sub());
+                    let bar = sub();
                     let mut card = Card {
                         id: id.clone(),
                         tree,
                         bg,
+                        bar,
+                        timer: *timer,
                         pos: Spring::new(0.0, self.style.response),
                         presence: Spring::new(0.0, self.style.response),
                         placed: false,
@@ -328,10 +352,12 @@ impl BannerView {
                 }
             }
         }
+        let now = Instant::now();
         for c in &mut self.cards {
-            if !c.leaving && !shown.iter().any(|(id, _)| *id == c.id) {
+            if !c.leaving && !shown.iter().any(|(id, ..)| *id == c.id) {
                 c.leaving = true;
                 c.tree.freeze();
+                c.timer = c.timer.map(|t| t.stopped(now));
                 c.presence.retarget(0.0);
                 if !c.swiped {
                     c.pos.retarget(-(c.height() + GAP));
@@ -339,12 +365,22 @@ impl BannerView {
             }
         }
         // Shown in that order.
-        let order = |c: &Card| shown.iter().position(|(id, _)| *id == c.id && !c.leaving);
+        let order = |c: &Card| shown.iter().position(|(id, ..)| *id == c.id && !c.leaving);
         self.cards.sort_by_key(|c| order(c).unwrap_or(usize::MAX));
         self.set_more(waiting);
         // The `×` stays on top of the cards.
         self.close.detach();
         self.close.attach(self.layer.wl_surface());
+        self.kick();
+    }
+
+    /// The shown banners' times changed (one paused or runs again).
+    pub fn set_timers(&mut self, timers: &[(BannerId, Option<Timer>)]) {
+        for c in self.cards.iter_mut().filter(|c| !c.leaving) {
+            if let Some((_, t)) = timers.iter().find(|(id, _)| *id == c.id) {
+                c.timer = *t;
+            }
+        }
         self.kick();
     }
 
@@ -689,8 +725,12 @@ impl BannerView {
     }
 
     fn moving(&self) -> bool {
-        (self.cards.iter())
-            .any(|c| !c.pos.settled() || !c.presence.settled() || (!c.swiped && !c.back.settled()))
+        (self.cards.iter()).any(|c| {
+            !c.pos.settled()
+                || !c.presence.settled()
+                || (!c.swiped && !c.back.settled())
+                || (c.placed && c.timer.is_some_and(|t| t.running()))
+        })
     }
 
     /// A frame callback on its surface: advance the springs and draw.
@@ -750,6 +790,7 @@ impl BannerView {
         let mut input = Vec::new();
         let mut close_at = None;
         let mut far: f64 = 0.0;
+        let now = Instant::now();
         for i in 0..self.cards.len() {
             let (pos, h, presence, offset, placed) = {
                 let c = &self.cards[i];
@@ -773,6 +814,19 @@ impl BannerView {
             c.rect = rect;
             shapes::place_card(&mut c.bg, shape.as_ref(), rect, (side, side), scale, alpha);
             c.tree.present((rect.x + PAD, rect.y + PAD), &|r| r, alpha);
+            // The countdown, in the bottom padding: what is left of its
+            // time, shrinking toward the middle.
+            let bar = c.timer.and_then(|t| {
+                let inset = radius.max(PAD);
+                let full = rect.w - 2.0 * inset;
+                let w = full * t.fraction(now);
+                let y = rect.bottom() - BAR_INSET - BAR_H;
+                (w >= 1.0).then(|| Rect::new(rect.x + inset + (full - w) / 2.0, y, w, BAR_H))
+            });
+            match bar {
+                Some(r) => c.bar.present(self.bar_color.as_ref(), r, alpha),
+                None => c.bar.clear(),
+            }
             if !c.leaving {
                 input.push(IRect::round(rect));
                 far = far.max(pos + h + GAP);
@@ -834,6 +888,9 @@ impl Drop for BannerView {
         self.more = None;
         self.close.detach();
         self.transparent.destroy();
+        if let Some(b) = &self.bar_color {
+            b.destroy();
+        }
     }
 }
 

@@ -10,12 +10,13 @@
 //! | `area.open{…}`           | Opens (or updates) the area `key`; returns a handle with `close()`.      |
 //! | `area.close(key)`        | Closes it; without a key, all of the plugin's.                           |
 //!
-//! `banner.show{ key = 'default', timeout = 5000, priority = 'normal' }`:
-//! `timeout` in ms (0: until closed), `priority` `'low'`, `'normal'` or
-//! `'critical'`. `area.open{ key = 'default', kind = 'panel', priority =
-//! 'normal', attention = {…} }`: `kind` `'prompt'` or `'panel'`,
-//! `priority` `'normal'` or `'high'` (prompts), `attention` what
-//! `attention{…}` takes, shown while the area waits.
+//! `banner.show{ key = 'default', timeout = 5000, priority = 'normal',
+//! countdown = true }`: `timeout` in ms (0: until closed), `priority`
+//! `'low'`, `'normal'` or `'critical'`, `countdown` whether it shows the
+//! time it has left (nil: as the host says). `area.open{ key = 'default',
+//! kind = 'panel', priority = 'normal', attention = {…} }`: `kind`
+//! `'prompt'` or `'panel'`, `priority` `'normal'` or `'high'` (prompts),
+//! `attention` what `attention{…}` takes, shown while the area waits.
 //!
 //! The host asks the plugin for their trees with `banner(key)` and
 //! `area(key)` ([`RequestKind::Tree`](crate::RequestKind::Tree)), again
@@ -115,6 +116,8 @@ pub struct Banner {
     /// None: until it is closed.
     pub timeout: Option<Duration>,
     pub priority: BannerPriority,
+    /// Whether it shows the time it has left; None: as the host says.
+    pub countdown: Option<bool>,
     /// Unique in the process: shown again, it is another.
     pub serial: u64,
 }
@@ -252,10 +255,21 @@ pub(crate) fn read_banner(opts: Option<&Table>) -> mlua::Result<Banner> {
                 )
             })?,
     };
+    let countdown = match opts.map(|t| t.get::<Value>("countdown")).transpose()? {
+        None | Some(Value::Nil) => None,
+        Some(Value::Boolean(b)) => Some(b),
+        Some(v) => {
+            return Err(err(
+                W,
+                format!("countdown: expected a boolean, got {}", v.type_name()),
+            ));
+        }
+    };
     Ok(Banner {
         key,
         timeout,
         priority,
+        countdown,
         serial: serial(),
     })
 }
@@ -421,6 +435,11 @@ mod tests {
         let b = banner("return { key = 'n-17', timeout = 0, priority = 'critical' }").unwrap();
         assert_eq!((b.key.as_str(), b.timeout), ("n-17", None));
         assert_eq!(b.priority, BannerPriority::Critical);
+        assert_eq!(b.countdown, None);
+        assert_eq!(
+            banner("return { countdown = false }").unwrap().countdown,
+            Some(false)
+        );
         assert_eq!(
             banner("return { timeout = 1500.0 }").unwrap().timeout,
             Some(Duration::from_millis(1500))
@@ -429,6 +448,7 @@ mod tests {
         assert!(e("return { timeout = -1 }").contains("timeout"));
         assert!(e("return { timeout = 'x' }").contains("timeout"));
         assert!(e("return { priority = 'urgent' }").contains("priority"));
+        assert!(e("return { countdown = 'yes' }").contains("countdown"));
         assert!(e("return { key = '' }").contains("key"));
         assert!(e("return { key = 3 }").contains("key"));
     }

@@ -378,6 +378,7 @@
 #max = 3                         # Shown at once; the others wait; 1–10
 #width = 360                     # px; 160–1200
 #output = "focused"              # focused, all, or an output pattern
+#countdown = true                # A bar shrinks as a banner's time runs
 
 # Plugins' areas (`dock.area.open{…}`): the dock's panel grown into a
 # prompt or a panel. Bind `wl-dock area --focus` to answer prompts from

@@ -835,6 +835,9 @@ pub struct BannersConfig {
         deserialize_with = "output::mode::<_, { output::ALL | output::FOCUSED | output::ONLY }>"
     )]
     pub output: Mode,
+    /// A bar on each banner that times out shrinks as its time runs
+    /// (unless the plugin says otherwise).
+    pub countdown: bool,
 }
 
 impl Default for BannersConfig {
@@ -843,6 +846,7 @@ impl Default for BannersConfig {
             max: 3,
             width: 360,
             output: Mode::Focused,
+            countdown: true,
         }
     }
 }
@@ -1621,12 +1625,13 @@ mod tests {
         assert_eq!(c.banners, BannersConfig::default());
         assert_eq!(c.area, AreaConfig::default());
         let c = parse(
-            "[banners]\nmax = 5\nwidth = 400\noutput = \"all\"\n\
+            "[banners]\nmax = 5\nwidth = 400\noutput = \"all\"\ncountdown = false\n\
              [area]\nmax-width = 0.8\nmax-height = 1\narm = 0",
         )
         .unwrap();
         assert_eq!((c.banners.max, c.banners.width), (5, 400));
         assert_eq!(c.banners.output, Mode::All);
+        assert!(!c.banners.countdown);
         assert_eq!(
             (c.area.max_width, c.area.max_height, c.area.arm),
             (0.8, 1.0, 0)

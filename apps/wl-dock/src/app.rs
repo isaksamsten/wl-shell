@@ -198,7 +198,7 @@ use crate::activate::{self, Press, Release};
 use crate::activateview::ActivateView;
 use crate::areaview::{self, AreaInput, AreaStyle, AreaView};
 use crate::banners::BannerId;
-use crate::bannerview::{BannerInput, BannerStyle, BannerView};
+use crate::bannerview::{BannerInput, BannerStyle, BannerView, Shown};
 use crate::config::{AutohideMode, Config, FolderView, LauncherEnter, Previews, Windows};
 use crate::dock::{self, Click, Item, Kind, Order, Placement};
 use crate::drag::{self, DropTarget, Payload};
@@ -1271,12 +1271,19 @@ impl WlDock {
         Some(outputs)
     }
 
+    /// The time of a banner that counts down (`countdown`, else
+    /// `[banners] countdown`), else None.
+    fn banner_timer(&self, h: &crate::banners::Held) -> Option<crate::banners::Timer> {
+        let countdown = h.banner.countdown.unwrap_or(self.config.banners.countdown);
+        countdown.then(|| h.timer()).flatten()
+    }
+
     /// Show the banners the stack shows, on the outputs that show them;
     /// those no longer shown go back into their docks.
     fn show_banners(&mut self, core: &Core<Self>) {
         let stack = self.widgets.banners();
-        let shown: Vec<(BannerId, Arc<wl_shell_lua::ui::Node>)> = (stack.shown().into_iter())
-            .filter_map(|h| Some((h.id(), h.tree.clone()?)))
+        let shown: Vec<Shown> = (stack.shown().into_iter())
+            .filter_map(|h| Some((h.id(), h.tree.clone()?, self.banner_timer(h))))
             .collect();
         let waiting = stack.waiting();
         let wanted = self.banner_outputs(core);
@@ -1360,9 +1367,20 @@ impl WlDock {
 
     /// A pointer event on a banners' surface.
     fn banner_pointer(&mut self, core: &Core<Self>, i: usize, event: &PointerEvent) {
+        let before = self.banner_views[i].hovered().cloned();
         let input = self.banner_views[i].pointer(event);
         let hovered = self.banner_views[i].hovered().cloned();
         self.widgets.hover_banner(hovered.as_ref());
+        if hovered != before {
+            // Paused, or running again.
+            let timers: Vec<(BannerId, Option<crate::banners::Timer>)> =
+                (self.widgets.banners().shown().into_iter())
+                    .map(|h| (h.id(), self.banner_timer(h)))
+                    .collect();
+            for view in &mut self.banner_views {
+                view.set_timers(&timers);
+            }
+        }
         match input {
             BannerInput::Event((instance, key), node, ev) => {
                 let activation = crate::activation_token::for_event(core, &event.surface, &ev);

@@ -30,6 +30,8 @@ pub struct Held {
     pub tree: Option<Arc<Node>>,
     /// How long it has left to show; None: until it is closed.
     left: Option<Duration>,
+    /// How long it showed for, from the start.
+    total: Option<Duration>,
     /// Since when its time runs (it shows, and isn't hovered).
     running: Option<Instant>,
     hovered: bool,
@@ -54,6 +56,55 @@ impl Held {
             Some(since) => left.saturating_sub(now.saturating_duration_since(since)),
             None => left,
         })
+    }
+
+    /// Its time, if it has a timeout.
+    pub fn timer(&self) -> Option<Timer> {
+        Some(Timer {
+            total: self.total?,
+            left: self.left?,
+            since: self.running,
+        })
+    }
+}
+
+/// A banner's time: how much it had, how much was left `since` it last
+/// ran (None: it doesn't run now).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timer {
+    pub total: Duration,
+    pub left: Duration,
+    pub since: Option<Instant>,
+}
+
+impl Timer {
+    /// Its time left at `now`.
+    pub fn left_at(&self, now: Instant) -> Duration {
+        match self.since {
+            Some(since) => (self.left).saturating_sub(now.saturating_duration_since(since)),
+            None => self.left,
+        }
+    }
+
+    /// The share of its time left at `now`, 0 to 1.
+    pub fn fraction(&self, now: Instant) -> f64 {
+        match self.total.is_zero() {
+            true => 0.0,
+            false => (self.left_at(now).as_secs_f64() / self.total.as_secs_f64()).clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Stopped where it is at `now`.
+    pub fn stopped(self, now: Instant) -> Timer {
+        Timer {
+            left: self.left_at(now),
+            since: None,
+            ..self
+        }
     }
 }
 
@@ -117,9 +168,11 @@ impl Stack {
             .map(|i| self.held.remove(i))
             .and_then(|h| h.tree);
         let critical = banner.priority == BannerPriority::Critical;
+        let left = banner.timeout.filter(|_| !critical);
         self.held.push(Held {
             instance: instance.to_string(),
-            left: banner.timeout.filter(|_| !critical),
+            left,
+            total: left,
             banner,
             tree,
             running: None,
@@ -239,6 +292,7 @@ mod tests {
             key: key.into(),
             timeout: (ms > 0).then(|| Duration::from_millis(ms)),
             priority,
+            countdown: None,
             serial,
         }
     }
@@ -310,6 +364,39 @@ mod tests {
         s.set_tree("p", "sticky", tree(), t + ms(9400));
         assert_eq!(keys(&s), ["sticky"]);
         assert_eq!(s.next_due(t + ms(9400)), None);
+    }
+
+    #[test]
+    fn timers() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = Stack::new(2);
+        s.show("p", banner("a", 1000, BannerPriority::Normal, 1), t);
+        s.show("p", banner("crit", 1000, BannerPriority::Critical, 2), t);
+        let timer = |s: &Stack, key: &str| {
+            (s.held.iter())
+                .find(|h| h.banner.key == key)
+                .and_then(Held::timer)
+        };
+        // Not shown yet: full, and stopped.
+        let a = timer(&s, "a").unwrap();
+        assert!(!a.running());
+        assert_eq!(a.fraction(t + ms(5000)), 1.0);
+        // Shown: it runs down.
+        s.set_tree("p", "a", tree(), t);
+        let a = timer(&s, "a").unwrap();
+        assert!(a.running());
+        assert_eq!(a.fraction(t + ms(250)), 0.75);
+        assert_eq!(a.fraction(t + ms(2000)), 0.0);
+        // Hovered, it stops where it is.
+        s.hover(Some(&("p".into(), "a".into())), t + ms(500));
+        let a = timer(&s, "a").unwrap();
+        assert!(!a.running());
+        assert_eq!(a.fraction(t + ms(5000)), 0.5);
+        let stopped = timer(&s, "a").unwrap().stopped(t + ms(9000));
+        assert_eq!(stopped.left, ms(500));
+        // A critical one has none.
+        assert_eq!(timer(&s, "crit"), None);
     }
 
     #[test]

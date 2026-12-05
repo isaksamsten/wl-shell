@@ -839,6 +839,7 @@ dock.banner.show{
   key = 'n-17',            -- One banner per key; shown again, it is updated in place
   timeout = 5000,          -- ms; 0: until closed. Hovering pauses it
   priority = 'normal',     -- 'low', 'normal' or 'critical' (goes first, never times out)
+  countdown = true,        -- A bar shows the time left; nil: [banners] countdown
 }
 dock.banner.close('n-17')  -- Without a key: all of the plugin's
 
@@ -857,6 +858,10 @@ end
   they move out of its way.
 - **Motion.** A banner slides out of the dock and fades in; the others
   move up. Closing slides it back into the dock.
+- **Countdown.** A banner that times out shows a thin bar along its
+  bottom that shrinks from both ends toward the middle as its time runs,
+  and stops while it is paused. `countdown = false` (or `[banners]
+  countdown = false`) leaves it out.
 - **Closing.** Hovering a banner shows a `×` at its corner; a click on it
   or a swipe away from the dock (or along a bottom dock) dismisses it.
   `on_banner_closed` hears a timeout, a dismissal, or that it was
@@ -872,6 +877,7 @@ end
 max = 3                 # Shown at once; 1–10
 width = 360             # px; 160–1200
 output = "focused"      # "focused" (the focused output's dock), "all", or an output pattern
+countdown = true        # A bar shows a banner's time left (unless it says otherwise)
 ```
 
 ### Areas
