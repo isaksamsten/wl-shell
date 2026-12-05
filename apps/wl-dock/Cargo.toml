@@ -31,6 +31,8 @@ xkbcommon = "0.8"
 
 
 [dev-dependencies]
-# Fake MPRIS players on a private bus, for the player plugin's tests.
+# Fake MPRIS players and notification clients on a private bus, for the
+# plugins' tests.
 async-io.workspace = true
+futures-lite.workspace = true
 zbus.workspace = true

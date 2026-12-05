@@ -103,6 +103,11 @@ pub const BUNDLED: &[(&str, &str)] = &[
     ("calendar", include_str!("../plugins/calendar.lua")),
     ("recent", include_str!("../plugins/recent.lua")),
     ("downloads", include_str!("../plugins/downloads.lua")),
+    (
+        "notifications",
+        include_str!("../plugins/notifications.lua"),
+    ),
+    ("agent", include_str!("../plugins/agent.lua")),
 ];
 
 /// Modules built into the dock that plugins `require`, by name.
@@ -341,6 +346,8 @@ pub struct Effect {
     /// Their spans changed: the items do.
     pub spans: bool,
     pub clipboard: Option<String>,
+    /// `dock.raise(app, title)`: the app's window to bring forward.
+    pub raise: Option<(String, Option<String>)>,
     pub popup: Option<(String, Option<Arc<Node>>)>,
     /// A launcher action's choices, for the level that asked with this
     /// request (an error if the plugin failed).
@@ -1047,6 +1054,7 @@ impl Widgets {
                 }
             }
             Event::Clipboard { text, .. } => fx.clipboard = Some(text),
+            Event::Raise { app, title, .. } => fx.raise = Some((app, title)),
             Event::Invalidate(instance) => self.sources_changed(&instance, &mut fx),
             Event::Emit {
                 instance,

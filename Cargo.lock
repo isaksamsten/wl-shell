@@ -2803,6 +2803,7 @@ version = "0.1.0"
 dependencies = [
  "async-io",
  "clap",
+ "futures-lite",
  "ignore",
  "nucleo",
  "nucleo-matcher",

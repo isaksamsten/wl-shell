@@ -74,6 +74,14 @@ pub enum Event {
         instance: InstanceId,
         text: String,
     },
+    /// `raise(app, title)`: bring the most recent window of the app
+    /// `app` (a Wayland app ID, any case) forward, one whose title
+    /// contains `title` (any case) if there is one.
+    Raise {
+        instance: InstanceId,
+        app: String,
+        title: Option<String>,
+    },
     /// `span(s)` changed the widget's span (after it loaded; before, it
     /// is in the capabilities).
     Span {

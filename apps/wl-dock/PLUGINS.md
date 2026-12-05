@@ -398,6 +398,151 @@ deleted. A cancelled download doesn't show up in the list.
 | `open`     | `["xdg-open"]`                              | argv that opens a finished download, with its path added at the end                    |
 | `interval` | `1000`                                      | The shortest time in ms between looks at the folders while files change (at least 250) |
 
+### `notifications`
+
+A notification server, in place of mako, dunst or swaync: it owns
+`org.freedesktop.Notifications` on the session bus, so `notify-send` and
+every app's notifications come to the dock. A new one rises out of the
+dock as a [banner](#banners), and the history opens out of the dock as an
+[area](#areas): grouped by app, the newest first, each with its time and
+actions, and a swipe or `×` to dismiss it, with **Clear all** and a do
+not disturb switch at the top. Pinned as `@notifications`, a bell counts
+the notifications that came since the history was last open; a click on
+it opens the history, a middle click turns do not disturb on or off.
+
+```toml
+[plugin.notifications]         # The server; required
+
+[widget.notifications]         # The bell, shown while `@notifications` is pinned
+name = "Notifications"
+```
+
+```sh
+wl-dock emit --topic notifications.toggle   # Open or close the history
+wl-dock emit --topic notifications.dnd      # Do not disturb on or off
+```
+
+Another notification server owns the name until it stops, and the bell
+and its label say which one does (`mako is the notification server`);
+once it stops, the plugin takes the name. Stop it, and keep it from
+starting: remove it from your compositor's autostart, and mask its
+service (`systemctl --user mask mako`), since D-Bus starts a server whose
+`.service` file is installed when a notification comes while nothing owns
+the name. The plugin implements the
+[Desktop Notifications spec 1.2](https://specifications.freedesktop.org/notification-spec/latest/):
+
+- **Body:** markup (`<b>`, `<i>`, `<u>`), links, which open with
+  `xdg-open` (`http`, `https` and `mailto` only), and `<img>` as its alt
+  text.
+- **Images:** `image-data`, `image-path`, the app icon, else the icon of
+  the `desktop-entry` hint's app.
+- **Actions:** buttons; `default` is a click on the notification itself.
+  Without one, a click brings the `desktop-entry` app's window forward.
+  `action-icons` shows icons instead of labels. The app gets an
+  activation token (`ActivationToken`) to raise its window with.
+- **Hints:** `urgency` (critical: never times out, has a red edge, uses
+  the `critical` color, and shows under do not disturb), `transient` (no
+  history), `resident` (stays after an action),
+  `x-canonical-private-synchronous` and `replaces_id` (updated in place),
+  `value` (a progress bar), `sound-file`, `sound-name` and
+  `suppress-sound` (played with `canberra-gtk-play`, if installed).
+- **Closing:** a banner that times out leaves the notification in the
+  history (`persistence`); it closes when it is dismissed there, cleared,
+  its action runs, the app closes it, or it falls off the end of the
+  history. Transient ones close when their banner goes.
+- **Do not disturb:** no banners, sounds or attention, but for critical
+  notifications; everything still goes into the history.
+
+New notifications draw the eye until the history opens (the `attention`
+option), and over a hidden dock, glow at the screen edge.
+
+| Option      | Default     | Meaning                                                                                                                 |
+| ----------- | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                  |
+| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                         |
+| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)          |
+| `color`     | `"accent"`  | Attention color                                                                                                         |
+| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                           |
+| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                   |
+| `attention` | `"bounce"`  | `"bounce"` (the bell hops), `"pulse"` (the panel pulses, then stays lit), `"badge"` (a dot instead of the count), `"none"` |
+| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three      |
+
+Other plugins post through [messages](#messages) rather than D-Bus:
+
+```lua
+dock.ask('notifications.post', {
+  app = 'Builds', summary = 'Build done', body = 'wl-shell <i>main</i>',
+  icon = 'emblem-ok-symbolic', urgency = 'normal', timeout = -1,
+  actions = { { key = 'default', label = 'Show' } }, tag = 'build:42',
+}, function(id) end)
+```
+
+- **`notifications.post`:** `app` (default: the plugin's name),
+  `summary`, `body` (markup: escape `&`, `<` and `>` in plain text),
+  `icon` (an icon name or a path), `image` (a path), `urgency` (`'low'`,
+  `'normal'`, `'critical'`), `timeout` (ms; `-1` the default, `0` never),
+  `category`, `desktop` (a desktop entry, for the icon and a click),
+  `transient`, `resident`, `value` (0–100), `sound` (a sound name),
+  `replaces` (an ID to update), `actions` and `tag`; `quiet = true` puts
+  it in the history without a banner, sound or attention. An ask's reply
+  is the ID. When one of its actions runs, the plugin emits
+  `notifications.action` with `{ id =, key =, tag = }`.
+- **`notifications.close`:** the ID, or `{ id = }`.
+- **`notifications.toggle`:** opens or closes the history (`true` or
+  `'open'` opens it, `false` or `'close'` closes it); an ask's reply is
+  `open` or `closed`.
+- **`notifications.dnd`:** turns do not disturb on or off (`true`,
+  `'on'`, `false`, `'off'`, or nothing to switch it); an ask's reply is
+  `on` or `off`.
+
+### `agent`
+
+Approves or denies the tool calls of Claude Code and Codex from a prompt
+that opens out of the dock, with a preview of what the tool would do: a
+command and its description, a diff of an edit, a patch, the first lines
+of a file to write, a URL or a query, or another tool's input as JSON.
+**Allow** (Return) and **Deny** (Escape) answer the agent; **Terminal**
+answers nothing and raises the agent's terminal, where the agent then
+asks as it does without the hook. Each decision goes into the
+notification history (`Allowed Bash in ~/src/x`). The agents' other
+notifications (it waits for input, it is done) become notifications
+whose click raises the terminal, or light up the dock without the
+[`notifications`](#notifications) plugin.
+
+```toml
+[plugin.agent]
+terminal = "foot"              # The terminal the agents run in
+
+[messages]
+ask-topics = ["agent.permission"]
+```
+
+The hooks to add to the agents are in the
+[README](README.md#notifications-and-agents). A prompt doesn't take the
+keyboard by itself, so a key typed in a terminal can't approve anything:
+click it, or bind `wl-dock area --focus`, before Return or Escape work.
+Its buttons wait for `[area] arm` after it opens.
+
+**Without an answer, the agent asks in its terminal.** That is what
+happens when the dock isn't running, the agent isn't one the plugin
+knows (`--set agent=…`), the prompt is dismissed (`wl-dock area
+--dismiss`), or the hook times out (`wl-dock ask --timeout`, 300 s by
+default). The plugin never approves anything by itself. The hook formats
+live in the plugin's `AGENTS` table, so another agent, or a new version
+of a hook's output, is an edit to the plugin.
+
+| Option          | Default     | Meaning                                                        |
+| --------------- | ----------- | -------------------------------------------------------------- |
+| `terminal`      | —           | App ID of the terminal the agents run in, for **Terminal**     |
+| `color`         | `"#e5a50a"` | Attention color while a prompt waits                           |
+| `notify`        | `"accent"`  | Attention color for notifications without `notifications`      |
+| `preview_lines` | `40`        | Lines of a preview before it is cut                            |
+| `log`           | `true`      | Decisions go into the notification history                     |
+
+**Terminal** and a click on a notification bring forward the terminal's
+window whose title contains the project's folder name, else its most
+recent one (with `[integration] activate-command`).
+
 The sources in [`plugins/`](plugins) are good starting points for your own
 plugins.
 
@@ -1033,10 +1178,12 @@ error in `items()`, or in the `emit` call.
 | `dock.spawn(argv, opts)`           | Run a process. `opts.on_line(line)` gets each line of its stdout, `opts.on_exit(code)` its exit code (`nil` if killed by a signal). Returns a handle with `:kill()` |
 | `dock.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
 | `dock.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
+| `dock.write(path, text)`           | Replace a file's text (`~/` expands, folders are made, at most 16 MiB); written aside and renamed, so readers never see half. Returns `true`, or `nil, err`         |
 | `dock.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
 | `dock.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |
 | `dock.json.encode(v)`              | Lua to JSON                                                                                                                                                         |
 | `dock.clipboard(text)`             | Copy `text` to the clipboard                                                                                                                                        |
+| `dock.raise(app, title)`           | Bring forward the most recent window of `app` (a Wayland app ID, any case), one whose title contains `title` if there is one; uses `[integration] activate-command` |
 | `dock.span(s)`                     | Set the tile's span: `'normal'`, `'wide'`, `'extra-wide'` or `{ horizontal =, vertical = }`                                                                         |
 | `dock.now()`                       | Unix time in seconds, with a fraction. This is the clock `live.at` uses                                                                                             |
 | `dock.app`                         | The app behind the widget, or `nil` (see [above](#standalone-or-on-an-app))                                                                                         |
@@ -1052,6 +1199,7 @@ error in `items()`, or in the `emit` call.
 | `dock.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |
 | `dock.area.open{…}`                | Open (or update) an area; returns a handle with `key` and `close()`. See [Areas](#areas)                                                                            |
 | `dock.area.close(key)`             | Close the area `key`; without one, all of the plugin's                                                                                                              |
+| `dock.activation_token(app)`       | An activation token for `app`, in a click's handler (see [Interaction](#interaction))                                                                               |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.
@@ -1065,7 +1213,8 @@ Plugins have Lua's `string`, `table`, `math`, `utf8` and `coroutine`
 libraries, plus `os.time`, `os.date`, `os.clock`, `os.difftime` and
 `os.getenv`. They don't have `io`, `debug`, `package`, `os.execute`,
 `dofile`, `loadfile` or `string.dump`, and `load` only accepts source text.
-Read files with `dock.read` and run commands with `dock.spawn` or `dock.run`.
+Read files with `dock.read`, write them with `dock.write`, and run
+commands with `dock.spawn` or `dock.run`.
 
 `print(...)` writes to the dock's log.
 
@@ -1453,6 +1602,7 @@ return {
   state once it exports the same path and interface, and fail if it
   doesn't in time, when the names are released too. A plugin that fails
   or is removed from the config releases its names at once.
+
 ### The `mpris` module
 
 `require('mpris')` provides the MPRIS logic that `player` uses, for plugins

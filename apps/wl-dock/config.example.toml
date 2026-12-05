@@ -334,6 +334,33 @@
 #extras = true                   # Hex and binary, fractions, other units
 #history = 20                    # Results the empty query lists
 
+# The notification server (instead of mako, dunst or swaync, which must
+# be stopped): banners rise out of the dock, and the history opens out
+# of it. `wl-dock pin @notifications` for the bell (a click opens the
+# history, a middle click is do not disturb), or bind
+# `wl-dock emit --topic notifications.toggle` / `notifications.dnd`.
+#[plugin.notifications]
+#timeout = 5000                  # ms a banner shows by default
+#history = 100                   # Notifications kept; 0 keeps none
+#persist = false                 # Keep them across restarts
+#color = "accent"                # Attention color
+#critical = "#e01b24"            # Critical notifications' color
+#sounds = true                   # sound-file / sound-name with canberra-gtk-play
+#attention = "bounce"            # bounce, pulse, badge or none
+#rules = { Spotify = { banner = false, sound = false } }   # Also history = false
+
+#[widget.notifications]          # The bell
+#name = "Notifications"
+
+# Approve coding agents' tool calls from a prompt out of the dock (see the
+# README for the hooks). Needs ask-topics = ["agent.permission"] below.
+#[plugin.agent]
+#terminal = "foot"               # App ID of the agents' terminal, for Terminal
+#color = "#e5a50a"               # Attention color while a prompt waits
+#notify = "accent"               # agent.notify's color without notifications
+#preview_lines = 40              # Lines of a preview before it is cut
+#log = true                      # Decisions go into the notification history
+
 #[widgets]
 #enabled = true
 #popup-delay = 300

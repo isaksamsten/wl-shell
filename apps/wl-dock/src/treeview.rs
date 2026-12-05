@@ -774,7 +774,7 @@ impl TreeView {
             return None;
         }
         if let Some(url) = link {
-            return (release && over).then(|| (key, PopupEvent::Link(url)));
+            return (release && over).then_some((key, PopupEvent::Link(url)));
         }
         let event = match n.kind {
             Kind::Slider { min, max, .. } => {

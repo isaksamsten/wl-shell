@@ -471,7 +471,11 @@ fn shape_node(
             .zip(m.text.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        let common = input.floor_char_boundary(common);
+        // (`floor_char_boundary`, before Rust 1.91.)
+        let common = (0..=common.min(input.len()))
+            .rev()
+            .find(|&i| input.is_char_boundary(i))
+            .unwrap_or(0);
         let spans = m
             .spans
             .iter()

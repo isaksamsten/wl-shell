@@ -9,7 +9,9 @@
 //! | `run(argv)`                       | Runs a process detached; true, or nil and the error.                  |
 //! | `json.decode(s)` / `json.encode(v)` | JSON; `null` is `nil`.                                              |
 //! | `read(path)`                      | A file's text (`~/` expands), or nil and the error.                   |
+//! | `write(path, text)`               | Replaces a file's text (`~/` expands; folders are made), true or nil and the error. |
 //! | `clipboard(text)`                 | Copies `text`.                                                        |
+//! | `raise(app, title)`               | Brings the app's most recent window forward (one whose title contains `title`, if any). |
 //! | `span(s)`                         | Sets the tile's length along the dock: `'normal'`, `'wide'` or `'extra-wide'` (or `{horizontal = 'extra-wide', vertical = 'normal'}`). |
 //! | `now()`                           | Unix time in seconds, with a fraction: the clock of `live.at`.        |
 //! | `watch(path, fn, {recursive})`    | Calls `fn(paths)` when the file, or anything in the folder, changes; returns a handle with `cancel()`, or nil and the error (`watch.rs`). |
@@ -147,6 +149,23 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     ns.set("spawn", lua.create_function(spawn)?)?;
     ns.set("run", lua.create_function(run)?)?;
     ns.set("read", lua.create_function(read)?)?;
+    ns.set("write", lua.create_function(write)?)?;
+    ns.set(
+        "raise",
+        lua.create_function(|lua, (app, title): (String, Option<String>)| {
+            let ok = |s: &str| !s.is_empty() && s.len() <= 255 && !s.contains('\0');
+            if !ok(&app) {
+                return Err(mlua::Error::runtime("raise: expected an app ID"));
+            }
+            let host = host(lua)?;
+            host.link.emit(Event::Raise {
+                instance: host.instance.clone(),
+                app,
+                title: title.filter(|t| ok(t)),
+            });
+            Ok(())
+        })?,
+    )?;
     ns.set(
         "clipboard",
         lua.create_function(|lua, text: String| {
@@ -468,6 +487,43 @@ fn read(_: &Lua, path: String) -> mlua::Result<(Option<String>, Option<String>)>
     }
 }
 
+/// `write(path, text)`: the file holds `text` (at most `MAX_READ`
+/// bytes) once it returns, or as it was if writing failed; its folder
+/// is made if it is missing.
+fn write(
+    _: &Lua,
+    (path, text): (String, mlua::LuaString),
+) -> mlua::Result<(Option<bool>, Option<String>)> {
+    let path = expand(&path);
+    let bytes = text.as_bytes();
+    let written = (|| {
+        if bytes.len() as u64 > MAX_READ {
+            return Err(std::io::Error::other("too large"));
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("not a file"))?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Written aside and renamed over it, so a reader never sees half.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut tmp = name.to_os_string();
+        tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp);
+        std::fs::write(&tmp, &bytes[..])
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    })();
+    match written {
+        Ok(()) => Ok((Some(true), None)),
+        Err(e) => Ok((None, Some(format!("{}: {e}", path.display())))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +547,29 @@ mod tests {
         assert!(v("return {}").is_err());
         assert!(v("return {{}}").is_err());
         assert!(v("return 1").is_err());
+    }
+
+    #[test]
+    fn writing() {
+        let lua = Lua::new();
+        let dir = std::env::temp_dir().join(format!("wl-shell-lua-write-{}", std::process::id()));
+        let path = dir.join("a/b.json");
+        let p = path.to_string_lossy().to_string();
+        let s = |t: &str| lua.create_string(t).unwrap();
+        assert_eq!(
+            write(&lua, (p.clone(), s("one"))).unwrap(),
+            (Some(true), None)
+        );
+        assert_eq!(
+            write(&lua, (p.clone(), s("two"))).unwrap(),
+            (Some(true), None)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        // Nothing left aside.
+        assert_eq!(std::fs::read_dir(dir.join("a")).unwrap().count(), 1);
+        // A folder can't be written over.
+        let (ok, err) = write(&lua, (dir.to_string_lossy().to_string(), s("x"))).unwrap();
+        assert!(ok.is_none() && err.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1130,6 +1130,7 @@ impl WlDock {
             icons,
             spans,
             clipboard,
+            raise,
             popup,
             choices,
             results,
@@ -1202,6 +1203,32 @@ impl WlDock {
             if let Err(e) = core.set_selection(data.into()) {
                 warn!("a widget's copy: {e}");
             }
+        }
+        if let Some((app, title)) = raise {
+            self.raise(core, &app, title.as_deref());
+        }
+    }
+
+    /// Bring the most recent window of `app` (any case) forward, one
+    /// whose title contains `title` (any case) if one does.
+    fn raise(&mut self, core: &Core<Self>, app: &str, title: Option<&str>) {
+        let windows: Vec<Toplevel> = (Self::toplevels(core, None).into_iter())
+            .filter(|t| t.app_id.eq_ignore_ascii_case(app))
+            .collect();
+        let title = title.map(str::to_lowercase);
+        let titled: Vec<&str> = (windows.iter())
+            .filter(|t| (title.as_deref()).is_some_and(|s| t.title.to_lowercase().contains(s)))
+            .map(|t| t.identifier.as_str())
+            .collect();
+        let all: Vec<&str> = windows.iter().map(|t| t.identifier.as_str()).collect();
+        let pick = |ids: &[&str]| {
+            (core.mru.most_recent(ids.iter().copied()))
+                .or(ids.first().copied())
+                .map(str::to_string)
+        };
+        match pick(&titled).or_else(|| pick(&all)) {
+            Some(id) => self.activate(core, &id),
+            None => warn!("a plugin raised {app}, which has no windows"),
         }
     }
 

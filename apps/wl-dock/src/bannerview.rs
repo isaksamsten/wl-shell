@@ -571,17 +571,15 @@ impl BannerView {
                 };
                 let (lx, ly) = self.local(i, x, y);
                 let locked = self.cards[i].tree.locks_swipe(lx, ly);
-                if !on_close {
-                    if let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
-                        self.pressed = Some(Press {
-                            id: self.cards[i].id.clone(),
-                            at: (x, y),
-                            locked,
-                            on_close,
-                            swiping: false,
-                        });
-                        return BannerInput::Event(self.cards[i].id.clone(), key, ev);
-                    }
+                if !on_close && let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
+                    self.pressed = Some(Press {
+                        id: self.cards[i].id.clone(),
+                        at: (x, y),
+                        locked,
+                        on_close,
+                        swiping: false,
+                    });
+                    return BannerInput::Event(self.cards[i].id.clone(), key, ev);
                 }
                 self.pressed = Some(Press {
                     id: self.cards[i].id.clone(),
