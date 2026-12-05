@@ -2,7 +2,8 @@
 //! private bus (skipped without `dbus-daemon`): Notify shows banners and
 //! keeps a history, replaces in place, actions and closing say so on the
 //! bus, other plugins post, do not disturb holds banners back but for
-//! critical ones, and the history opens as an area.
+//! critical ones, the history opens as an area, and the tile is a stack
+//! of cards, one per sender with unread notifications.
 //!
 //! One test, since the runtime's bus is the process's.
 
@@ -17,10 +18,10 @@ use std::time::{Duration, Instant};
 use futures_lite::StreamExt;
 use serde_json::json;
 use wl_shell_lua::channel::PopupEvent;
-use wl_shell_lua::ui::{Kind, Node};
+use wl_shell_lua::ui::{Cmd, Color, Drive, Easing, Kind, Node};
 use wl_shell_lua::{
-    AreaKind, Banner, BannerPriority, Event, InstanceSpec, Message, Reply, RequestId, RequestKind,
-    Role, Runtime, Settings, Source, View,
+    AreaKind, AttentionStyle, Banner, BannerPriority, Event, InstanceSpec, Message, Reply,
+    RequestId, RequestKind, Role, Runtime, Settings, Source, View,
 };
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream};
@@ -66,6 +67,76 @@ fn texts(tree: &Node) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The card stack's canvas, as the tile shows it at rest.
+struct Stack {
+    key: String,
+    drive: Drive,
+    still: Vec<Cmd>,
+}
+
+impl Stack {
+    fn of(tree: &Node) -> Stack {
+        match &tree.kind {
+            Kind::Canvas {
+                commands,
+                anim: Some(a),
+                ..
+            } => Stack {
+                key: tree.key.clone().unwrap_or_default(),
+                drive: a.drive,
+                still: commands.clone(),
+            },
+            k => panic!("not an animated canvas: {k:?}"),
+        }
+    }
+
+    /// The cards drawn (50 by 36).
+    fn cards(&self) -> Vec<&Cmd> {
+        (self.still.iter())
+            .filter(|c| {
+                matches!(
+                    c,
+                    Cmd::Rect {
+                        w: 50.0,
+                        h: 36.0,
+                        ..
+                    }
+                )
+            })
+            .collect()
+    }
+
+    /// Whether a card is critical red.
+    fn critical(&self) -> bool {
+        let red = Color::parse("#e01b24").unwrap();
+        (self.cards().iter()).any(|c| matches!(c, Cmd::Rect { ink, .. } if ink.fill == Some(red)))
+    }
+
+    /// Its texts: letters, counts and the `+n` chip.
+    fn texts(&self) -> Vec<&str> {
+        (self.still.iter())
+            .filter_map(|c| match c {
+                Cmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn from(&self) -> Option<f64> {
+        match self.drive {
+            Drive::Value { from, .. } => from,
+            _ => None,
+        }
+    }
+
+    fn hover(&self) -> Option<f64> {
+        match self.drive {
+            Drive::Value { hover, .. } => hover,
+            _ => None,
+        }
+    }
 }
 
 struct Plugin {
@@ -197,6 +268,31 @@ impl Plugin {
             _ => None,
         })
     }
+
+    /// The `unread` attention changed: its style, if it is set.
+    fn unread_style(&self) -> Option<AttentionStyle> {
+        self.take("an attention", |e| match e {
+            Event::Attention { key, attention, .. } if key == "unread" => {
+                Some(attention.as_ref().map(|a| a.style))
+            }
+            _ => None,
+        })
+    }
+
+    /// The tile: the card stack.
+    fn stack(&self) -> Stack {
+        let tile = wl_shell_lua::Tile {
+            w: 64.0,
+            h: 64.0,
+            span: wl_shell_lua::Span::Normal,
+            axis: wl_shell_lua::Axis::Horizontal,
+            scale: 1,
+        };
+        match self.answer(RequestKind::Icon(tile)) {
+            Reply::Icon(Some(tree)) => Stack::of(&tree),
+            r => panic!("{r:?}"),
+        }
+    }
 }
 
 type Hints<'a> = HashMap<&'a str, Value<'a>>;
@@ -322,7 +418,13 @@ fn a_notification_server_in_the_dock() {
         assert!(caps.iter().any(|c| c == cap), "{cap}: {caps:?}");
     }
 
-    // A notification: a banner for the default time, and the dock lights.
+    // Nothing unread: an empty tray, which doesn't fan out.
+    let empty = p.stack();
+    assert!(empty.cards().is_empty(), "{:?}", empty.still);
+    assert_eq!((empty.key.as_str(), empty.hover()), ("stack:0", None));
+
+    // A notification: a banner for the default time, and the dock glows
+    // (only over its edge while hidden: its card drops onto the stack).
     let id = notify(&client, 0, "Hello", "<b>World</b>", &[], Hints::new(), -1);
     assert_eq!(id, 1);
     let b = p.banner("n1");
@@ -330,24 +432,32 @@ fn a_notification_server_in_the_dock() {
         (b.timeout, b.priority),
         (Some(Duration::from_millis(3000)), BannerPriority::Normal)
     );
-    assert!(p.unread());
+    assert_eq!(p.unread_style(), Some(AttentionStyle::Glow));
     let shown = p.tree(View::Banner("n1".into()));
     for want in ["Demo", "Hello", "<b>World</b>"] {
         assert!(shown.iter().any(|t| t == want), "{want}: {shown:?}");
     }
     assert!(p.label().contains("1 new"));
-    // The bell counts it.
-    let tile = wl_shell_lua::Tile {
-        w: 64.0,
-        h: 64.0,
-        span: wl_shell_lua::Span::Normal,
-        axis: wl_shell_lua::Axis::Horizontal,
-        scale: 1,
-    };
-    match p.answer(RequestKind::Icon(tile)) {
-        Reply::Icon(Some(tree)) => assert_eq!(texts(&tree), ["1"]),
-        r => panic!("{r:?}"),
-    }
+    // One card, a letter for an app without an icon, dropping in once.
+    let s = p.stack();
+    assert_eq!(s.cards().len(), 1);
+    assert_eq!(s.texts(), ["D"]);
+    assert_eq!(s.key, "stack:1");
+    assert_eq!(
+        s.drive,
+        Drive::Value {
+            value: 0.5,
+            transition: 700.0,
+            live: None,
+            from: Some(0.0),
+            hover: Some(1.0),
+            easing: Easing::Linear,
+        }
+    );
+    assert!(!s.critical());
+    // Drawn again for another reason: it doesn't drop again.
+    let again = p.stack();
+    assert_eq!((again.from(), again.key.as_str()), (None, "stack:1"));
 
     // Replaced in place.
     assert_eq!(
@@ -388,6 +498,15 @@ fn a_notification_server_in_the_dock() {
     let resident = Hints::from([("resident", Value::Bool(true))]);
     let id = notify(&client, 0, "Three", "", &["reply", "Reply"], resident, -1);
     p.banner("n3");
+    // Two unread from one sender: one card, which counts them, and the
+    // stack's key follows the newest.
+    let s = p.stack();
+    assert_eq!(s.cards().len(), 1);
+    assert_eq!(s.texts(), ["D", "2"]);
+    assert_eq!(
+        (s.key.clone(), s.from()),
+        (format!("stack:{id}"), Some(0.0))
+    );
     // (Its handlers are the tree's.)
     assert!(
         p.tree(View::Banner("n3".into()))
@@ -463,6 +582,29 @@ fn a_notification_server_in_the_dock() {
     p.banner(&format!("n{posted}"));
     p.forget(|e| matches!(e, Event::Attention { .. }));
 
+    // Six senders (Quiet, Builds and these): five cards and a `+1`; a
+    // critical one's card is red.
+    for (app, urgency) in [
+        ("A", "normal"),
+        ("B", "critical"),
+        ("C", "normal"),
+        ("E", "normal"),
+    ] {
+        let id = p.message(
+            "notifications.post",
+            json!({ "app": app, "summary": "Hi", "urgency": urgency }),
+            true,
+        );
+        p.banner(&format!("n{}", id.as_u64().unwrap()));
+    }
+    p.forget(|e| matches!(e, Event::Attention { .. }));
+    let s = p.stack();
+    assert_eq!(s.cards().len(), 5);
+    assert!(s.texts().contains(&"+1"), "{:?}", s.texts());
+    assert!(s.critical());
+    // The newest on top, with its letter.
+    assert!(s.texts().contains(&"E"), "{:?}", s.texts());
+
     // The history: grouped by app, newest first; opening it reads them.
     assert_eq!(p.message("notifications.toggle", json!(null), true), "open");
     assert_eq!(
@@ -497,11 +639,10 @@ fn a_notification_server_in_the_dock() {
     // Do not disturb: no banners, but critical ones.
     assert_eq!(p.message("notifications.dnd", json!(null), true), "on");
     assert!(p.label().starts_with("Do not disturb"));
-    // The bell shows a crescent.
-    assert!(matches!(
-        p.answer(RequestKind::Icon(tile)),
-        Reply::Icon(Some(_))
-    ));
+    // A frosted sheet covers the (now empty: all read) tray.
+    let frosted = p.stack();
+    assert!(frosted.cards().is_empty());
+    assert!(frosted.still.len() > empty.still.len());
     notify(&client, 0, "Hush", "", &[], Hints::new(), -1);
     p.none("a banner", |e| {
         matches!(

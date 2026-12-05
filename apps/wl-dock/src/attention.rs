@@ -7,17 +7,20 @@
 //! - `bounce`: the plugin's items hop `pulses` times (0: until cleared),
 //!   as a launching app's do.
 //! - `badge`: a dot in the color at the plugin's items' corners.
-//! - Over a hidden dock, any attention it hasn't been shown with lights a
-//!   halo: a glow rising over the screen edge from where the panel hides,
-//!   breathing as the pulse does (swelling to `halo-size` at full
-//!   strength, sinking to a third of the way at low strength), then
-//!   dimly lit. Once the dock has been shown with it, it doesn't.
+//! - `glow`: nothing on a shown dock; only the halo below.
+//! - Over a hidden dock, any attention it hasn't been shown with (of
+//!   any style) lights a halo: a glow rising over the screen edge from
+//!   where the panel hides, breathing as the pulse does (swelling to
+//!   `halo-size` at full strength, sinking to a third of the way at low
+//!   strength), `pulses` times, then dimly lit. Once the dock has been
+//!   shown with it, it doesn't.
 //!
 //! With several, the latest one's color shows. `reveal` brings a hidden
-//! dock back and holds it while the attention is set. The light fades in
-//! as it is set and out over `FADE` once it is cleared. With
-//! `reduce-motion`, nothing breathes (the light is just on) and bounces
-//! are badges.
+//! dock back and holds it while the attention is set (with `glow`,
+//! nothing then shows on it: allowed, as the plugin asked for it). The
+//! light fades in as it is set and out over `FADE` once it is cleared.
+//! With `reduce-motion`, nothing breathes (the light is just on) and
+//! bounces are badges; a glow stays a glow.
 
 use wl_shell_lua::AttentionStyle as Style;
 use wl_shell_render::ui;
@@ -81,6 +84,21 @@ impl Attention {
             (Style::Bounce, true) => Style::Badge,
             (style, _) => style,
         }
+    }
+
+    /// Whether a shown dock's panel glows with it.
+    pub fn glows_panel(&self, s: &Settings) -> bool {
+        self.style(s) == Style::Pulse
+    }
+
+    /// Whether its items hop.
+    pub fn hops(&self, s: &Settings) -> bool {
+        self.style(s) == Style::Bounce
+    }
+
+    /// Whether its items get a dot.
+    pub fn marks(&self, s: &Settings) -> bool {
+        self.style(s) == Style::Badge
     }
 
     /// Whether it still breathes at `now`.
@@ -182,6 +200,17 @@ pub fn latest(lit: &[Lit], pick: impl Fn(&Lit) -> bool) -> Option<&Lit> {
         .max_by_key(|l| (l.gone.is_none(), l.attention.id))
 }
 
+/// What a shown dock's panel glows with: the latest that does.
+pub fn panel_light<'a>(lit: &'a [Lit], s: &Settings) -> Option<&'a Lit> {
+    latest(lit, |l| l.attention.glows_panel(s))
+}
+
+/// What a hidden dock's halo shows: the latest it hasn't been shown
+/// with (`seen`), whatever its style.
+pub fn halo_light(lit: &[Lit], seen: impl Fn(u64) -> bool) -> Option<&Lit> {
+    latest(lit, |l| !seen(l.attention.id))
+}
+
 /// How soon the light shows something else, at most `FPS` a second;
 /// None while it is steady.
 pub fn due(lit: &[Lit], now: f64, s: &Settings) -> Option<f64> {
@@ -241,6 +270,11 @@ mod tests {
         let bounce = attention(3, Style::Bounce, 3, 0.0);
         assert_eq!(bounce.style(&s), Style::Bounce);
         assert_eq!(bounce.style(&calm), Style::Badge);
+        let glow = attention(4, Style::Glow, 1, 0.0);
+        assert_eq!(
+            (glow.style(&s), glow.style(&calm)),
+            (Style::Glow, Style::Glow)
+        );
     }
 
     #[test]
@@ -299,5 +333,35 @@ mod tests {
         sync(&mut lit, std::slice::from_ref(&b), 3.0);
         assert_eq!(id(latest(&lit, pulse)), Some(3));
         assert_eq!(id(latest(&lit, |_| true)), Some(2));
+    }
+
+    /// A glow lights the halo over a hidden dock, and nothing on a shown
+    /// one: no panel glow, hop or dot.
+    #[test]
+    fn a_glow_is_only_the_halo() {
+        for s in [
+            settings(),
+            Settings {
+                reduce_motion: true,
+                ..settings()
+            },
+        ] {
+            let mut lit = Vec::new();
+            let g = attention(1, Style::Glow, 1, 0.0);
+            sync(&mut lit, std::slice::from_ref(&g), 0.0);
+            let id = |l: Option<&Lit>| l.map(|l| l.attention.id);
+            assert_eq!(id(halo_light(&lit, |_| false)), Some(1));
+            assert_eq!(id(halo_light(&lit, |id| id == 1)), None, "shown with it");
+            assert_eq!(id(panel_light(&lit, &s)), None);
+            assert!(!g.hops(&s) && !g.marks(&s) && !g.glows_panel(&s));
+            // It breathes its pulses as the others do.
+            assert!(
+                lit[0].halo(PULSE / 2.0, &s).0 > lit[0].halo(3.0 * PULSE, &s).0 || s.reduce_motion
+            );
+            // A pulse beside it still lights the panel.
+            let p = attention(2, Style::Pulse, 1, 0.0);
+            sync(&mut lit, &[g.clone(), p], 0.0);
+            assert_eq!(id(panel_light(&lit, &s)), Some(2));
+        }
     }
 }

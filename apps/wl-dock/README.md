@@ -431,7 +431,7 @@ hidden dock glows at the screen edge while something is unread.
 # persist = true               # Keep the history across restarts
 # rules = { Spotify = { banner = false } }
 
-[widget.notifications]         # The bell: `wl-dock pin @notifications`
+[widget.notifications]         # The card stack: `wl-dock pin @notifications`
 name = "Notifications"
 ```
 

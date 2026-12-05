@@ -1155,7 +1155,7 @@ impl DockView {
         let mut bouncing = self.launching.clone();
         for l in self.lit.iter().filter(|l| l.gone.is_none()) {
             let a = &l.attention;
-            if a.style(&s) != wl_shell_lua::AttentionStyle::Bounce {
+            if !a.hops(&s) {
                 continue;
             }
             if a.pulses == 0 {
@@ -1183,8 +1183,7 @@ impl DockView {
     fn mark_of(&self, key: &str) -> Option<&Lit> {
         let s = self.style.attention;
         attention::latest(&self.lit, |l| {
-            l.attention.style(&s) == wl_shell_lua::AttentionStyle::Badge
-                && l.attention.items.iter().any(|k| k == key)
+            l.attention.marks(&s) && l.attention.items.iter().any(|k| k == key)
         })
     }
 
@@ -1229,11 +1228,8 @@ impl DockView {
         };
 
         // The glow over the panel.
-        let pulse = wl_shell_lua::AttentionStyle::Pulse;
         let glow = (at.filter(|a| a.panel_alpha > 0.0))
-            .zip(attention::latest(&self.lit, |l| {
-                l.attention.style(&s) == pulse
-            }))
+            .zip(attention::panel_light(&self.lit, &s))
             .map(|(at, l)| (at, theme.rgba(l.attention.color), l.glow(now, &s)));
         let glow = glow.and_then(|(at, color, alpha)| {
             let reach = 1.5 * shapes::GLOW_SOFTNESS;
@@ -1275,8 +1271,8 @@ impl DockView {
             Position::Right => shadow::Edge::Right,
         };
         let halo = (at.filter(|a| a.halo_alpha > 0.0 && s.halo_strength > 0.0))
-            .zip(attention::latest(&self.lit, |l| {
-                !self.seen.contains(&l.attention.id)
+            .zip(attention::halo_light(&self.lit, |id| {
+                self.seen.contains(&id)
             }))
             .map(|(at, l)| (at, theme.rgba(l.attention.color), l.halo(now, &s)));
         let halo = halo.and_then(|(at, color, (alpha, k))| {
@@ -1516,10 +1512,16 @@ impl DockView {
             ui::Bounds::Content { max_w, max_h } => (max_w, max_h),
         };
         let animations = self.style.animations;
-        let a = (self.tile_anims.entry(key.app_id.clone())).or_insert_with(|| TileAnim {
-            size,
-            sheets: Sheets::default(),
-            player: ui::Player::new(animations),
+        let hovered = self.hovered.as_deref() == Some(key.app_id.as_str());
+        let a = (self.tile_anims.entry(key.app_id.clone())).or_insert_with(|| {
+            let mut player = ui::Player::new(animations);
+            // Under the pointer already.
+            player.set_hover(None, hovered, anim::now());
+            TileAnim {
+                size,
+                sheets: Sheets::default(),
+                player,
+            }
         });
         a.size = size;
         let parts: Vec<ui::LivePart> = live.iter().take(anim::MAX_PER_TILE).cloned().collect();
@@ -1595,6 +1597,22 @@ impl DockView {
                 );
                 sub.present(a.sheets.shown(k, &a.player, now), at, alpha);
             }
+        }
+    }
+
+    /// The pointer left the tile of `old` for that of `new` (apps): their
+    /// canvases with `hover` ease there or back. The tile's whole tree
+    /// is hovered (it isn't hit-tested).
+    fn hover_tiles(&mut self, old: Option<&str>, new: Option<&str>) {
+        let now = anim::now();
+        let mut moved = false;
+        for (app, on) in [(old, false), (new, true)] {
+            if let Some(a) = app.and_then(|app| self.tile_anims.get_mut(app)) {
+                moved |= a.player.set_hover(None, on, now);
+            }
+        }
+        if moved {
+            self.kick();
         }
     }
 
@@ -2776,7 +2794,8 @@ impl DockView {
         if hovered == self.hovered {
             return;
         }
-        self.hovered = hovered;
+        let old = std::mem::replace(&mut self.hovered, hovered);
+        self.hover_tiles(old.as_deref(), self.hovered.clone().as_deref());
         if self.hovered.is_none() {
             self.cancel_label_timer();
             self.label_on = false;

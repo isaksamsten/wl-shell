@@ -393,6 +393,8 @@ impl<'a> Builder<'a> {
                 t: &h,
                 path: &format!("{path}.hover"),
             })?),
+            // A canvas's `hover = v`: where its value goes while hovered.
+            v if kind == "canvas" && num(&v).is_some() => None,
             _ => return Err(p.err("hover", "expected a table of props")),
         };
         node.key = match p.get("key")? {
@@ -765,16 +767,26 @@ impl<'a> Builder<'a> {
         let mirror = p.bool("mirror")?;
         let transition = p.num("transition")?;
         let lv = live(p)?;
+        let from = p.num("from")?;
+        let hover = match p.get("hover")? {
+            Value::Table(_) => None,
+            _ => p.num("hover")?,
+        };
+        let easing = p.pick("easing", &Easing::ALL)?;
         let Some(n) = p.num("frames")? else {
             if looped.is_some()
                 || value.is_some()
                 || mirror.is_some()
                 || transition.is_some()
                 || lv.is_some()
+                || from.is_some()
+                || hover.is_some()
+                || easing.is_some()
             {
                 return Err(p.err(
                     "frames",
-                    "`loop`, `value`, `transition`, `live` and `mirror` need `frames`",
+                    "`loop`, `value`, `transition`, `live`, `mirror`, `from`, `hover` and \
+                     `easing` need `frames`",
                 ));
             }
             return Ok(Kind::Canvas {
@@ -793,8 +805,11 @@ impl<'a> Builder<'a> {
                 if period < anim::MIN_LOOP as f64 {
                     return Err(p.err("loop", &format!("at least {} seconds", anim::MIN_LOOP)));
                 }
-                if transition.is_some() || lv.is_some() {
-                    return Err(p.err("loop", "a loop takes no `transition` or `live`"));
+                if transition.is_some() || lv.is_some() || easing.is_some() {
+                    return Err(p.err("loop", "a loop takes no `transition`, `easing` or `live`"));
+                }
+                if from.is_some() || hover.is_some() {
+                    return Err(p.err("loop", "a loop takes no `from` or `hover`"));
                 }
                 Drive::Loop {
                     period: period as f32,
@@ -805,6 +820,9 @@ impl<'a> Builder<'a> {
                 if mirror.is_some() {
                     return Err(p.err("mirror", "only a `loop` mirrors"));
                 }
+                if lv.is_some() && (from.is_some() || hover.is_some()) {
+                    return Err(p.err("live", "a live value takes no `from` or `hover`"));
+                }
                 Drive::Value {
                     value: match lv {
                         Some(_) => value,
@@ -812,6 +830,9 @@ impl<'a> Builder<'a> {
                     },
                     transition: transition.unwrap_or(0.0).max(0.0) as f32,
                     live: lv,
+                    from: from.map(|v| v.clamp(0.0, 1.0)),
+                    hover: hover.map(|v| v.clamp(0.0, 1.0)),
+                    easing: easing.unwrap_or_default(),
                 }
             }
             _ => return Err(p.err("frames", "needs exactly one of `loop` and `value`")),
@@ -1018,6 +1039,54 @@ impl UserData for Recorder {
                     .unwrap_or_default(),
             })
         });
+        m.add_method_mut("image", |_, r, t: Table| {
+            let p = Props {
+                t: &t,
+                path: "image",
+            };
+            let e = mlua::Error::runtime;
+            let source = image_source(&p).map_err(e)?;
+            r.push(Cmd::Image {
+                source,
+                x: p.f32("x").map_err(e)?.unwrap_or(0.0),
+                y: p.f32("y").map_err(e)?.unwrap_or(0.0),
+                w: p.f32("w").map_err(e)?.unwrap_or(0.0).max(0.0),
+                h: p.f32("h").map_err(e)?.unwrap_or(0.0).max(0.0),
+                radius: p.f32("radius").map_err(e)?.unwrap_or(0.0).max(0.0),
+                opacity: p.f32("opacity").map_err(e)?.unwrap_or(1.0).clamp(0.0, 1.0),
+            })
+        });
+    }
+}
+
+/// `c:image{}`'s source: exactly one of `app`, `icon`, `src` (a local
+/// file) and `pixels`.
+fn image_source(p: &Props) -> R<canvas::ImageSource> {
+    use canvas::ImageSource as S;
+    let mut found = Vec::new();
+    if let Some(app) = p.string("app")? {
+        found.push(S::App(app));
+    }
+    if let Some(icon) = p.string("icon")? {
+        found.push(S::Icon(icon));
+    }
+    if let Some(src) = p.string("src")? {
+        // A canvas's frames are painted once: an image that would
+        // arrive later would never show.
+        if images::remote(&src) {
+            return Err(p.err("src", "only local files (a canvas paints once)"));
+        }
+        found.push(S::File(src));
+    }
+    if let Some(px) = pixels(p)? {
+        found.push(S::Pixels(px));
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        _ => Err(format!(
+            "{}: needs exactly one of `app`, `icon`, `src` and `pixels`",
+            p.path
+        )),
     }
 }
 
@@ -1122,6 +1191,94 @@ mod tests {
     }
 
     #[test]
+    fn canvases_record_images() {
+        let (lua, _, _) = build("return nil");
+        let record_one = |code: &str| -> R<Vec<Cmd>> {
+            let v: Value = lua
+                .load(format!(
+                    "return dock.ui.canvas{{ draw = function(c) {code} end }}"
+                ))
+                .eval()
+                .unwrap();
+            let mut b = Builder::new(&lua).unwrap();
+            match b.root(v)?.unwrap().kind {
+                Kind::Canvas { commands, .. } => Ok(commands),
+                k => panic!("{k:?}"),
+            }
+        };
+        let cmds = record_one(
+            "c:image{ app = 'firefox', x = 30, y = 40, w = 26, h = 26 }
+             c:image{ icon = 'mail-unread-symbolic', w = 10, h = 10, radius = 2, opacity = 0.5 }
+             c:image{ src = '~/a.png', w = 10, h = 10 }
+             c:image{ pixels = { 1, 1, 4, true, 8, 4, '\\1\\2\\3\\4' }, w = 10, h = 10 }",
+        )
+        .unwrap();
+        assert_eq!(
+            cmds[0],
+            Cmd::Image {
+                source: canvas::ImageSource::App("firefox".into()),
+                x: 30.0,
+                y: 40.0,
+                w: 26.0,
+                h: 26.0,
+                radius: 0.0,
+                opacity: 1.0,
+            }
+        );
+        assert!(matches!(
+            &cmds[1],
+            Cmd::Image { source: canvas::ImageSource::Icon(n), radius: 2.0, opacity: 0.5, .. }
+                if n == "mail-unread-symbolic"
+        ));
+        assert!(matches!(
+            &cmds[2],
+            Cmd::Image { source: canvas::ImageSource::File(s), .. } if s == "~/a.png"
+        ));
+        assert!(matches!(
+            &cmds[3],
+            Cmd::Image { source: canvas::ImageSource::Pixels(p), .. } if p.width == 1
+        ));
+        // Exactly one source, and no remote ones.
+        let err = |code: &str| record_one(code).unwrap_err();
+        assert!(err("c:image{ w = 1, h = 1 }").contains("exactly one"));
+        assert!(err("c:image{ app = 'a', icon = 'b' }").contains("exactly one"));
+        assert!(err("c:image{ src = 'https://example.com/a.png' }").contains("local"));
+        assert!(err("c:image{ pixels = 3 }").contains("pixels"));
+    }
+
+    #[test]
+    fn value_canvases_from_hover_and_easing() {
+        let (_lua, tree, _) = build(
+            "return dock.ui.canvas{ frames = 4, value = 0.5, from = 0, hover = 1,
+               transition = 700, easing = 'linear', draw = function(c, t) end }",
+        );
+        let node = tree.unwrap().unwrap();
+        let Kind::Canvas { anim: Some(a), .. } = &node.kind else {
+            panic!()
+        };
+        assert_eq!(
+            a.drive,
+            Drive::Value {
+                value: 0.5,
+                transition: 700.0,
+                live: None,
+                from: Some(0.0),
+                hover: Some(1.0),
+                easing: Easing::Linear,
+            }
+        );
+        // A number is the canvas's, not a hover look.
+        assert_eq!(node.hover, None);
+        assert!(node.kind.hovers());
+        let (_lua, tree, _) = build(
+            "return dock.ui.canvas{ frames = 2, value = 0, easing = 'in-out',
+               hover = { opacity = 0.5 } }",
+        );
+        let node = tree.unwrap().unwrap();
+        assert!(node.hover.is_some() && !node.kind.hovers());
+    }
+
+    #[test]
     fn animated_canvases_sample_their_frames() {
         let frames = |code: &str| {
             let (_lua, tree, _) = build(code);
@@ -1159,14 +1316,7 @@ mod tests {
             "return dock.ui.canvas{ frames = 3, value = 0.9, transition = 300,
                draw = function(c, t) c:rotate(t) end }",
         );
-        assert_eq!(
-            a.drive,
-            Drive::Value {
-                value: 0.9,
-                transition: 300.0,
-                live: None
-            }
-        );
+        assert_eq!(a.drive, Drive::value(0.9, 300.0));
         assert_eq!(a.frames[2], [Cmd::Rotate(1.0)]);
         assert_eq!(still, [Cmd::Rotate(1.0)]);
         // A mirrored loop has both ends.
@@ -1232,6 +1382,15 @@ mod tests {
         assert!(canvas("frames = 4, loop = 0.1").contains("at least"));
         assert!(canvas("frames = 4, loop = 1, transition = 3").contains("loop"));
         assert!(canvas("frames = 4, value = 1, mirror = true").contains("mirror"));
+        assert!(canvas("hover = 1").contains("need `frames`"));
+        assert!(canvas("from = 0").contains("need `frames`"));
+        assert!(canvas("easing = 'linear'").contains("need `frames`"));
+        assert!(canvas("frames = 4, loop = 1, hover = 1").contains("loop"));
+        assert!(canvas("frames = 4, loop = 1, from = 0").contains("loop"));
+        assert!(canvas("frames = 4, loop = 1, easing = 'linear'").contains("loop"));
+        assert!(canvas("frames = 4, value = 0, live = {}, hover = 1").contains("live"));
+        assert!(canvas("frames = 4, value = 0, easing = 'bouncy'").contains("not one of"));
+        assert!(canvas("frames = 4, value = 0, hover = 'x'").contains("hover"));
         // Every frame's commands count.
         assert!(
             canvas(

@@ -369,6 +369,46 @@ pub struct Live {
     pub at: f64,
 }
 
+/// How an eased value moves from where it is to where it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Easing {
+    /// Fast, then slowing (cubic).
+    #[default]
+    Out,
+    /// At a steady rate.
+    Linear,
+    /// Slow, fast, slow (cubic).
+    InOut,
+}
+
+impl Easing {
+    /// Every easing, with its name in Lua.
+    pub const ALL: [(&'static str, Easing); 3] = [
+        ("out", Easing::Out),
+        ("linear", Easing::Linear),
+        ("in-out", Easing::InOut),
+    ];
+
+    /// How far along (0 to 1) it is a share `p` of the way in time.
+    pub fn at(self, p: f64) -> f64 {
+        let p = p.clamp(0.0, 1.0);
+        match self {
+            Easing::Out => {
+                let q = 1.0 - p;
+                1.0 - q * q * q
+            }
+            Easing::Linear => p,
+            Easing::InOut => match p < 0.5 {
+                true => 4.0 * p * p * p,
+                false => {
+                    let q = -2.0 * p + 2.0;
+                    1.0 - q * q * q / 2.0
+                }
+            },
+        }
+    }
+}
+
 /// What plays an animated canvas: what its parameter `t` is when.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drive {
@@ -382,7 +422,27 @@ pub enum Drive {
         value: f64,
         transition: f32,
         live: Option<Live>,
+        /// The first time its key shows, it eases from this to `value`
+        /// (else it shows `value` at once).
+        from: Option<f64>,
+        /// While hovered, it eases to this instead of `value`.
+        hover: Option<f64>,
+        easing: Easing,
     },
+}
+
+impl Drive {
+    /// A value drive with nothing but its value and transition.
+    pub fn value(value: f64, transition: f32) -> Self {
+        Drive::Value {
+            value,
+            transition,
+            live: None,
+            from: None,
+            hover: None,
+            easing: Easing::Out,
+        }
+    }
 }
 
 impl Drive {
@@ -611,6 +671,12 @@ impl Kind {
             Kind::Slider { transition, .. } => *transition > 0.0,
             _ => false,
         }
+    }
+
+    /// Whether it moves when hovered: a value canvas with `hover`.
+    pub fn hovers(&self) -> bool {
+        matches!(self, Kind::Canvas { anim: Some(a), .. }
+            if matches!(a.drive, Drive::Value { hover: Some(_), .. }))
     }
 
     /// Whether it changes as time passes: animated, or live.

@@ -406,14 +406,19 @@ every app's notifications come to the dock. A new one rises out of the
 dock as a [banner](#banners), and the history opens out of the dock as an
 [area](#areas): grouped by app, the newest first, each with its time and
 actions, and a swipe or `×` to dismiss it, with **Clear all** and a do
-not disturb switch at the top. Pinned as `@notifications`, a bell counts
-the notifications that came since the history was last open; a click on
-it opens the history, a middle click turns do not disturb on or off.
+not disturb switch at the top. Pinned as `@notifications`, the tile is a
+tray with a card for each app with notifications that came since the
+history was last open: the newest app's on top with its icon, a count on
+the cards of apps with more than one, critical ones red, and at most
+five, the bottom one saying how many more there are. A new one's card
+drops onto the pile; under the pointer, the top three fan out; under do
+not disturb, a frosted sheet covers the tray. A click on it opens the
+history, a middle click turns do not disturb on or off.
 
 ```toml
 [plugin.notifications]         # The server; required
 
-[widget.notifications]         # The bell, shown while `@notifications` is pinned
+[widget.notifications]         # The card stack, shown while `@notifications` is pinned
 name = "Notifications"
 ```
 
@@ -422,7 +427,7 @@ wl-dock emit --topic notifications.toggle   # Open or close the history
 wl-dock emit --topic notifications.dnd      # Do not disturb on or off
 ```
 
-Another notification server owns the name until it stops, and the bell
+Another notification server owns the name until it stops, and the tile
 and its label say which one does (`mako is the notification server`);
 once it stops, the plugin takes the name. Stop it, and keep it from
 starting: remove it from your compositor's autostart, and mask its
@@ -456,16 +461,16 @@ the name. The plugin implements the
 New notifications draw the eye until the history opens (the `attention`
 option), and over a hidden dock, glow at the screen edge.
 
-| Option      | Default     | Meaning                                                                                                                 |
-| ----------- | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                  |
-| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                         |
-| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)          |
-| `color`     | `"accent"`  | Attention color                                                                                                         |
-| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                           |
-| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                   |
-| `attention` | `"bounce"`  | `"bounce"` (the bell hops), `"pulse"` (the panel pulses, then stays lit), `"badge"` (a dot instead of the count), `"none"` |
-| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three      |
+| Option      | Default     | Meaning                                                                                                                    |
+| ----------- | ----------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                     |
+| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                            |
+| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)             |
+| `color`     | `"accent"`  | Attention color                                                                                                            |
+| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                              |
+| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                      |
+| `attention` | `"drop"`    | `"drop"` (the new card drops onto the stack, and a hidden dock glows at its edge; `"bounce"` means it too), `"pulse"` (the drop, and the panel pulses, then stays lit), `"badge"` (the drop, and a dot on the tile), `"none"` (neither) |
+| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three        |
 
 Other plugins post through [messages](#messages) rather than D-Bus:
 
@@ -531,13 +536,13 @@ default). The plugin never approves anything by itself. The hook formats
 live in the plugin's `AGENTS` table, so another agent, or a new version
 of a hook's output, is an edit to the plugin.
 
-| Option          | Default     | Meaning                                                        |
-| --------------- | ----------- | -------------------------------------------------------------- |
-| `terminal`      | —           | App ID of the terminal the agents run in, for **Terminal**     |
-| `color`         | `"#e5a50a"` | Attention color while a prompt waits                           |
-| `notify`        | `"accent"`  | Attention color for notifications without `notifications`      |
-| `preview_lines` | `40`        | Lines of a preview before it is cut                            |
-| `log`           | `true`      | Decisions go into the notification history                     |
+| Option          | Default     | Meaning                                                    |
+| --------------- | ----------- | ---------------------------------------------------------- |
+| `terminal`      | —           | App ID of the terminal the agents run in, for **Terminal** |
+| `color`         | `"#e5a50a"` | Attention color while a prompt waits                       |
+| `notify`        | `"accent"`  | Attention color for notifications without `notifications`  |
+| `preview_lines` | `40`        | Lines of a preview before it is cut                        |
+| `log`           | `true`      | Decisions go into the notification history                 |
 
 **Terminal** and a click on a notification bring forward the terminal's
 window whose title contains the project's folder name, else its most
@@ -834,7 +839,7 @@ A plugin draws the eye to itself with `dock.attention{…}`, and stops with
 
 ```lua
 dock.attention{
-  style = 'pulse',     -- 'pulse', 'bounce' or 'badge'
+  style = 'pulse',     -- 'pulse', 'bounce', 'badge' or 'glow'
   color = 'accent',    -- A theme color or a CSS color ('#e5a50a')
   pulses = 3,          -- Pulses (or hops) before it stays lit; 0: for ever
   reveal = false,      -- Also bring a hidden dock back, and hold it
@@ -849,6 +854,10 @@ dock.attention.clear('build')   -- Without a key: all of the plugin's
   standalone widget's (`@name`), or on an app, the app's. With
   `pulses = 0` it hops until cleared.
 - **`badge`**: a dot in the color at the item's corner, until cleared.
+- **`glow`**: nothing on a shown dock; only the glow over a hidden one's
+  edge (below). For a plugin that moves its own tile instead, as
+  `notifications` drops a card onto its stack. With `reveal = true` the
+  dock comes back and then nothing shows on it, as asked.
 - **A hidden dock** (autohide) glows, whatever the style: light in the
   color rises over the screen edge from where the panel hides, breathing
   as a pulse does, then stays dimly lit until the attention is cleared or
@@ -935,10 +944,10 @@ function P.on_area_closed(key, why)   -- 'dismissed' or 'replaced'
 end
 ```
 
-| Kind     | Opened by                                  | Keyboard                    | Closes                                                 |
-| -------- | ------------------------------------------ | --------------------------- | ------------------------------------------------------ |
+| Kind     | Opened by                                  | Keyboard                      | Closes                                                 |
+| -------- | ------------------------------------------ | ----------------------------- | ------------------------------------------------------ |
 | `prompt` | Something outside (an agent waiting)       | On a click, or `area --focus` | Only by the plugin, or Escape once it has the keyboard |
-| `panel`  | The user (a click, a key binding, a topic) | Its own while open          | A click outside, Escape, or the plugin                 |
+| `panel`  | The user (a click, a key binding, a topic) | Its own while open            | A click outside, Escape, or the plugin                 |
 
 - **One at a time.** Prompts queue (high first, then oldest), and the one
   that shows says `1 of 3`; the waiting ones' attentions stay on. A panel
@@ -948,7 +957,7 @@ end
 - **It holds the dock.** A hidden dock comes back while the area shows.
 - **Prompts are safe.** They never take the keyboard by themselves, so a
   stray Enter typed in a terminal does nothing; bind `wl-dock area
-  --focus` to a key to answer from the keyboard. For `arm` ms after it
+--focus` to a key to answer from the keyboard. For `arm` ms after it
   opens, a prompt's buttons are dimmed and take no clicks, so a click
   meant for the dock doesn't land on Allow.
 - **Answering an ask.** The dock doesn't know which ask a prompt is for:
@@ -1023,22 +1032,22 @@ wl-dock area --dismiss   # Close it, as Escape does
 All hooks are optional. A plugin needs at least one of `icon`, `label`,
 `popup` or `on_click` to be a widget.
 
-| Hook            | Called                                                          | Returns / gets                                                          |
-| --------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `setup(opts)`   | Once, after the file loads                                      | `opts`: the placement's options                                         |
-| `label()`       | On load and after `dock.redraw()`                               | A string (trimmed, at most 200 characters), or `nil` for the item's own |
-| `icon(tile)`    | On load, after `dock.redraw()`, on tile changes                 | A [UI tree](#ui-trees), or `nil` for the item's own                     |
-| `popup()`       | When the popup opens and after `dock.redraw()` while it is open | A UI tree, or `nil` for no popup                                        |
-| `on_open()`     | When the popup opens                                            |                                                                         |
-| `on_close()`    | When the popup closes                                           |                                                                         |
-| `on_click(btn)` | A standalone widget's item is clicked (left: see `popup_on`)    | `btn`: `'left'` or `'middle'`                                           |
-| `on_app()`      | `dock.app` gained names (see above)                             |                                                                         |
-| `on_message(msg, reply)` | A message on one of its `topics` (see [Messages](#messages)) | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
-| `on_cancel(id)` | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                              |
-| `banner(key)`   | When a banner shows, and after `dock.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet          |
-| `area(key)`     | When an area opens, and after `dock.redraw()`                   | Its tree (see [Areas](#areas))                                          |
-| `on_banner_closed(key, why)` | A banner went by itself                            | `why`: `'timeout'`, `'dismissed'` or `'replaced'`                       |
-| `on_area_closed(key, why)`   | An area went by itself                             | `why`: `'dismissed'` or `'replaced'`                                    |
+| Hook                         | Called                                                          | Returns / gets                                                             |
+| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `setup(opts)`                | Once, after the file loads                                      | `opts`: the placement's options                                            |
+| `label()`                    | On load and after `dock.redraw()`                               | A string (trimmed, at most 200 characters), or `nil` for the item's own    |
+| `icon(tile)`                 | On load, after `dock.redraw()`, on tile changes                 | A [UI tree](#ui-trees), or `nil` for the item's own                        |
+| `popup()`                    | When the popup opens and after `dock.redraw()` while it is open | A UI tree, or `nil` for no popup                                           |
+| `on_open()`                  | When the popup opens                                            |                                                                            |
+| `on_close()`                 | When the popup closes                                           |                                                                            |
+| `on_click(btn)`              | A standalone widget's item is clicked (left: see `popup_on`)    | `btn`: `'left'` or `'middle'`                                              |
+| `on_app()`                   | `dock.app` gained names (see above)                             |                                                                            |
+| `on_message(msg, reply)`     | A message on one of its `topics` (see [Messages](#messages))    | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
+| `on_cancel(id)`              | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                                 |
+| `banner(key)`                | When a banner shows, and after `dock.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet             |
+| `area(key)`                  | When an area opens, and after `dock.redraw()`                   | Its tree (see [Areas](#areas))                                             |
+| `on_banner_closed(key, why)` | A banner went by itself                                         | `why`: `'timeout'`, `'dismissed'` or `'replaced'`                          |
+| `on_area_closed(key, why)`   | An area went by itself                                          | `why`: `'dismissed'` or `'replaced'`                                       |
 
 The plugin table also takes these keys:
 
@@ -1178,12 +1187,10 @@ error in `items()`, or in the `emit` call.
 | `dock.spawn(argv, opts)`           | Run a process. `opts.on_line(line)` gets each line of its stdout, `opts.on_exit(code)` its exit code (`nil` if killed by a signal). Returns a handle with `:kill()` |
 | `dock.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
 | `dock.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
-| `dock.write(path, text)`           | Replace a file's text (`~/` expands, folders are made, at most 16 MiB); written aside and renamed, so readers never see half. Returns `true`, or `nil, err`         |
 | `dock.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
 | `dock.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |
 | `dock.json.encode(v)`              | Lua to JSON                                                                                                                                                         |
 | `dock.clipboard(text)`             | Copy `text` to the clipboard                                                                                                                                        |
-| `dock.raise(app, title)`           | Bring forward the most recent window of `app` (a Wayland app ID, any case), one whose title contains `title` if there is one; uses `[integration] activate-command` |
 | `dock.span(s)`                     | Set the tile's span: `'normal'`, `'wide'`, `'extra-wide'` or `{ horizontal =, vertical = }`                                                                         |
 | `dock.now()`                       | Unix time in seconds, with a fraction. This is the clock `live.at` uses                                                                                             |
 | `dock.app`                         | The app behind the widget, or `nil` (see [above](#standalone-or-on-an-app))                                                                                         |
@@ -1192,14 +1199,13 @@ error in `items()`, or in the `emit` call.
 | `dock.dbus.session()`, `.system()` | [D-Bus clients](#d-bus)                                                                                                                                             |
 | `dock.tz.*`                        | `os.time` and `os.date` in any time zone. See [Time zones](#time-zones)                                                                                             |
 | `dock.emit(topic, payload)`        | Send a message to the other plugins that take `topic`. See [Messages](#messages)                                                                                    |
-| `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                      |
-| `dock.attention{…}`                | Draw the eye to the plugin: a pulsing panel, a bouncing or badged item, a glow over a hidden dock's edge. See [Attention](#attention)                                |
+| `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                     |
+| `dock.attention{…}`                | Draw the eye to the plugin: a pulsing panel, a bouncing or badged item, a glow over a hidden dock's edge. See [Attention](#attention)                               |
 | `dock.attention.clear(key)`        | Clear the attention `key`; without one, all of the plugin's                                                                                                         |
 | `dock.banner.show{…}`              | Show (or update) a banner; its tree comes from `banner(key)`. See [Banners](#banners)                                                                               |
 | `dock.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |
 | `dock.area.open{…}`                | Open (or update) an area; returns a handle with `key` and `close()`. See [Areas](#areas)                                                                            |
 | `dock.area.close(key)`             | Close the area `key`; without one, all of the plugin's                                                                                                              |
-| `dock.activation_token(app)`       | An activation token for `app`, in a click's handler (see [Interaction](#interaction))                                                                               |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.
@@ -1213,8 +1219,7 @@ Plugins have Lua's `string`, `table`, `math`, `utf8` and `coroutine`
 libraries, plus `os.time`, `os.date`, `os.clock`, `os.difftime` and
 `os.getenv`. They don't have `io`, `debug`, `package`, `os.execute`,
 `dofile`, `loadfile` or `string.dump`, and `load` only accepts source text.
-Read files with `dock.read`, write them with `dock.write`, and run
-commands with `dock.spawn` or `dock.run`.
+Read files with `dock.read` and run commands with `dock.spawn` or `dock.run`.
 
 `print(...)` writes to the dock's log.
 
@@ -1461,6 +1466,7 @@ pointing down. Angles are in radians, clockwise. A canvas can hold at most
 | `c:arc{x, y, r, from, to, pie}`                       | An arc from `from` to `to` (radians from 3 o'clock); with `pie = true`, closed through the center                                                          |
 | `c:path{d = 'M 0 0 L 10 10 Z'}`                       | SVG path data (relative commands and arcs too)                                                                                                             |
 | `c:text{'12', x, y, size, color, bold, align}`        | One line of text. Its `align` edge and vertical middle are at (`x`, `y`). `size` defaults to 12. It moves and scales with the transform but doesn't rotate |
+| `c:image{app \| icon \| src \| pixels, x, y, w, h, radius, opacity}` | An image in the box, all of it showing and turned with the transform: `app`, a desktop entry's icon; `icon`, a theme icon (a `-symbolic` one in the text color); `src`, a local file (not a URL: a canvas is painted once); `pixels`, a D-Bus image. Exactly one of the four |
 | `c:save()`, `c:restore()`                             | Push and pop the transform                                                                                                                                 |
 | `c:translate(x, y)`, `c:rotate(a)`, `c:scale(x[, y])` | Transform what comes next                                                                                                                                  |
 
@@ -1480,6 +1486,38 @@ c:rotate(minutes * math.pi / 30)
 c:line{ x1 = 0, y1 = 0, x2 = 0, y2 = -40, stroke = dock.theme.text, width = 3, cap = 'round' }
 c:restore()
 ```
+
+#### Animation
+
+With `frames = n` (2 to 60), `draw(c, t)` is called `n` times while the
+tree is built, with `t` from 0 to 1, and the dock plays those frames (each
+painted once): a frame costs no Lua and no paint. Give the canvas a `key`
+so it keeps playing across new trees. What drives `t` is one of:
+
+| Props                                                     | `t`                                                                                                                       |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `loop = seconds`, `mirror`                                | Runs from 0 to 1 every `loop` seconds, for as long as the canvas shows; with `mirror = true`, back to 0 over another loop |
+| `value = v`, `transition = ms`, `easing`, `from`, `hover` | Is `v`, eased from the value shown to a new one over `transition` ms                                                      |
+| `value = v`, `live = { rate, at }`                        | Moves on its own: `v` at `at` (`dock.now()`), `rate` a second, wrapping at 1                                              |
+
+A value canvas's ease is `easing = 'out'` (the default: fast, then
+slowing), `'linear'` (steady: for a `draw` that brings its own motion,
+such as gravity and a bounce) or `'in-out'`. The first time its key
+shows, it shows `value` at once; with `from = v`, it eases there from `v`
+instead, so a new key plays an entrance once. With `hover = v`, it eases
+to `v` while the pointer is on it (on a dock tile: on the tile) and back
+when the pointer leaves. Neither goes with `loop` or `live`. One `t` can
+carry two motions: the `notifications` card stack drops a card in over
+0 to 0.5, rests at `value = 0.5`, and fans out over 0.5 to 1 with
+`hover = 1`:
+
+```lua
+ui.canvas{ key = 'stack:' .. newest_id, frames = 60, value = 0.5,
+  from = fresh and 0 or nil, hover = 1, transition = 700, easing = 'linear',
+  draw = function(c, t) --[[ t < 0.5: the drop; t > 0.5: the fan ]] end }
+```
+
+With `[widgets] animations = false`, values jump and loops stand still.
 
 ### D-Bus
 
@@ -1581,7 +1619,7 @@ return {
   `call:reply(…)` or `call:fail(…)` within 25 s; after that, the caller gets
   an error. Each call is answered once.
 - **Signals** are declared with their types; `obj:signal(name, args, {
-  dest = sender })` sends one, to everyone or to `dest`.
+dest = sender })` sends one, to everyone or to `dest`.
 - **Properties** are `{ type, get = fn, set = fn }`; `get()` returns the
   value and `set(value)` takes a new one (leave either out for read-only or
   write-only). `obj:changed(name)` (or a list of names) sends

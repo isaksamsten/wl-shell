@@ -657,6 +657,77 @@ fn canvases() {
     both("canvases", col(8.0, vec![row(8.0, vec![big, small])]));
 }
 
+/// `c:image{}`: an app's icon, a theme icon, a file and pixels, the
+/// last two turned and cut round; a missing one draws nothing.
+#[test]
+fn canvas_images() {
+    use ui::ImageSource;
+    let image = |source, x: f32, y: f32, radius: f32, opacity: f32| Cmd::Image {
+        source,
+        x,
+        y,
+        w: 40.0,
+        h: 40.0,
+        radius,
+        opacity,
+    };
+    let cmds = vec![
+        image(ImageSource::App("firefox".into()), 5.0, 5.0, 0.0, 1.0),
+        image(
+            ImageSource::Icon("mail-unread-symbolic".into()),
+            55.0,
+            5.0,
+            0.0,
+            1.0,
+        ),
+        Cmd::Save,
+        Cmd::Translate(25.0, 75.0),
+        Cmd::Rotate(0.3),
+        image(ImageSource::File("~/a.png".into()), -20.0, -20.0, 6.0, 1.0),
+        Cmd::Restore,
+        image(
+            ImageSource::Pixels(gradient(8, 8, [40, 200, 90], false)),
+            55.0,
+            55.0,
+            20.0,
+            0.5,
+        ),
+        image(ImageSource::File("missing".into()), 0.0, 0.0, 0.0, 1.0),
+    ];
+    let node = sized(canvas(cmds), 100.0, 100.0);
+    let tree = col(0.0, vec![node]);
+    let r = popup(tree.clone(), 1);
+    // The app icon's middle is opaque; the gap between the images shows
+    // what is under the canvas.
+    let px = |x: u32, y: u32| {
+        let i = ((y * r.image.width + x) * 4) as usize;
+        r.image.data[i..i + 4].to_vec()
+    };
+    assert_eq!(px(12 + 25, 12 + 25)[3], 255);
+    assert_eq!(px(12 + 50, 12 + 50), px(2, 2));
+    both("canvas_images", tree);
+}
+
+/// Pixels hash by where they are and their size, not every byte.
+#[test]
+fn canvas_pixels_hash_cheaply() {
+    let big = gradient(512, 512, [1, 2, 3], false);
+    let cmd = Cmd::Image {
+        source: ui::ImageSource::Pixels(big),
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+        radius: 0.0,
+        opacity: 1.0,
+    };
+    let printed = format!("{cmd:?}");
+    assert!(
+        printed.len() < 300 && printed.contains("512x512"),
+        "{printed}"
+    );
+}
+
 #[test]
 fn controls() {
     let label = |s: &str| text(s, TextStyle::Body);

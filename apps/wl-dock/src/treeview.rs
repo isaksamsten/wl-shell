@@ -801,8 +801,19 @@ impl TreeView {
     }
 
     /// The state changed from `before`: repaint the tree if that shows
-    /// in it, else only the live layers it touches.
+    /// in it, else only the live layers it touches. A canvas with `hover`
+    /// eases there or back (its sheet plays from the next tick, which
+    /// the tree's paint sets).
     fn repaint(&mut self, before: &ui::State) {
+        if before.hovered != self.state.hovered {
+            let now = anim::now();
+            if let Some(k) = &before.hovered {
+                self.player.set_hover(Some(k), false, now);
+            }
+            if let Some(k) = &self.state.hovered {
+                self.player.set_hover(Some(k), true, now);
+            }
+        }
         let after = &self.state;
         let mut touched: Vec<Option<String>> = Vec::new();
         if before.hovered != after.hovered {

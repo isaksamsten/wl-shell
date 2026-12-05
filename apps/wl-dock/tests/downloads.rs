@@ -385,14 +385,7 @@ fn on_a_browser_only_its_own_downloads_show() {
             .unwrap();
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(
-            p.disc(),
-            Some(Some(Drive::Value {
-                value: 0.42,
-                transition: 300.0,
-                live: None
-            }))
-        );
+        assert_eq!(p.disc(), Some(Some(Drive::value(0.42, 300.0))));
 
         // Finished: Show in folder asks the file manager for its URI.
         std::fs::rename(dir.join("b z.zip.crdownload"), dir.join("b z.zip")).unwrap();

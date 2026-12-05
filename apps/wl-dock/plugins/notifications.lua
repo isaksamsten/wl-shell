@@ -4,10 +4,15 @@
 --
 --   [plugin.notifications]        # The server; required
 --
---   [widget.notifications]        # The bell (`wl-dock pin @notifications`)
+--   [widget.notifications]        # The card stack (`wl-dock pin @notifications`)
 --   name = "Notifications"
 --
--- A left click on the bell opens or closes the history, a middle click
+-- The tile is a tray with a card for each app with unread notifications
+-- (its icon on the top one, a count on those with more than one, red for
+-- critical ones); a new one drops onto the pile, and the pile fans out
+-- under the pointer. Under do not disturb a frosted sheet covers it.
+--
+-- A left click on the tile opens or closes the history, a middle click
 -- turns do not disturb on or off. So do these, for key bindings:
 --
 --   wl-dock emit --topic notifications.toggle
@@ -35,10 +40,11 @@
 --   color      Attention color (default "accent")
 --   critical   Critical notifications' color (default "#e01b24")
 --   sounds     Play the sounds notifications ask for (default true)
---   attention  How unread ones show on the dock: "bounce" (default: the
---              bell hops), "pulse" (the panel pulses and stays lit),
---              "badge" (a dot on the bell instead of the count) or "none".
---              Each glows over a hidden dock's edge until the history opens
+--   attention  How a new one shows on the dock: "drop" (default: its card
+--              drops onto the stack; "bounce" means it too), "pulse" (the
+--              drop, and the panel pulses and stays lit), "badge" (the drop,
+--              and a dot on the tile) or "none" (neither). Each but "none"
+--              glows over a hidden dock's edge until the history opens
 --   rules      Per app name or desktop entry, any of banner, sound and
 --              history set to false:
 --              rules = { Spotify = { banner = false, sound = false } }
@@ -78,7 +84,7 @@ local opts = {
 	color = "accent",
 	critical = "#e01b24",
 	sounds = true,
-	attention = "bounce",
+	attention = "drop",
 }
 local rules = {} -- by lowercased app name or desktop entry
 
@@ -97,6 +103,9 @@ local closed_at = 0 -- when it was last closed by a click outside
 local expanded = {} -- groups shown whole, by key
 local canberra = true -- canberra-gtk-play may be there
 local saving -- the timer that saves the history
+-- Set when a notification arrives (`attend(true)`), cleared once the
+-- next tile is drawn: only then does the top card drop in.
+local fresh = false
 local state_file
 
 -- -- helpers -----------------------------------------------------------------
@@ -237,15 +246,18 @@ end
 
 -- -- attention -----------------------------------------------------------------
 
--- Light the dock for what is unread (`fresh`: one just came), or stop.
-local function attend(fresh)
+-- Light the dock for what is unread (`new`: one just came, and its card
+-- drops onto the stack), or stop.
+local function attend(new)
 	local count, critical = unread()
 	if count == 0 or opts.attention == "none" then
 		dock.attention.clear("unread")
-	elseif fresh then
+	elseif new then
+		fresh = true
 		dock.attention({
 			key = "unread",
-			style = opts.attention,
+			-- The drop is the stack's own: the dock only glows while hidden.
+			style = opts.attention == "drop" and "glow" or opts.attention,
 			color = critical and opts.critical or opts.color,
 			pulses = 1,
 		})
@@ -505,7 +517,7 @@ local function toggle(want)
 		return
 	end
 	if want then
-		-- The click that closed it (outside it, on the bell) reopens nothing.
+		-- The click that closed it (outside it, on the tile) reopens nothing.
 		if dock.now() - closed_at < 0.4 then
 			return
 		end
@@ -718,6 +730,9 @@ function P.setup(o)
 	end
 	if o.attention == "pulse" or o.attention == "badge" or o.attention == "none" then
 		opts.attention = o.attention
+	elseif o.attention == "drop" or o.attention == "bounce" then
+		-- (`bounce`, as it was called: the drop.)
+		opts.attention = "drop"
 	end
 	if type(o.rules) == "table" then
 		for app, r in pairs(o.rules) do
@@ -828,40 +843,244 @@ function P.label()
 	return text
 end
 
--- -- the bell ----------------------------------------------------------------
+-- -- the card stack ----------------------------------------------------------
 
-local BELL = "M 50 18 C 37 18 30 28 30 40 L 30 56 L 22 66 L 22 70 L 78 70 L 78 66 L 70 56 L 70 40 C 70 28 63 18 50 18 Z"
+-- The tile is a tray; each sender with unread notifications is a card in
+-- it, the newest on top. A new one drops in (`t` 0 to 0.5), the pile
+-- rests at 0.5, and fans out under the pointer (0.5 to 1).
 
-local function draw_bell(c)
-	local off = owner == "exists" or owner == "taken" or owner == "error"
-	local ink = (dnd or off) and theme.muted or theme.text
-	c:circle({ x = 50, y = 50, r = 48, fill = theme.surface })
-	c:path({ d = BELL, fill = ink })
-	c:circle({ x = 50, y = 15, r = 4, fill = ink })
-	c:path({ d = "M 42 74 A 8 8 0 0 0 58 74 Z", fill = ink })
-	if dnd then
-		-- A crescent: a disc with a bite out of it.
-		c:path({
-			d = "M 78 58 A 16 16 0 1 0 92 82 A 13 13 0 1 1 78 58 Z",
-			fill = theme.accent,
-		})
+local CARD_W, CARD_H = 50, 36
+-- The most cards drawn, how far apart they lie, and the fan's pivot.
+local PILE, STEP = 5, 7
+local PIVOT_X, PIVOT_Y = 50, 84
+local FAN = { { 0 }, { -10, 10 }, { -18, 0, 18 } }
+local PAPER, EDGE = "#f6f5f4", "#0000002e"
+-- Letter discs' colors, picked by the app's name.
+local DISCS = { "#3584e4", "#2ec27e", "#e5a50a", "#c061cb", "#ff7800", "#986a44", "#1c71d8", "#e01b24" }
+-- The unread notifications by sender (`group_key`), as cards, the one
+-- with the newest notification last.
+local function stack_cards()
+	local by, order = {}, {}
+	for i, n in ipairs(list) do
+		if n.unread then
+			local key = group_key(n)
+			local c = by[key]
+			if not c then
+				c = { key = key, count = 0, critical = false }
+				by[key] = c
+				order[#order + 1] = c
+			end
+			c.count = c.count + 1
+			c.critical = c.critical or n.urgency == CRITICAL
+			-- The group's newest notification gives the icon.
+			c.app, c.desktop, c.icon = n.app, n.desktop, n.icon
+			c.pixels = n.icon_pixels or n.pixels
+			c.newest, c.last = n.id, i
+		end
 	end
-	if off then
-		c:line({ x1 = 24, y1 = 24, x2 = 76, y2 = 80, stroke = theme.muted, width = 6, cap = "round" })
+	table.sort(order, function(a, b)
+		return a.last < b.last
+	end)
+	return order
+end
+
+-- A small number from `s`, the same every time.
+local function hash(s)
+	local h = 5381
+	for i = 1, #s do
+		h = (h * 33 + s:byte(i)) % 2147483647
+	end
+	return h
+end
+
+local function smooth(x)
+	x = math.max(0, math.min(1, x))
+	return x * x * (3 - 2 * x)
+end
+
+-- The drop at `u` (0 to 1): how high the card is above its place, and
+-- how much it is squashed (0 to 1) as it lands.
+local IMPACT, SECOND = 0.55, 0.82
+local function drop(u)
+	local function bump(at, width)
+		return math.max(0, 1 - math.abs(u - at) / width)
+	end
+	local height
+	if u < IMPACT then
+		-- Falling with gravity.
+		local f = u / IMPACT
+		height = 64 * (1 - f * f)
+	elseif u < SECOND then
+		-- One bounce.
+		height = 7 * math.sin(math.pi * (u - IMPACT) / (SECOND - IMPACT))
+	else
+		height = 0
+	end
+	return height, bump(IMPACT, 0.08) + 0.35 * bump(SECOND, 0.06)
+end
+
+local function looks_like_file(s)
+	return s:match("^/") or s:match("^~") or s:match("^file://")
+end
+
+-- Card `card`'s icon in the box at (`x`, `y`), `size` square.
+local function card_icon(c, card, x, y, size)
+	local box = { x = x, y = y, w = size, h = size }
+	local function with(t)
+		for k, v in pairs(box) do
+			t[k] = v
+		end
+		return t
+	end
+	if card.desktop then
+		c:image(with({ app = card.desktop }))
+	elseif card.icon and looks_like_file(card.icon) then
+		c:image(with({ src = card.icon }))
+	elseif card.icon and not card.icon:match("://") then
+		c:image(with({ icon = card.icon }))
+	elseif card.pixels then
+		c:image(with({ pixels = card.pixels, radius = size / 5 }))
+	else
+		local name = card.app ~= "" and card.app or "?"
+		local disc = DISCS[hash(name:lower()) % #DISCS + 1]
+		c:circle({ x = x + size / 2, y = y + size / 2, r = size / 2, fill = disc })
+		local letter = name:match("[%w\128-\255][\128-\191]*") or "?"
+		c:text({ letter:upper(), x = x + size / 2, y = y + size / 2, size = size * 0.6, bold = true, align = "center", color = "#ffffff" })
+	end
+end
+
+local function chip(c, x, y, text, fill, ink)
+	local r = #text > 2 and 10 or 8
+	c:circle({ x = x, y = y, r = r, fill = fill, stroke = EDGE, width = 1 })
+	c:text({ text, x = x, y = y, size = #text > 2 and 9 or 11, bold = true, align = "center", color = ink })
+end
+
+-- Card `card` with its bottom centre at (`x`, `y`) after the turns,
+-- squashed by `squash` around its bottom edge. `face`: with its icon
+-- and count; `more`: how many cards aren't drawn under it.
+local function draw_card(c, card, place, face, more)
+	c:save()
+	c:translate(place.pivot_x, place.pivot_y)
+	c:rotate(place.turn)
+	c:translate(place.x, place.y)
+	c:rotate(place.tilt)
+	c:scale(1, 1 - 0.1 * place.squash)
+	local fill = card.critical and opts.critical or PAPER
+	c:rect({ x = -CARD_W / 2, y = -CARD_H, w = CARD_W, h = CARD_H, radius = 6, fill = fill, stroke = EDGE, width = 1 })
+	if face then
+		card_icon(c, card, -13, -CARD_H / 2 - 13, 26)
+	end
+	if face and card.count > 1 then
+		local text = card.count > 99 and "99+" or tostring(card.count)
+		if card.critical then
+			chip(c, CARD_W / 2 - 3, -CARD_H + 3, text, "#ffffff", opts.critical)
+		else
+			chip(c, CARD_W / 2 - 3, -CARD_H + 3, text, theme.badge, theme.badge_text)
+		end
+	end
+	if more > 0 then
+		chip(c, -CARD_W / 2 + 3, -CARD_H + 3, "+" .. more, theme.muted, theme.surface)
+	end
+	c:restore()
+end
+
+-- The tray, behind the cards and in front of them.
+local function tray_back(c, off)
+	c:rect({ x = 2, y = 2, w = 96, h = 96, radius = 22, fill = theme.surface })
+	c:rect({ x = 14, y = 60, w = 72, h = 26, radius = 6, fill = off and theme.track or theme.inset })
+end
+
+local LIP = "M 8 72 L 92 72 L 86 90 Q 85 92 82 92 L 18 92 Q 15 92 14 90 Z"
+
+local function tray_front(c, off)
+	c:path({ d = LIP, fill = theme.surface })
+	c:path({ d = LIP, fill = off and theme.hover or theme.track, stroke = theme.border, width = 1 })
+end
+
+-- Do not disturb: a frosted sheet over the tray, with a small moon.
+local function frost(c)
+	c:rect({ x = 6, y = 18, w = 88, h = 76, radius = 14, fill = theme.surface, stroke = theme.border, width = 1 })
+	c:line({ x1 = 18, y1 = 52, x2 = 40, y2 = 30, stroke = theme.hover, width = 4, cap = "round" })
+	c:line({ x1 = 26, y1 = 60, x2 = 52, y2 = 34, stroke = theme.hover, width = 2, cap = "round" })
+	c:path({ d = "M 70 34 A 12 12 0 1 0 82 52 A 9.5 9.5 0 1 1 70 34 Z", fill = theme.accent })
+end
+
+-- `draw(c, t)` of the stack of `cards`, as `state` says (`dnd`, `off`).
+local function draw_stack(cards, state)
+	local shown = {}
+	for i = math.max(1, #cards - PILE + 1), #cards do
+		shown[#shown + 1] = cards[i]
+	end
+	local hidden = #cards - #shown
+	return function(c, t)
+		t = t or 0.5
+		tray_back(c, state.off)
+		local height, squash, f = 0, 0, 0
+		if t < 0.5 then
+			height, squash = drop(t * 2)
+		else
+			f = smooth((t - 0.5) * 2)
+		end
+		local dip = squash * 0.1 * CARD_H / 3
+		local fan = FAN[math.min(3, #shown)] or {}
+		-- The fanned cards, newest at the centre of three: by place
+		-- from the top, their angle.
+		local order = #fan == 3 and { 2, 1, 3 } or { 1, 2 }
+		for i, card in ipairs(shown) do
+			local from_top = #shown - i + 1
+			local h = hash(card.key)
+			local place = {
+				pivot_x = PIVOT_X,
+				pivot_y = PIVOT_Y,
+				turn = 0,
+				x = (h % 7) - 3,
+				y = -(i - 1) * STEP,
+				tilt = math.rad((h % 401) / 100 - 2),
+				squash = 0,
+			}
+			local top = from_top == 1
+			if top then
+				place.y = place.y - height
+				place.squash = squash
+			else
+				place.y = place.y + dip
+			end
+			local fanned = from_top <= #fan and f > 0
+			if fanned then
+				local k = #fan == 1 and 1 or order[from_top]
+				place.turn = math.rad(f * fan[k])
+				place.y = place.y - f * 8
+				place.x = place.x * (1 - f)
+				place.tilt = place.tilt * (1 - f)
+			end
+			draw_card(c, card, place, top or (fanned and f > 0.3), i == 1 and hidden or 0)
+		end
+		tray_front(c, state.off)
+		if state.dnd then
+			frost(c)
+		end
+		if state.off then
+			c:line({ x1 = 22, y1 = 22, x2 = 78, y2 = 82, stroke = theme.muted, width = 6, cap = "round" })
+		end
 	end
 end
 
 function P.icon()
-	local bell = ui.canvas({ draw = draw_bell })
-	local count = unread()
-	if count == 0 or opts.attention == "badge" then
-		return bell
-	end
-	return ui.stack({
-		align = "top-right",
-		bell,
-		ui.box({ variant = "badge", ui.text({ count > 99 and "99+" or count, style = "caption" }) }),
+	local cards = stack_cards()
+	local top = cards[#cards]
+	local off = owner == "exists" or owner == "taken" or owner == "error"
+	local tree = ui.canvas({
+		key = "stack:" .. (top and top.newest or 0),
+		frames = 60,
+		value = 0.5,
+		from = fresh and #cards > 0 and 0 or nil,
+		hover = #cards > 0 and 1 or nil,
+		transition = 700,
+		easing = "linear",
+		draw = draw_stack(cards, { dnd = dnd, off = off }),
 	})
+	fresh = false
+	return tree
 end
 
 -- -- trees -------------------------------------------------------------------

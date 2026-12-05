@@ -26,11 +26,11 @@ use std::sync::Arc;
 
 use cosmic_text::{Align as TAlign, Attrs, Buffer, Metrics, Shaping, Weight, Wrap};
 use resvg::tiny_skia::{
-    FillRule, FilterQuality, IntSize, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint,
-    SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode,
+    Stroke, Transform,
 };
 
-use super::canvas;
+use super::canvas::{self, pixmap_of};
 use super::layout::{self, Bounds, Laid, Rect};
 use super::tree::{
     BoxVariant, ButtonVariant, Color, Fit, Kind, Live, Node, TextAlign, TextStyle, Theme,
@@ -579,24 +579,6 @@ fn stroke_rounded(pm: &mut Pixmap, r: (f32, f32, f32, f32), radius: f32, width: 
     }
 }
 
-/// `img` (premultiplied BGRA) as a pixmap, its color replaced by `tint`.
-fn pixmap_of(img: &Image, tint: Option<u32>) -> Option<Pixmap> {
-    let size = IntSize::from_wh(img.width, img.height)?;
-    let mut data = Vec::with_capacity(img.data.len());
-    let tint = tint.map(|c| c.to_be_bytes().map(|v| v as f32 / 255.0));
-    for px in img.data.as_chunks::<4>().0 {
-        match tint {
-            Some([r, g, b, a]) => {
-                let alpha = px[3] as f32 / 255.0 * a;
-                let c = |v: f32| (v * alpha * 255.0).round() as u8;
-                data.extend_from_slice(&[c(r), c(g), c(b), (alpha * 255.0).round() as u8]);
-            }
-            None => data.extend_from_slice(&[px[2], px[1], px[0], px[3]]),
-        }
-    }
-    Pixmap::from_vec(data, size)
-}
-
 /// Draw `src` into the box `r` (pixels) as `fit` says, cut to a rounded
 /// rect of `radius`.
 fn draw_pixmap(
@@ -815,7 +797,7 @@ impl Painter<'_> {
         };
         if live
             && let Some(key) = key
-            && (n.kind.interactive() || n.handlers.any() || n.hover.is_some())
+            && (n.kind.interactive() || n.handlers.any() || n.hover.is_some() || n.kind.hovers())
             && let Some(visible) = intersect(
                 self.visible,
                 Rect {
@@ -1024,8 +1006,9 @@ impl Painter<'_> {
                 let (vw, vh) = (viewbox.0.max(1e-3), viewbox.1.max(1e-3));
                 let base = Transform::from_row(r.2 / vw, 0.0, 0.0, r.3 / vh, r.0, r.1);
                 let t = &mut *self.text;
+                let res = &mut *self.res;
                 let font = &theme.font;
-                canvas::paint(commands, pm, base, theme, alpha, &mut |pm, l| {
+                let mut text = |pm: &mut Pixmap, l: canvas::Label| {
                     let size = l.size.max(1.0);
                     let weight = if l.bold { 700 } else { 400 };
                     let b = shape(t, l.text, font, size, weight, None, TextAlign::Start, None);
@@ -1036,7 +1019,14 @@ impl Painter<'_> {
                         TextAlign::End => l.x - w,
                     };
                     draw_text(t, pm, &b, x, l.y - line_height(size) / 2.0, l.rgba);
-                });
+                };
+                let mut image = |source: &canvas::ImageSource, px: u32| match source {
+                    canvas::ImageSource::App(app) => res.app_icon(app, px),
+                    canvas::ImageSource::Icon(name) => res.icon(name, px),
+                    canvas::ImageSource::File(src) => res.image(src),
+                    canvas::ImageSource::Pixels(p) => Some(p.clone()),
+                };
+                canvas::paint(commands, pm, base, theme, alpha, &mut text, &mut image);
             }
             Kind::Slider {
                 value,

@@ -4,13 +4,47 @@
 //! Angles are radians, clockwise (y is down); `arc` starts at 3 o'clock
 //! like an HTML canvas, while a `rotate(a)` turns a line drawn along -y
 //! (12 o'clock) clockwise, as clock hands do. Stroke widths are in
-//! viewbox units too, so they scale with the canvas.
+//! viewbox units too, so they scale with the canvas. Images are drawn
+//! with the transform, turn included, from the painter's resources at
+//! the pixel size they show at.
+
+use std::sync::Arc;
 
 use resvg::tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, Path, PathBuilder, Pattern, Pixmap,
+    SpreadMode, Stroke, Transform,
 };
 
 use super::tree::{Color, TextAlign, Theme};
+use crate::image::Image;
+
+/// Where a canvas's image comes from.
+#[derive(Clone, PartialEq)]
+pub enum ImageSource {
+    /// A desktop entry's icon.
+    App(String),
+    /// A theme icon.
+    Icon(String),
+    /// A local file (`~/` expands, `file://` URLs).
+    File(String),
+    /// Decoded image data (a D-Bus image).
+    Pixels(Arc<Image>),
+}
+
+/// Commands are hashed by their `Debug` (`anim::sheet_key`): pixels by
+/// where they are and their size, not every byte.
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageSource::App(s) => f.debug_tuple("App").field(s).finish(),
+            ImageSource::Icon(s) => f.debug_tuple("Icon").field(s).finish(),
+            ImageSource::File(s) => f.debug_tuple("File").field(s).finish(),
+            ImageSource::Pixels(p) => {
+                write!(f, "Pixels({:p}, {}x{})", Arc::as_ptr(p), p.width, p.height)
+            }
+        }
+    }
+}
 
 /// How a stroke's ends look.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +129,17 @@ pub enum Cmd {
         bold: bool,
         align: TextAlign,
     },
+    /// An image in the box (`x`, `y`, `w`, `h`), all of it showing
+    /// (centred, its aspect kept), cut round to `radius`.
+    Image {
+        source: ImageSource,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        opacity: f32,
+    },
 }
 
 /// The most commands a canvas keeps.
@@ -167,7 +212,8 @@ pub(crate) struct Label<'a> {
 }
 
 /// Paint `cmds` on `pixmap` under `base` (viewbox to pixels), with every
-/// alpha times `alpha`; texts go to `text`.
+/// alpha times `alpha`; texts go to `text`, and images come from `image`
+/// (about the size in pixels asked for).
 pub(crate) fn paint(
     cmds: &[Cmd],
     pixmap: &mut Pixmap,
@@ -175,6 +221,7 @@ pub(crate) fn paint(
     theme: &Theme,
     alpha: f32,
     text: &mut dyn FnMut(&mut Pixmap, Label),
+    image: &mut dyn FnMut(&ImageSource, u32) -> Option<Arc<Image>>,
 ) {
     let mut stack: Vec<Transform> = Vec::new();
     let mut t = base;
@@ -293,8 +340,75 @@ pub(crate) fn paint(
                     },
                 );
             }
+            Cmd::Image {
+                source,
+                x,
+                y,
+                w,
+                h,
+                radius,
+                opacity,
+            } => {
+                if *w <= 0.0 || *h <= 0.0 {
+                    continue;
+                }
+                let k = (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
+                let px = (w.max(*h) * k).round().clamp(1.0, 2048.0) as u32;
+                let Some(img) = image(source, px) else {
+                    continue;
+                };
+                // Symbolic icons take the text's color.
+                let tint = match source {
+                    ImageSource::Icon(name) if name.ends_with("-symbolic") => {
+                        Some(theme.get(super::tree::ThemeColor::Text))
+                    }
+                    _ => None,
+                };
+                let Some(src) = pixmap_of(&img, tint) else {
+                    continue;
+                };
+                let (iw, ih) = (src.width() as f32, src.height() as f32);
+                let s = (w / iw).min(h / ih);
+                let (dw, dh) = (iw * s, ih * s);
+                let (dx, dy) = (x + (w - dw) / 2.0, y + (h - dh) / 2.0);
+                let Some(path) = crate::doc::rounded(dx, dy, dw, dh, radius.min(dw.min(dh) / 2.0))
+                else {
+                    continue;
+                };
+                let paint = Paint {
+                    shader: Pattern::new(
+                        src.as_ref(),
+                        SpreadMode::Pad,
+                        FilterQuality::Bicubic,
+                        (opacity * alpha).clamp(0.0, 1.0),
+                        Transform::from_row(s, 0.0, 0.0, s, dx, dy),
+                    ),
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                pixmap.fill_path(&path, &paint, FillRule::Winding, t, None);
+            }
         }
     }
+}
+
+/// `img` (premultiplied BGRA) as a pixmap (premultiplied RGBA), its
+/// color replaced by `tint`.
+pub(crate) fn pixmap_of(img: &Image, tint: Option<u32>) -> Option<Pixmap> {
+    let size = IntSize::from_wh(img.width, img.height)?;
+    let mut data = Vec::with_capacity(img.data.len());
+    let tint = tint.map(|c| c.to_be_bytes().map(|v| v as f32 / 255.0));
+    for px in img.data.as_chunks::<4>().0 {
+        match tint {
+            Some([r, g, b, a]) => {
+                let alpha = px[3] as f32 / 255.0 * a;
+                let c = |v: f32| (v * alpha * 255.0).round() as u8;
+                data.extend_from_slice(&[c(r), c(g), c(b), (alpha * 255.0).round() as u8]);
+            }
+            None => data.extend_from_slice(&[px[2], px[1], px[0], px[3]]),
+        }
+    }
+    Pixmap::from_vec(data, size)
 }
 
 pub(crate) fn solid(rgba: u32) -> Paint<'static> {

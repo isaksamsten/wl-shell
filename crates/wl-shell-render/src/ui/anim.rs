@@ -10,21 +10,22 @@
 //!
 //! `Player` keeps what playing needs between trees, by node key: when a
 //! loop started (kept while its frames stay the same, so a tree that only
-//! changes a label doesn't restart a spinner), and each easing value's
-//! way from the value shown to its new one. It knows nothing of surfaces
-//! or timers: the host asks it what a node shows at a time (`t`, `frame`,
-//! `values`) and how soon that changes (`due`).
+//! changes a label doesn't restart a spinner), each easing value's way
+//! from the value shown to its new one, and what is hovered (a value
+//! canvas with `hover` eases there while it is). It knows nothing of
+//! surfaces or timers: the host asks it what a node shows at a time
+//! (`t`, `frame`, `values`) and how soon that changes (`due`).
 //!
 //! Times are seconds on the host's clock (`State::now`, the clock of
 //! `Live::at`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hasher};
 
 use super::layout::Bounds;
 use super::paint::{self, Request, Resources};
-use super::tree::{Drive, Frames, Kind, Node};
+use super::tree::{Drive, Easing, Frames, Kind, Node};
 use crate::image::Image;
 use crate::text::Text;
 
@@ -67,10 +68,26 @@ pub fn sheet_key(req: &Request) -> u64 {
     hash_debug(&(&req.tree, req.bounds, req.scale, &req.theme))
 }
 
-/// Ease-out (cubic) from 0 to 1.
-fn ease_out(p: f64) -> f64 {
-    let q = 1.0 - p.clamp(0.0, 1.0);
-    1.0 - q * q * q
+/// What a value goes to and how: a node's, as the latest tree has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Target {
+    value: f64,
+    /// Where it goes while hovered instead.
+    hover: Option<f64>,
+    /// Where it starts the first time it shows.
+    from: Option<f64>,
+    /// Ms.
+    transition: f32,
+    easing: Easing,
+}
+
+impl Target {
+    fn to(&self, hovered: bool) -> f64 {
+        match (hovered, self.hover) {
+            (true, Some(h)) => h,
+            _ => self.value,
+        }
+    }
 }
 
 /// 0 to 1 every `period`, and with `mirror` back over another.
@@ -93,6 +110,7 @@ struct Ease {
     start: f64,
     /// Seconds.
     length: f64,
+    easing: Easing,
 }
 
 impl Ease {
@@ -102,6 +120,7 @@ impl Ease {
             to: v,
             start: now,
             length: 0.0,
+            easing: Easing::Out,
         }
     }
 
@@ -110,7 +129,7 @@ impl Ease {
             return self.to;
         }
         let p = ((now - self.start) / self.length).max(0.0);
-        self.from + (self.to - self.from) * ease_out(p)
+        self.from + (self.to - self.from) * self.easing.at(p)
     }
 
     fn moving(&self, now: f64) -> bool {
@@ -118,13 +137,59 @@ impl Ease {
     }
 }
 
-/// What a node's eased value and its transition are, if it eases.
-fn easing(kind: &Kind) -> Option<(f64, f32)> {
+/// The way to `to` for a value that is on its way `was` (None: it first
+/// shows), as `t` says, at `now`.
+fn ease_to(was: Option<&Ease>, to: f64, t: &Target, enabled: bool, now: f64) -> Ease {
+    let moving = enabled && t.transition > 0.0;
+    let length = t.transition as f64 / 1000.0;
+    match was {
+        None => match t.from {
+            Some(from) if moving && from != to => Ease {
+                from,
+                to,
+                start: now,
+                length,
+                easing: t.easing,
+            },
+            _ => Ease::still(to, now),
+        },
+        Some(e) if e.to == to => *e,
+        Some(_) if !moving => Ease::still(to, now),
+        Some(e) => Ease {
+            from: e.at(now),
+            to,
+            start: now,
+            length,
+            easing: t.easing,
+        },
+    }
+}
+
+/// What a node's eased value goes to, if it eases.
+fn easing(kind: &Kind) -> Option<Target> {
+    let plain = |value: f64, transition: f32| Target {
+        value,
+        hover: None,
+        from: None,
+        transition,
+        easing: Easing::Out,
+    };
     match kind {
         Kind::Canvas { anim: Some(a), .. } => match a.drive {
             Drive::Value {
-                value, transition, ..
-            } => Some((value, transition)),
+                value,
+                transition,
+                from,
+                hover,
+                easing,
+                ..
+            } => Some(Target {
+                value,
+                hover,
+                from,
+                transition,
+                easing,
+            }),
             Drive::Loop { .. } => None,
         },
         Kind::Progress {
@@ -135,7 +200,7 @@ fn easing(kind: &Kind) -> Option<(f64, f32)> {
         }
         | Kind::Slider {
             value, transition, ..
-        } if *transition > 0.0 => Some((*value, *transition)),
+        } if *transition > 0.0 => Some(plain(*value, *transition)),
         _ => None,
     }
 }
@@ -148,7 +213,11 @@ pub struct Player {
     enabled: bool,
     /// When each loop (or sweeping bar) started, and its frames' hash.
     loops: HashMap<String, (u64, f64)>,
-    eases: HashMap<String, Ease>,
+    eases: HashMap<String, (Ease, Target)>,
+    /// The keys hovered (kept across trees).
+    hovered: HashSet<String>,
+    /// Everything is hovered (a dock tile under the pointer).
+    hover_all: bool,
 }
 
 impl Default for Player {
@@ -163,6 +232,8 @@ impl Player {
             enabled,
             loops: HashMap::new(),
             eases: HashMap::new(),
+            hovered: HashSet::new(),
+            hover_all: false,
         }
     }
 
@@ -174,16 +245,50 @@ impl Player {
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
         if !on {
-            for e in self.eases.values_mut() {
+            for (e, _) in self.eases.values_mut() {
                 *e = Ease::still(e.to, e.start);
             }
         }
     }
 
+    fn is_hovered(&self, key: &str) -> bool {
+        self.hover_all || self.hovered.contains(key)
+    }
+
+    /// Node `key` (None: every node) is hovered now, or no longer
+    /// (`on`). A value canvas with `hover` eases there, or back, from
+    /// where it is. True if one starts moving.
+    pub fn set_hover(&mut self, key: Option<&str>, on: bool, now: f64) -> bool {
+        match (key, on) {
+            (None, on) => self.hover_all = on,
+            (Some(k), true) => {
+                self.hovered.insert(k.to_string());
+            }
+            (Some(k), false) => {
+                self.hovered.remove(k);
+            }
+        }
+        let (all, hovered, enabled) = (self.hover_all, &self.hovered, self.enabled);
+        let mut moved = false;
+        for (k, (e, t)) in self.eases.iter_mut() {
+            if t.hover.is_none() {
+                continue;
+            }
+            let to = t.to(all || hovered.contains(k));
+            let new = ease_to(Some(e), to, t, enabled, now);
+            if new != *e {
+                *e = new;
+                moved = true;
+            }
+        }
+        moved
+    }
+
     /// A new tree shows the animated `nodes` (by key) at `now`. A loop
     /// keeps its phase if its frames are the same; a value eases from the
-    /// one shown to its new one (the first time, it shows at once).
-    /// What isn't among them is forgotten.
+    /// one shown to its new one (the first time, it shows at once, or
+    /// eases from its `from`). What is hovered stays so. What isn't
+    /// among them is forgotten.
     pub fn sync<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>, now: f64) {
         let mut loops = HashMap::new();
         let mut eases = HashMap::new();
@@ -206,19 +311,11 @@ impl Player {
                 };
                 loops.insert(key.clone(), (hash, start));
             }
-            if let Some((value, ms)) = easing(&n.kind) {
-                let e = match self.eases.get(key) {
-                    None => Ease::still(value, now),
-                    Some(e) if e.to == value => *e,
-                    Some(_) if !self.enabled || ms <= 0.0 => Ease::still(value, now),
-                    Some(e) => Ease {
-                        from: e.at(now),
-                        to: value,
-                        start: now,
-                        length: ms as f64 / 1000.0,
-                    },
-                };
-                eases.insert(key.clone(), e);
+            if let Some(t) = easing(&n.kind) {
+                let to = t.to(self.is_hovered(key));
+                let was = self.eases.get(key).map(|(e, _)| e);
+                let e = ease_to(was, to, &t, self.enabled, now);
+                eases.insert(key.clone(), (e, t));
             }
         }
         self.loops = loops;
@@ -227,7 +324,7 @@ impl Player {
 
     /// The value node `key` shows at `now`, if it eases.
     pub fn eased(&self, key: &str, now: f64) -> Option<f64> {
-        self.eases.get(key).map(|e| e.at(now))
+        self.eases.get(key).map(|(e, _)| e.at(now))
     }
 
     /// A loop's (or sweeping bar's) position at `now`, 0 to 1.
@@ -301,7 +398,7 @@ impl Player {
         let key = n.key.as_deref();
         let easing = key
             .and_then(|k| self.eases.get(k))
-            .is_some_and(|e| e.moving(now));
+            .is_some_and(|(e, _)| e.moving(now));
         let due = match &n.kind {
             Kind::Canvas { anim: Some(a), .. } => {
                 let steps = a.frames.len().max(1) as f64;
@@ -422,12 +519,21 @@ mod tests {
     }
 
     fn ring(value: f64) -> Node {
+        canvas("ring", 61, Drive::value(value, 300.0), 0.0)
+    }
+
+    /// The card stack's canvas: at rest at 0.5, dropping in from 0, and
+    /// fanning out to 1 while hovered.
+    fn stack(key: &str, from: Option<f64>) -> Node {
         let drive = Drive::Value {
-            value,
-            transition: 300.0,
+            value: 0.5,
+            transition: 1000.0,
             live: None,
+            from,
+            hover: Some(1.0),
+            easing: Easing::Linear,
         };
-        canvas("ring", 61, drive, 0.0)
+        canvas(key, 61, drive, 0.0)
     }
 
     fn frames_of(n: &Node) -> &Frames {
@@ -546,6 +652,9 @@ mod tests {
                 rate: 1.0 / 60.0,
                 at: 100.0,
             }),
+            from: None,
+            hover: None,
+            easing: Easing::Out,
         };
         let n = canvas("sweep", 60, drive, 0.0);
         let mut p = Player::default();
@@ -553,6 +662,73 @@ mod tests {
         assert_eq!(p.frame(&n, 100.0), 30);
         assert_eq!(p.frame(&n, 130.0), 0);
         assert_eq!(p.due(&n, 100.0, 0.01), Some(1.0));
+    }
+
+    #[test]
+    fn from_plays_once_when_a_key_first_shows() {
+        let mut p = Player::default();
+        p.sync([&stack("a", Some(0.0))], 10.0);
+        // Linear: halfway in time, halfway there.
+        assert!((p.t(&stack("a", Some(0.0)), 10.5) - 0.25).abs() < 1e-9);
+        assert_eq!(p.t(&stack("a", Some(0.0)), 11.0), 0.5);
+        // The same key again: no new drop.
+        p.sync([&stack("a", Some(0.0))], 11.0);
+        assert_eq!(p.t(&stack("a", Some(0.0)), 11.0), 0.5);
+        assert_eq!(p.due(&stack("a", Some(0.0)), 11.0, 0.01), None);
+        // A new key drops again; without `from`, it shows at once.
+        p.sync([&stack("b", Some(0.0))], 12.0);
+        assert_eq!(p.t(&stack("b", Some(0.0)), 12.0), 0.0);
+        p.sync([&stack("c", None)], 12.0);
+        assert_eq!(p.t(&stack("c", None), 12.0), 0.5);
+        // Off, it jumps.
+        let mut off = Player::new(false);
+        off.sync([&stack("a", Some(0.0))], 10.0);
+        assert_eq!(off.t(&stack("a", Some(0.0)), 10.0), 0.5);
+    }
+
+    #[test]
+    fn easings() {
+        assert_eq!(Easing::Linear.at(0.3), 0.3);
+        assert!(Easing::Out.at(0.3) > 0.3);
+        assert!(Easing::InOut.at(0.3) < 0.3 && Easing::InOut.at(0.7) > 0.7);
+        for e in [Easing::Out, Easing::Linear, Easing::InOut] {
+            assert_eq!((e.at(0.0), e.at(1.0)), (0.0, 1.0));
+            assert!((e.at(0.5) - 0.5).abs() < 0.4);
+        }
+        assert_eq!(Easing::InOut.at(0.5), 0.5);
+    }
+
+    #[test]
+    fn hovering_eases_there_and_back() {
+        let mut p = Player::default();
+        let n = stack("s", None);
+        p.sync([&n], 0.0);
+        assert_eq!(p.t(&n, 0.0), 0.5);
+        // Hovered: on to 1.
+        assert!(p.set_hover(Some("s"), true, 0.0));
+        assert!((p.t(&n, 0.5) - 0.75).abs() < 1e-9);
+        assert_eq!(p.due(&n, 0.5, 0.01), Some(0.01));
+        // A new tree keeps it hovered and on its way.
+        p.sync([&n], 0.5);
+        assert!((p.t(&n, 0.5) - 0.75).abs() < 1e-9);
+        assert_eq!(p.t(&n, 1.0), 1.0);
+        // Left mid-way back: from where it is.
+        assert!(p.set_hover(Some("s"), false, 1.0));
+        assert!((p.t(&n, 1.25) - 0.875).abs() < 1e-9);
+        assert_eq!(p.t(&n, 3.0), 0.5);
+        // All hovered (a tile): the same; other keys don't touch it.
+        assert!(!p.set_hover(Some("other"), true, 3.0));
+        assert!(p.set_hover(None, true, 3.0));
+        assert_eq!(p.t(&n, 4.0), 1.0);
+        assert!(!p.set_hover(None, true, 4.0));
+        // A canvas without `hover` stays where it is.
+        let r = ring(0.2);
+        p.sync([&n, &r], 4.0);
+        assert_eq!(p.t(&r, 4.0), 0.2);
+        // Hovered as it first shows: it starts there.
+        let fresh = stack("t", None);
+        p.sync([&fresh], 5.0);
+        assert_eq!(p.t(&fresh, 5.0), 1.0);
     }
 
     #[test]

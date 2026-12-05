@@ -9,9 +9,10 @@
 //! | `attention.clear(key)`   | Clears it; without a key, all of the plugin's.                           |
 //!
 //! `attention{ style = 'pulse', color = 'accent', pulses = 3, reveal =
-//! false, key = 'default' }`: `style` is `'pulse'`, `'bounce'` or
-//! `'badge'`; `color` a theme color's name or a CSS color; `pulses` how
-//! many times it pulses (or bounces) before it stays lit, 0 for ever;
+//! false, key = 'default' }`: `style` is `'pulse'`, `'bounce'`, `'badge'`
+//! or `'glow'` (only the glow over a hidden host surface's edge, nothing
+//! on a shown one); `color` a theme color's name or a CSS color; `pulses`
+//! how many times it pulses (or bounces) before it stays lit, 0 for ever;
 //! `reveal` also brings a hidden host surface back. A state's attentions
 //! are cleared when it goes (it fails, reloads or stops).
 
@@ -42,13 +43,17 @@ pub enum AttentionStyle {
     Bounce,
     /// A dot on the plugin's item.
     Badge,
+    /// Only the glow over a hidden host surface's edge; nothing while it
+    /// shows.
+    Glow,
 }
 
 impl AttentionStyle {
-    pub const ALL: [AttentionStyle; 3] = [
+    pub const ALL: [AttentionStyle; 4] = [
         AttentionStyle::Pulse,
         AttentionStyle::Bounce,
         AttentionStyle::Badge,
+        AttentionStyle::Glow,
     ];
 
     /// Its name in Lua.
@@ -57,6 +62,7 @@ impl AttentionStyle {
             AttentionStyle::Pulse => "pulse",
             AttentionStyle::Bounce => "bounce",
             AttentionStyle::Badge => "badge",
+            AttentionStyle::Glow => "glow",
         }
     }
 
@@ -126,7 +132,7 @@ pub(crate) fn read(opts: Option<&Table>) -> mlua::Result<Attention> {
         None => AttentionStyle::default(),
         Some(s) => AttentionStyle::from_name(&s).ok_or_else(|| {
             err(format!(
-                "style: expected 'pulse', 'bounce' or 'badge', got {s:?}"
+                "style: expected 'pulse', 'bounce', 'badge' or 'glow', got {s:?}"
             ))
         })?,
     };
@@ -238,6 +244,8 @@ mod tests {
         assert_eq!(a.color, Color::Rgba(0xe5a50aff));
         assert_eq!((a.pulses, a.reveal, a.key.as_str()), (0, true, "agent"));
         assert_eq!(read_code("return { pulses = 2.0 }").unwrap().pulses, 2);
+        let glow = read_code("return { style = 'glow' }").unwrap();
+        assert_eq!(glow.style, AttentionStyle::Glow);
         let e = |code: &str| read_code(code).unwrap_err().to_string();
         assert!(e("return { style = 'shake' }").contains("style"));
         assert!(e("return { color = 'nope' }").contains("color"));

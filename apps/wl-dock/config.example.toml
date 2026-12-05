@@ -336,8 +336,9 @@
 
 # The notification server (instead of mako, dunst or swaync, which must
 # be stopped): banners rise out of the dock, and the history opens out
-# of it. `wl-dock pin @notifications` for the bell (a click opens the
-# history, a middle click is do not disturb), or bind
+# of it. `wl-dock pin @notifications` for the card stack (a card per app
+# with unread notifications; a click opens the history, a middle click
+# is do not disturb), or bind
 # `wl-dock emit --topic notifications.toggle` / `notifications.dnd`.
 #[plugin.notifications]
 #timeout = 5000                  # ms a banner shows by default
@@ -346,10 +347,10 @@
 #color = "accent"                # Attention color
 #critical = "#e01b24"            # Critical notifications' color
 #sounds = true                   # sound-file / sound-name with canberra-gtk-play
-#attention = "bounce"            # bounce, pulse, badge or none
+#attention = "drop"              # drop, pulse, badge or none
 #rules = { Spotify = { banner = false, sound = false } }   # Also history = false
 
-#[widget.notifications]          # The bell
+#[widget.notifications]          # The card stack
 #name = "Notifications"
 
 # Approve coding agents' tool calls from a prompt out of the dock (see the
