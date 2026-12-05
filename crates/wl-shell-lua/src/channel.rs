@@ -217,12 +217,43 @@ impl MessageReply {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PopupEvent {
     Click,
     Toggle(bool),
     Change(f64),
     Commit(f64),
+    Link(std::sync::Arc<str>),
+    Swipe(Swipe),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swipe {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Swipe {
+    pub fn from_delta(dx: f32, dy: f32) -> Self {
+        if dx.abs() >= dy.abs() {
+            if dx < 0.0 { Self::Left } else { Self::Right }
+        } else if dy < 0.0 {
+            Self::Up
+        } else {
+            Self::Down
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
 }
 
 impl RequestKind {
@@ -289,12 +320,32 @@ pub enum Reply {
     Done,
 }
 
+/// A one-shot activation request scoped to the user's input that called a hook.
+pub struct Activation(Box<dyn FnOnce(Option<String>) -> Option<String> + Send>);
+
+impl Activation {
+    pub fn new(f: impl FnOnce(Option<String>) -> Option<String> + Send + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    pub(crate) fn token(self, app_id: Option<String>) -> Option<String> {
+        (self.0)(app_id).filter(|token| !token.is_empty())
+    }
+}
+
+impl std::fmt::Debug for Activation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Activation(..)")
+    }
+}
+
 /// A request as the worker sees it.
 #[derive(Debug)]
 pub struct Request {
     pub id: RequestId,
     pub kind: RequestKind,
     pub deadline: Instant,
+    pub activation: Option<Activation>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -315,6 +366,7 @@ impl Request {
             id,
             kind,
             deadline,
+            activation: None,
             cancelled,
         };
         (request, ticket)

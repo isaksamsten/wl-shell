@@ -115,7 +115,10 @@ fn track(t: Track) -> TrackSizingFunction {
 fn filler(n: &Node) -> bool {
     let no_size = n.layout.width.is_none() && n.layout.height.is_none();
     match &n.kind {
-        Kind::Image { .. } | Kind::Canvas { .. } => no_size,
+        Kind::Image {
+            src, pixels: None, ..
+        } => no_size && !super::paint::icon_source(src),
+        Kind::Canvas { .. } => no_size,
         Kind::AppIcon { size, .. } => no_size && size.is_none(),
         _ => false,
     }
@@ -192,7 +195,7 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
                 false => s.size.height = Dimension::length(1.0),
             }
         }
-        Kind::Text { .. } => {}
+        Kind::Text { .. } | Kind::Time { .. } => {}
         Kind::Icon { size, .. } => {
             let v = size.unwrap_or(theme.icon_size);
             s.size = Size {
@@ -209,6 +212,20 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
                 };
             }
             s.aspect_ratio = Some(1.0);
+        }
+        Kind::Image {
+            pixels: Some(img), ..
+        } => {
+            s.aspect_ratio = Some(img.width as f32 / img.height as f32);
+            if l.width.is_none() && l.height.is_none() {
+                s.size.width = Dimension::length(img.width.min(128) as f32);
+            }
+        }
+        Kind::Image { src, .. }
+            if super::paint::icon_source(src) && l.width.is_none() && l.height.is_none() =>
+        {
+            s.size.width = Dimension::length(theme.icon_size);
+            s.size.height = Dimension::length(theme.icon_size);
         }
         Kind::Image { .. } => {}
         Kind::Canvas { viewbox, .. } => {
@@ -412,7 +429,7 @@ pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureT
     };
     let measured = |input: LayoutInput, _: NodeId, ctx: Option<&mut usize>, s: &Style| {
         let node = ctx.and_then(|i| nodes.get(*i)).copied();
-        let text = node.filter(|n| matches!(n.kind, Kind::Text { .. }));
+        let text = node.filter(|n| matches!(n.kind, Kind::Text { .. } | Kind::Time { .. }));
         compute_leaf_layout(
             input,
             s,

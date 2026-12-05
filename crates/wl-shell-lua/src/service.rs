@@ -183,6 +183,7 @@ pub(crate) enum Request {
     Method {
         member: String,
         args: Vec<OwnedValue>,
+        images: dbus::ImageHints,
     },
     Get(String),
     GetAll,
@@ -605,7 +606,19 @@ async fn handle(kind: BusKind, msg: &zbus::Message) -> Answer {
                     format!("{member} takes ({}), not ({got})", m.input),
                 ));
             }
-            let request = Request::Method { member, args };
+            let images = if iface == Some("org.freedesktop.Notifications")
+                && member == "Notify"
+                && got == "susssasa{sv}i"
+            {
+                dbus::image_hints(args.get(6))
+            } else {
+                dbus::ImageHints::new()
+            };
+            let request = Request::Method {
+                member,
+                args,
+                images,
+            };
             ask(deliver, decl, request, sender).await
         }
     }
@@ -1410,7 +1423,11 @@ pub(crate) fn call(lua: &Lua, entry: &Table, incoming: Incoming) -> mlua::Result
     } = incoming;
     let slot = Arc::new(Mutex::new(Some(answer)));
     match request {
-        Request::Method { member, args } => {
+        Request::Method {
+            member,
+            args,
+            images,
+        } => {
             let Some(m) = decl.methods.get(&member) else {
                 respond(&slot, Err(Fault::new(UNKNOWN_METHOD, member)));
                 return Ok(());
@@ -1422,7 +1439,11 @@ pub(crate) fn call(lua: &Lua, entry: &Table, incoming: Incoming) -> mlua::Result
                 sender,
                 member: member.clone(),
             })?;
-            let values = match protected(lua, f, (dbus::args_list(lua, &args)?, handle))? {
+            let values = match protected(
+                lua,
+                f,
+                (dbus::method_args_list(lua, &args, &images)?, handle),
+            )? {
                 Ok(values) => values,
                 Err(fault) => {
                     respond(&slot, Err(fault));

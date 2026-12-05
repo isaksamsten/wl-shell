@@ -2821,6 +2821,7 @@ dependencies = [
  "wl-shell-lua",
  "wl-shell-render",
  "wl-shell-ui",
+ "xkbcommon",
  "zbus",
 ]
 
@@ -2940,6 +2941,7 @@ dependencies = [
  "freedesktop-desktop-entry",
  "freedesktop-icons",
  "image",
+ "jiff",
  "png",
  "resvg",
  "svgtypes",

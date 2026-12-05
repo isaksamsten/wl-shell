@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
+use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -194,6 +195,8 @@ impl AreaView {
         let panel = std::array::from_fn(|_| sub());
         let card = std::array::from_fn(|_| sub());
         layer.commit();
+        // A prompt is disarmed until it settled and `arm` went by.
+        let armed = kind == AreaKind::Panel || style.arm.is_zero();
         let tree_style = TreeStyle {
             theme: style.theme.clone(),
             app: None,
@@ -201,12 +204,10 @@ impl AreaView {
             // Until the output's size is known.
             max: (640.0, 620.0),
             animations: style.animations,
+            initially_armed: armed,
         };
         let mut tree = TreeView::new(g.clone(), assets, &qh, tree, tree_style, 1)?;
         tree.attach(&parent);
-        // A prompt is disarmed until it settled and `arm` went by.
-        let armed = kind == AreaKind::Panel || style.arm.is_zero();
-        tree.set_armed(armed);
         Ok(Self {
             tree,
             card,
@@ -523,6 +524,14 @@ impl AreaView {
     }
 
     // -- input ---------------------------------------------------------------
+
+    /// A shortcut from the keyboard, once this surface has focus.
+    pub fn shortcut(&self, sym: Keysym, mods: Modifiers) -> Option<(String, PopupEvent)> {
+        if self.closing || self.target.is_none() {
+            return None;
+        }
+        self.tree.shortcut(sym, mods)
+    }
 
     /// A pointer event on the surface.
     pub fn pointer(&mut self, e: &PointerEvent) -> AreaInput {

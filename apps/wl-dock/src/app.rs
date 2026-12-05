@@ -1338,7 +1338,9 @@ impl WlDock {
         self.widgets.hover_banner(hovered.as_ref());
         match input {
             BannerInput::Event((instance, key), node, ev) => {
-                (self.widgets).view_event(&instance, View::Banner(key), node, ev);
+                let activation = crate::activation_token::for_event(core, &event.surface, &ev);
+                self.widgets
+                    .view_event(&instance, View::Banner(key), node, ev, activation);
             }
             BannerInput::Dismiss(id) => {
                 self.widgets.dismiss_banner(&id);
@@ -6044,16 +6046,28 @@ impl Program for WlDock {
         if (self.launcher.as_ref()).is_some_and(|l| !l.closing() && Some(l.surface()) == focus) {
             return self.launcher_key(core, event, repeat);
         }
-        let Some(key) = Key::from_sym(event.keysym) else {
-            return;
-        };
-        // A focused area: Escape closes it.
-        if (self.area.as_ref()).is_some_and(|a| !a.closing() && Some(a.surface()) == focus) {
-            if key == Key::Close && !repeat {
-                self.dismiss_area(core);
+        // A focused area: Escape closes it; shortcuts never repeat or
+        // fire while the compositor still gives the keyboard to another app.
+        if let Some(area) = self
+            .area
+            .as_ref()
+            .filter(|a| !a.closing() && Some(a.surface()) == focus)
+        {
+            if !repeat {
+                if let Some((node, ev)) = area.shortcut(event.keysym, core.input.modifiers) {
+                    let (instance, key) = area.id.clone();
+                    let activation = crate::activation_token::for_event(core, area.surface(), &ev);
+                    self.widgets
+                        .view_event(&instance, View::Area(key), node, ev, activation);
+                } else if Key::from_sym(event.keysym) == Some(Key::Close) {
+                    self.dismiss_area(core);
+                }
             }
             return;
         }
+        let Some(key) = Key::from_sym(event.keysym) else {
+            return;
+        };
         if repeat && !key.repeats() {
             return;
         }
@@ -6130,7 +6144,9 @@ impl Program for WlDock {
             match area.pointer(event) {
                 AreaInput::Event(node, ev) => {
                     let (instance, key) = area.id.clone();
-                    (self.widgets).view_event(&instance, View::Area(key), node, ev);
+                    let activation = crate::activation_token::for_event(core, &event.surface, &ev);
+                    self.widgets
+                        .view_event(&instance, View::Area(key), node, ev, activation);
                 }
                 AreaInput::Dismiss => self.dismiss_area(core),
                 AreaInput::None => {}
@@ -6141,9 +6157,9 @@ impl Program for WlDock {
             return self.banner_pointer(core, i, event);
         }
         if let Some(d) = (self.docks.iter_mut()).find(|d| d.has_widget_surface(&event.surface)) {
-            if let Some((app, key, event)) = d.widget_pointer(event) {
-                let kind = wl_shell_lua::RequestKind::Interaction { key, event };
-                self.widgets.notify(&app, kind);
+            if let Some((app, key, ev)) = d.widget_pointer(event) {
+                let activation = crate::activation_token::for_event(core, &event.surface, &ev);
+                self.widgets.popup_event(&app, key, ev, activation);
             }
             // On the popup, it stays; off it, it closes unless the
             // pointer comes back (to it or the dock) soon.

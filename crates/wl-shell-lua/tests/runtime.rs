@@ -103,6 +103,94 @@ fn popup_handlers_run_on_the_instance() {
 }
 
 #[test]
+fn notification_ui_and_input_handlers() {
+    use wl_shell_lua::channel::{Activation, PopupEvent, Swipe};
+    use wl_shell_lua::ui::{Kind, TextStyle};
+
+    let (rt, recv) = runtime();
+    rt.configure(vec![code("views", r#"
+        local ui = dock.ui
+        local log = {}
+        local function add(s) log[#log + 1] = s end
+        return {
+          label = function()
+            assert(dock.activation_token() == nil)
+            return table.concat(log, ',')
+          end,
+          popup = function() return ui.col {
+            key = 'root', swipe = add,
+            ui.text { '<a href="https://example.test/">Link</a>', key='text', markup=true, on_link=add },
+            ui.code { lines = { 'first', { 'second', color='accent', background='card' } }, line_numbers=true },
+            ui.time { at = 123 },
+            ui.image { pixels = {1, 1, 4, true, 8, 4, string.char(220, 0, 40, 128)} },
+            ui.button { key='button', shortcut='Ctrl+Return', armed=false, on_click=function()
+              add(dock.activation_token('app.example') or 'no token')
+              assert(dock.activation_token() == nil)
+            end },
+          } end,
+        }
+    "#)]);
+    loaded(&recv, "views");
+    let ask = |kind, activation| {
+        let ticket = rt
+            .request_with_activation("views", kind, WAIT, activation)
+            .unwrap();
+        next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result.unwrap()),
+            _ => None,
+        })
+    };
+    let Reply::Popup(Some(tree)) = ask(RequestKind::Popup, None) else {
+        panic!("expected a tree");
+    };
+    assert!(tree.handlers.swipe && tree.children[0].handlers.link);
+    let lines = &tree.children[1].children;
+    assert!(
+        matches!(&lines[1].kind, Kind::Text { text, style: TextStyle::Code, color: Some(_), .. } if text == "2  second")
+    );
+    assert!(lines[1].look.background.is_some());
+    assert!(matches!(tree.children[2].kind, Kind::Time { at: 123 }));
+    assert!(
+        matches!(&tree.children[3].kind, Kind::Image { pixels: Some(img), .. } if img.data == [20, 0, 110, 128])
+    );
+    assert!(
+        matches!(&tree.children[4].kind, Kind::Button { shortcut: Some(s), armed: false, .. } if s == "Ctrl+Return")
+    );
+    for (key, event, activation) in [
+        (
+            "text",
+            PopupEvent::Link("https://example.test/".into()),
+            None,
+        ),
+        ("root", PopupEvent::Swipe(Swipe::Left), None),
+        (
+            "button",
+            PopupEvent::Click,
+            Some(Activation::new(|app| {
+                assert_eq!(app.as_deref(), Some("app.example"));
+                Some("valid-token".into())
+            })),
+        ),
+        ("button", PopupEvent::Click, None),
+    ] {
+        assert_eq!(
+            ask(
+                RequestKind::Interaction {
+                    key: key.into(),
+                    event
+                },
+                activation
+            ),
+            Reply::Done
+        );
+    }
+    assert_eq!(
+        label(&rt, &recv, "views").unwrap().as_deref(),
+        Some("https://example.test/,left,valid-token,no token")
+    );
+}
+
+#[test]
 fn item_clicks_and_the_app() {
     let (rt, recv) = runtime();
     let source = "local got = 'none'

@@ -14,15 +14,18 @@
 //! 'accent'`): colors are resolved when the tree is painted, so a theme
 //! change needs no new tree.
 
+use std::sync::Arc;
+
 use mlua::{AnyUserData, Function, Lua, Table, UserData, UserDataMethods, Value};
+use wl_shell_render::image::Image;
 use wl_shell_render::ui::canvas::MAX_COMMANDS;
 /// The tree and everything in it, from wl-shell-render.
 pub use wl_shell_render::ui::*;
 
 /// The constructors, by kind.
-pub const KINDS: [&str; 17] = [
+pub const KINDS: [&str; 19] = [
     "col", "row", "grid", "stack", "box", "scroll", "spacer", "divider", "text", "icon",
-    "app_icon", "image", "canvas", "button", "slider", "toggle", "progress",
+    "app_icon", "image", "canvas", "button", "slider", "toggle", "progress", "code", "time",
 ];
 
 /// The most nodes a tree may have, and how deep it may be.
@@ -32,6 +35,10 @@ const MAX_DEPTH: usize = 64;
 const MAX_TEXT: usize = 10_000;
 /// The most commands an animated canvas's frames have in all.
 const MAX_FRAME_COMMANDS: usize = 4 * MAX_COMMANDS;
+
+/// A decoded D-Bus image, shared by every tree that shows it.
+pub(crate) struct Pixels(pub Arc<Image>);
+impl UserData for Pixels {}
 
 /// Add `ns.ui` and `ns.theme`.
 pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
@@ -359,7 +366,7 @@ impl<'a> Builder<'a> {
         };
         let p = Props { t: &t, path: &path };
         // Leaves take their string at [1]; the others their children.
-        let positional_text = matches!(kind.as_str(), "text" | "icon");
+        let positional_text = matches!(kind.as_str(), "text" | "icon" | "code" | "time");
         let mut node = Node::new(self.kind(&kind, &p)?);
         let l = &mut node.layout;
         l.width = p.length("width")?;
@@ -375,7 +382,7 @@ impl<'a> Builder<'a> {
         l.gap = p.f32("gap")?;
         l.row_gap = p.f32("row_gap")?;
         l.padding = p.edges("padding")?;
-        if kind != "stack" {
+        if !matches!(kind.as_str(), "stack" | "text") {
             l.align = p.pick("align", &ALIGNS)?;
         }
         l.justify = p.pick("justify", &JUSTIFIES)?;
@@ -399,10 +406,15 @@ impl<'a> Builder<'a> {
         node.reveal = p.bool("reveal")?.unwrap_or(false);
         // Handlers, kept by key.
         let mut found = Vec::new();
-        for (field, flag) in [("on_click", 0usize), ("on_change", 1), ("on_commit", 2)] {
+        for field in ["on_click", "on_change", "on_commit", "on_link", "swipe"] {
             match p.get(field)? {
                 Value::Nil => {}
-                Value::Function(f) => found.push((field, flag, f)),
+                Value::Function(f) => {
+                    if field == "on_link" && !matches!(node.kind, Kind::Text { markup: true, .. }) {
+                        return Err(p.err(field, "requires text with markup = true"));
+                    }
+                    found.push((field, f));
+                }
                 v => {
                     return Err(p.err(
                         field,
@@ -418,12 +430,15 @@ impl<'a> Builder<'a> {
         if !found.is_empty() {
             let key = node.key.clone().unwrap_or_default();
             let entry = self.lua.create_table().map_err(|e| e.to_string())?;
-            for (field, flag, f) in found {
+            for (field, f) in found {
                 entry.raw_set(field, f).map_err(|e| e.to_string())?;
-                match flag {
-                    0 => node.handlers.click = true,
-                    1 => node.handlers.change = true,
-                    _ => node.handlers.commit = true,
+                match field {
+                    "on_click" => node.handlers.click = true,
+                    "on_change" => node.handlers.change = true,
+                    "on_commit" => node.handlers.commit = true,
+                    "on_link" => node.handlers.link = true,
+                    "swipe" => node.handlers.swipe = true,
+                    _ => unreachable!(),
                 }
             }
             (self.handlers.raw_set(key, entry)).map_err(|e| e.to_string())?;
@@ -447,6 +462,9 @@ impl<'a> Builder<'a> {
                 let at = format!("{at}.{i}");
                 children.push(self.node(v, &name, &at, depth + 1)?);
             }
+        }
+        if kind == "code" {
+            children = self.code(&p)?;
         }
         // A button's `icon` and `label` come first.
         if kind == "button" {
@@ -515,6 +533,7 @@ impl<'a> Builder<'a> {
                                 ("body", TextStyle::Body),
                                 ("muted", TextStyle::Muted),
                                 ("caption", TextStyle::Caption),
+                                ("code", TextStyle::Code),
                             ],
                         )?
                         .unwrap_or_default(),
@@ -537,8 +556,16 @@ impl<'a> Builder<'a> {
                     size: p.f32("size")?.filter(|s| *s > 0.0),
                     align: p.pick("align", &TEXT_ALIGNS)?.unwrap_or_default(),
                     max_lines: p.num("max_lines")?.map(|n| n.max(0.0) as u32),
+                    markup: p.bool("markup")?.unwrap_or(false),
                 }
             }
+            "code" => Kind::Col,
+            "time" => Kind::Time {
+                at: p
+                    .num("at")?
+                    .ok_or_else(|| p.err("at", "expected Unix seconds"))?
+                    as i64,
+            },
             "icon" => {
                 let name = match p.get("name")? {
                     Value::Nil => string(&p.t.raw_get::<Value>(1).map_err(|e| e.to_string())?),
@@ -558,6 +585,7 @@ impl<'a> Builder<'a> {
             },
             "image" => Kind::Image {
                 src: p.string("src")?.unwrap_or_default(),
+                pixels: pixels(p)?,
                 fit: p
                     .pick(
                         "fit",
@@ -587,6 +615,8 @@ impl<'a> Builder<'a> {
                 enabled: p.bool("enabled")?.unwrap_or(true),
                 selected: p.bool("selected")?.unwrap_or(false),
                 tooltip: p.string("tooltip")?,
+                armed: p.bool("armed")?.unwrap_or(true),
+                shortcut: p.string("shortcut")?.filter(|s| !s.is_empty()),
             },
             "slider" => Kind::Slider {
                 value: p.num("value")?.unwrap_or(0.0),
@@ -609,6 +639,58 @@ impl<'a> Builder<'a> {
             },
             k => return Err(format!("{}: no such node {k:?}", p.path)),
         })
+    }
+
+    fn code(&mut self, p: &Props) -> R<Vec<Node>> {
+        let Value::Table(lines) = p.get("lines")? else {
+            return Err(p.err("lines", "expected a list of strings or line tables"));
+        };
+        let numbers = p.bool("line_numbers")?.unwrap_or(false);
+        let count = lines.raw_len();
+        if count > MAX_NODES - self.nodes {
+            return Err(format!("the tree has more than {MAX_NODES} nodes"));
+        }
+        self.nodes += count;
+        let digits = count.to_string().len();
+        let mut left = MAX_TEXT;
+        let mut out = Vec::new();
+        for i in 1..=count {
+            let path = format!("{}.lines[{i}]", p.path);
+            let (text, color, background) = match lines.raw_get(i).map_err(|e| e.to_string())? {
+                Value::Table(t) => {
+                    let line = Props { t: &t, path: &path };
+                    let text = line
+                        .string("text")?
+                        .or(string(&t.raw_get(1).map_err(|e| e.to_string())?)
+                            .map_err(|e| line.err("text", &e))?);
+                    (text, line.color("color")?, line.color("background")?)
+                }
+                v => (string(&v).map_err(|e| format!("{path}: {e}"))?, None, None),
+            };
+            let text = text.unwrap_or_default();
+            let mut text: String = text
+                .chars()
+                .take(left)
+                .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+                .collect();
+            left -= text.chars().count();
+            if numbers {
+                text = format!("{i:>digits$}  {text}");
+            }
+            let mut node = Node::new(Kind::Text {
+                text,
+                color,
+                style: TextStyle::Code,
+                size: None,
+                weight: None,
+                align: TextAlign::Start,
+                max_lines: Some(1),
+                markup: false,
+            });
+            node.look.background = background;
+            out.push(node);
+        }
+        Ok(out)
     }
 
     /// `columns = 7`, or a list of sizes: numbers (pixels), `"1fr"`,
@@ -751,6 +833,35 @@ impl<'a> Builder<'a> {
             commands: frames[still].clone(),
             anim: Some(Box::new(Frames { frames, drive })),
         })
+    }
+}
+
+fn pixels(p: &Props) -> R<Option<Arc<Image>>> {
+    match p.get("pixels")? {
+        Value::Nil => Ok(None),
+        Value::UserData(u) => u
+            .borrow::<Pixels>()
+            .map(|p| Some(p.0.clone()))
+            .map_err(|_| p.err("pixels", "expected an image handle")),
+        Value::Table(t) => {
+            let bad = |e: mlua::Error| p.err("pixels", &e.to_string());
+            let (w, h, stride, alpha, bits, channels): (i32, i32, i32, bool, i32, i32) = (
+                t.raw_get(1).map_err(bad)?,
+                t.raw_get(2).map_err(bad)?,
+                t.raw_get(3).map_err(bad)?,
+                t.raw_get(4).map_err(bad)?,
+                t.raw_get(5).map_err(bad)?,
+                t.raw_get(6).map_err(bad)?,
+            );
+            let bytes: mlua::LuaString = t.raw_get(7).map_err(bad)?;
+            Image::from_pixels(
+                (w, h, stride, alpha, bits, channels),
+                bytes.as_bytes().iter().copied(),
+            )
+            .map(|img| Some(Arc::new(img)))
+            .ok_or_else(|| p.err("pixels", "invalid RGB(A)8 image data"))
+        }
+        _ => Err(p.err("pixels", "expected an image handle or a pixel tuple")),
     }
 }
 

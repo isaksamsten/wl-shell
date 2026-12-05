@@ -75,7 +75,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wl_shell_log::warn;
-use wl_shell_lua::channel::PopupEvent;
+use wl_shell_lua::channel::{Activation, PopupEvent};
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
     AppInfo, Attention, Axis, Choice, Event, InstanceSpec, Item, Message, MessageReply, Pending,
@@ -658,6 +658,23 @@ impl Widgets {
     pub fn notify(&self, key: &str, kind: RequestKind) {
         if let Some(rt) = &self.runtime {
             rt.request(&key_instance(key), kind, ICON_TIMEOUT);
+        }
+    }
+
+    pub fn popup_event(
+        &self,
+        app: &str,
+        key: String,
+        event: PopupEvent,
+        activation: Option<Activation>,
+    ) {
+        if let Some(rt) = &self.runtime {
+            rt.request_with_activation(
+                &key_instance(app),
+                RequestKind::Interaction { key, event },
+                ICON_TIMEOUT,
+                activation,
+            );
         }
     }
 
@@ -1296,10 +1313,17 @@ impl Widgets {
 
     /// Something happened to node `key` of banner or area `view` of
     /// `instance`.
-    pub fn view_event(&self, instance: &str, view: View, key: String, event: PopupEvent) {
+    pub fn view_event(
+        &self,
+        instance: &str,
+        view: View,
+        key: String,
+        event: PopupEvent,
+        activation: Option<Activation>,
+    ) {
         if let Some(rt) = &self.runtime {
             let kind = RequestKind::ViewInteraction { view, key, event };
-            rt.request(instance, kind, ICON_TIMEOUT);
+            rt.request_with_activation(instance, kind, ICON_TIMEOUT, activation);
         }
     }
 }
@@ -1472,6 +1496,7 @@ mod tests {
             let mut n = Node::new(wl_shell_render::ui::Kind::Col);
             n.children.push(Node::new(wl_shell_render::ui::Kind::Image {
                 src: src.into(),
+                pixels: None,
                 fit: Default::default(),
                 radius: 0.0,
                 blur: 0.0,

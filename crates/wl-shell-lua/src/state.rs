@@ -592,17 +592,30 @@ impl State {
         })
     }
 
-    pub fn interaction(&self, key: &str, event: crate::channel::PopupEvent) -> Outcome<()> {
-        self.handle("popup", key, event)
+    pub fn interaction(
+        &self,
+        key: &str,
+        event: crate::channel::PopupEvent,
+        activation: Option<crate::channel::Activation>,
+    ) -> Outcome<()> {
+        self.handle("popup", key, event, activation)
     }
 
     /// Node `key` of the tree last shown at `handlers` (`popup`, or a
     /// banner's or an area's) heard `event`: its handler.
-    fn handle(&self, handlers: &str, key: &str, event: crate::channel::PopupEvent) -> Outcome<()> {
+    fn handle(
+        &self,
+        handlers: &str,
+        key: &str,
+        event: crate::channel::PopupEvent,
+        activation: Option<crate::channel::Activation>,
+    ) -> Outcome<()> {
         use crate::channel::PopupEvent::*;
         let name = match event {
             Click => "on_click",
             Commit(_) => "on_commit",
+            Link(_) => "on_link",
+            Swipe(_) => "swipe",
             _ => "on_change",
         };
         self.enter(name, || {
@@ -616,11 +629,18 @@ impl State {
             let Some(f) = node.get::<Option<Function>>(name)? else {
                 return Ok(());
             };
-            match event {
+            if let Some(activation) = activation {
+                self.lua.set_app_data(activation);
+            }
+            let result = match event {
                 Click => f.call::<()>(()),
                 Toggle(v) => f.call::<()>(v),
                 Change(v) | Commit(v) => f.call::<()>(v),
-            }
+                Link(url) => f.call::<()>(url.as_ref()),
+                Swipe(dir) => f.call::<()>(dir.name()),
+            };
+            self.lua.remove_app_data::<crate::channel::Activation>();
+            result
         })
     }
 
@@ -659,8 +679,9 @@ impl State {
         view: &View,
         key: &str,
         event: crate::channel::PopupEvent,
+        activation: Option<crate::channel::Activation>,
     ) -> Outcome<()> {
-        self.handle(&view.handlers(), key, event)
+        self.handle(&view.handlers(), key, event, activation)
     }
 
     /// A banner or an area closed by itself: it is no longer open, and

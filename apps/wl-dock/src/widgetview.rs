@@ -138,6 +138,7 @@ impl WidgetView {
             radius: style.metrics.radius as f32,
             max: (MAX_W, MAX_H),
             animations,
+            initially_armed: true,
         };
         let tree = TreeView::new(g.clone(), assets.clone(), qh, tree, tree_style, scale)?;
         Ok(Self {

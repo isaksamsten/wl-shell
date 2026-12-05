@@ -482,7 +482,7 @@ impl Slot {
                                 .map(|tree| Reply::Popup(tree.map(Arc::new)))
                         }
                         RequestKind::Interaction { key, event } => {
-                            let outcome = state.interaction(&key, event);
+                            let outcome = state.interaction(&key, event, request.activation);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Visibility(open) => {
@@ -539,7 +539,8 @@ impl Slot {
                                 .map(|tree| Reply::Popup(tree.map(Arc::new)))
                         }
                         RequestKind::ViewInteraction { view, key, event } => {
-                            let outcome = state.view_interaction(&view, &key, event);
+                            let outcome =
+                                state.view_interaction(&view, &key, event, request.activation);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Closed { view, why } => {
@@ -888,6 +889,16 @@ impl Runtime {
     /// such instance. A shared placement's request goes to the state it
     /// uses, which answers it in its name.
     pub fn request(&self, instance: &str, kind: RequestKind, timeout: Duration) -> Option<Ticket> {
+        self.request_with_activation(instance, kind, timeout, None)
+    }
+
+    pub fn request_with_activation(
+        &self,
+        instance: &str,
+        kind: RequestKind,
+        timeout: Duration,
+        activation: Option<crate::channel::Activation>,
+    ) -> Option<Ticket> {
         let (slot, uses) = {
             let slots = lock(&self.shared.slots);
             let slot = slots.get(instance).cloned()?;
@@ -895,7 +906,8 @@ impl Runtime {
             let target = uses.and_then(|t| slots.get(&t).cloned());
             (slot, target)
         };
-        let (request, ticket) = Request::new(kind, timeout);
+        let (mut request, ticket) = Request::new(kind, timeout);
+        request.activation = activation;
         match uses {
             Some(target) => {
                 let job = Job::Request(request, Some(slot.id.clone()));

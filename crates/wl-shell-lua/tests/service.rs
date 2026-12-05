@@ -46,6 +46,7 @@ local bus = dock.dbus.session()
 local got = {}
 local function put(k, v) got[k] = v; dock.redraw() end
 local gen, notes, title, obj = nil, {}, 'none', nil
+local notifications
 
 local function export()
   obj = bus:export('/org/example/Notes', 'org.example.Notes', {
@@ -74,6 +75,18 @@ local function export()
                 set = function(v) title = v; obj:changed('Title') end },
     },
   })
+  notifications = bus:export('/org/freedesktop/Notifications', 'org.freedesktop.Notifications', {
+    methods = {
+      Notify = { 'susssasa{sv}i', 'u', function(args)
+        local hints = args[7]
+        assert(hints.urgency == 2)
+        if hints['image-data'] == nil then return 0 end
+        assert(type(hints['image-data']) == 'userdata')
+        got.image = hints['image-data']
+        return 42
+      end },
+    },
+  })
   local ok, err = pcall(bus.export, bus, '/org/example/Notes', 'org.example.Notes', {})
   put('again', not ok and tostring(err):match('exported already') and 'refused' or tostring(err))
 end
@@ -97,7 +110,8 @@ return {
     local ok, err = pcall(bus.own, bus, 'org.example.Notes')
     put('twice', not ok and tostring(err):match('owned already') and 'refused' or tostring(err))
   end,
-  label = function() return dock.json.encode(got) end,
+  label = function() return dock.json.encode { Notes=got.Notes, Taken=got.Taken, Yield=got.Yield, twice=got.twice, again=got.again } end,
+  popup = function() return dock.ui.image { pixels = got.image } end,
 }
 "#;
 
@@ -334,6 +348,58 @@ fn a_plugin_serves_a_bus_name() {
         .deserialize()
         .unwrap();
     assert_eq!(h, "2:im");
+
+    // Notification image variants are decoded on the bus worker and arrive
+    // as shared pixels, not Lua strings. A malformed hint is ignored.
+    let notify = |stride| {
+        let pixels = zbus::zvariant::Structure::from((
+            1i32,
+            1i32,
+            stride,
+            true,
+            8i32,
+            4i32,
+            vec![220u8, 0, 40, 128],
+        ));
+        let hints = HashMap::from([
+            ("image-data", Value::from(pixels)),
+            ("urgency", Value::U8(2)),
+        ]);
+        let reply = block(client.call_method(
+            Some(NAME),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "Demo",
+                0u32,
+                "",
+                "Summary",
+                "Body",
+                Vec::<String>::new(),
+                hints,
+                0i32,
+            ),
+        ))
+        .unwrap();
+        reply.body().deserialize::<u32>().unwrap()
+    };
+    assert_eq!(notify(2), 0);
+    assert_eq!(notify(4), 42);
+    let ticket = rt.request(ID, RequestKind::Popup, WAIT).unwrap();
+    let node = loop {
+        if let Event::Answer(a) = recv.recv_timeout(WAIT).unwrap()
+            && a.id == ticket.id
+        {
+            let Reply::Popup(Some(node)) = a.result.unwrap() else {
+                panic!("expected a tree");
+            };
+            break node;
+        }
+    };
+    assert!(
+        matches!(&node.kind, wl_shell_lua::ui::Kind::Image { pixels: Some(image), .. } if image.data == [20, 0, 110, 128])
+    );
 
     // Errors.
     assert_eq!(

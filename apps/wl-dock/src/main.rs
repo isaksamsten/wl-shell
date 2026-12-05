@@ -3,6 +3,7 @@
 mod actions;
 mod activate;
 mod activateview;
+mod activation_token;
 mod anim;
 mod app;
 mod areas;

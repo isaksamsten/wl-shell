@@ -3,6 +3,9 @@
 //! the plugin's thread; `handlers` only says which ones a node has.
 
 use super::canvas::Cmd;
+use std::sync::Arc;
+
+use crate::image::Image;
 
 /// A color a theme names, so a plugin looks native in light and dark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -323,6 +326,8 @@ pub enum TextStyle {
     Muted,
     /// Smaller.
     Caption,
+    /// Monospaced body text.
+    Code,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -438,11 +443,13 @@ pub struct Handlers {
     pub click: bool,
     pub change: bool,
     pub commit: bool,
+    pub link: bool,
+    pub swipe: bool,
 }
 
 impl Handlers {
     pub fn any(&self) -> bool {
-        self.click || self.change || self.commit
+        self.click || self.change || self.commit || self.link || self.swipe
     }
 }
 
@@ -484,6 +491,12 @@ pub enum Kind {
         align: TextAlign,
         /// Cut with an ellipsis after this many lines.
         max_lines: Option<u32>,
+        /// Interpret the notification spec's text markup.
+        markup: bool,
+    },
+    /// Local time or a relative age, from Unix seconds.
+    Time {
+        at: i64,
     },
     /// A theme icon by name, or a file.
     Icon {
@@ -498,8 +511,9 @@ pub enum Kind {
         size: Option<f32>,
     },
     Image {
-        /// A path (`~/` expands), a `file://` URL or an `http(s)://` one.
+        /// A file path, a file or HTTP(S) URL, or an icon name.
         src: String,
+        pixels: Option<Arc<Image>>,
         fit: Fit,
         radius: f32,
         /// Gaussian blur radius, logical pixels.
@@ -522,6 +536,9 @@ pub enum Kind {
         enabled: bool,
         selected: bool,
         tooltip: Option<String>,
+        /// Defaults to true in prompts; false opts out of the arm delay.
+        armed: bool,
+        shortcut: Option<String>,
     },
     Slider {
         value: f64,
@@ -560,6 +577,7 @@ impl Kind {
             Kind::Spacer { .. } => "spacer",
             Kind::Divider => "divider",
             Kind::Text { .. } => "text",
+            Kind::Time { .. } => "time",
             Kind::Icon { .. } => "icon",
             Kind::AppIcon { .. } => "app_icon",
             Kind::Image { .. } => "image",
@@ -677,6 +695,7 @@ impl Node {
             size: None,
             align: TextAlign::Start,
             max_lines: None,
+            markup: false,
         })
     }
 }

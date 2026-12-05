@@ -36,6 +36,7 @@ use wayland_protocols::{
         single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
         viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
     },
+    xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1,
     xdg::shell::client::xdg_wm_base,
 };
 
@@ -82,6 +83,7 @@ ignore_events!(
     // Only create_immed is used, which has no events but `failed`, and that
     // is a protocol error instead.
     ZwpLinuxBufferParamsV1,
+    XdgActivationV1,
 );
 
 /// wl_shm without SCTK's format tracking, which would require the state to
@@ -131,6 +133,8 @@ pub struct Globals {
     /// Optional; without it, the compositor's bindings keep firing while a
     /// surface has the keyboard.
     pub shortcuts_inhibit: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    /// Optional; without it a user action cannot hand focus to another app.
+    pub activation: Option<XdgActivationV1>,
 }
 
 impl Globals {
@@ -182,6 +186,7 @@ impl Globals {
             copy_manager: copy_manager?,
             dmabuf: Dmabuf::bind(globals, qh),
             shortcuts_inhibit: globals.bind(qh, 1..=1, Ignore).ok(),
+            activation: globals.bind(qh, 1..=1, Ignore).ok(),
         })
     }
 }

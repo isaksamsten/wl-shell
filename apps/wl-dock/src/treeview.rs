@@ -14,6 +14,8 @@
 //! most 60 frames a second. One timer paces them all, set again once the
 //! compositor shows the last frame. Live nodes inside a scroll area are
 //! painted with the tree instead, as they are at the time.
+//! Timestamps likewise update just their label, except inside scroll
+//! areas, where the native renderer repaints the clipped tree.
 //!
 //! Interaction state (hover, pressed, slider drags, scroll offsets) is
 //! kept here and painted without asking the plugin; what it changes is
@@ -32,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
+use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
@@ -39,7 +42,7 @@ use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 use wl_shell_core::Shell;
 use wl_shell_core::globals::Globals;
 use wl_shell_log::warn;
-use wl_shell_lua::channel::PopupEvent;
+use wl_shell_lua::channel::{PopupEvent, Swipe};
 use wl_shell_render::ui::{self, Kind};
 use wl_shell_render::worker::Assets;
 use wl_shell_ui::cache;
@@ -58,6 +61,7 @@ const LIVE_SLOWEST: f64 = 1.0;
 /// Scrolling by a wheel's click, logical pixels.
 const WHEEL_STEP: f32 = 32.0;
 const BTN_LEFT: u32 = 0x110;
+const ROW_SWIPE: f32 = 40.0;
 
 /// Tags of tree requests, unique in the process.
 pub fn next_tag() -> u64 {
@@ -73,6 +77,7 @@ struct Painted {
     /// Logical size, whole pixels.
     size: (f64, f64),
     buffer: WlBuffer,
+    time_due: Option<i64>,
 }
 
 /// A live node on its own subsurface.
@@ -84,6 +89,7 @@ struct LiveLayer {
     /// Another paint is due once it's in.
     again: bool,
     buffer: Option<WlBuffer>,
+    time_due: Option<i64>,
 }
 
 impl LiveLayer {
@@ -134,6 +140,8 @@ pub struct TreeStyle {
     pub max: (f32, f32),
     /// Animations play.
     pub animations: bool,
+    /// Whether prompt buttons are armed on the first frame.
+    pub initially_armed: bool,
 }
 
 pub struct TreeView {
@@ -153,6 +161,8 @@ pub struct TreeView {
     scale: i32,
     tree: Arc<ui::Node>,
     state: ui::State,
+    pressed_link: Option<Arc<str>>,
+    swipe: Option<(String, f32, f32)>,
     /// Its buttons take clicks.
     armed: bool,
     /// Closing: it paints nothing more and takes no input.
@@ -190,11 +200,13 @@ impl TreeView {
             assets,
             qh: qh.clone(),
             player: ui::Player::new(style.animations),
+            armed: style.initially_armed,
             style,
             scale: scale.max(1),
             tree,
             state: ui::State::default(),
-            armed: true,
+            pressed_link: None,
+            swipe: None,
             frozen: false,
             last_change: None,
             pacer: Pacer::default(),
@@ -367,6 +379,7 @@ impl TreeView {
         let i = layers.lives.iter().position(|l| l.wanted == Some(tag))?;
         let l = &mut layers.lives[i];
         l.wanted = None;
+        l.time_due = r.time_due;
         match cache::shm_buffer(&self.g, &r.image, &self.qh) {
             Ok(buffer) => {
                 if let Some(old) = l.buffer.replace(buffer) {
@@ -395,6 +408,7 @@ impl TreeView {
                 r.height.ceil().max(1.0) as f64,
             ),
             buffer,
+            time_due: r.time_due,
         };
         if let Some(old) = self.content.replace(painted) {
             self.stale.push(old.buffer);
@@ -446,6 +460,7 @@ impl TreeView {
                         wanted: None,
                         again: false,
                         buffer: None,
+                        time_due: None,
                     });
                 }
             }
@@ -529,6 +544,18 @@ impl TreeView {
         let lives = layers.lives.iter().filter_map(|l| self.live_due(l, now));
         let sheets = self.sheets.due(&self.player, now, anim::POPUP_FPS);
         let due = lives.chain(sheets).reduce(f64::min);
+        // Check long deadlines periodically so a new tree can bring them
+        // forward. No redraw or frame callback is needed while waiting.
+        let time = self
+            .content
+            .as_ref()
+            .and_then(|c| c.time_due)
+            .filter(|_| self.wanted.is_none())
+            .into_iter()
+            .chain(layers.lives.iter().filter_map(|l| l.time_due))
+            .min()
+            .map(|at| (at as f64 - now).clamp(0.001, 1.0));
+        let due = due.into_iter().chain(time).reduce(f64::min);
         self.pacer.arm(due)
     }
 
@@ -536,12 +563,27 @@ impl TreeView {
     /// presents the canvases' frames for it).
     pub fn tick(&mut self) {
         self.pacer.fired();
+        if self.frozen {
+            return;
+        }
         let now = anim::now();
+        if self
+            .content
+            .as_ref()
+            .and_then(|c| c.time_due)
+            .is_some_and(|at| at as f64 <= now)
+            && self.wanted.is_none()
+        {
+            self.paint();
+        }
         let n = self.layers.as_ref().map_or(0, |l| l.lives.len());
         for i in 0..n {
             let moves = (self.layers.as_ref())
                 .and_then(|l| l.lives.get(i))
-                .is_some_and(|l| self.live_due(l, now).is_some());
+                .is_some_and(|l| {
+                    self.live_due(l, now).is_some()
+                        || l.time_due.is_some_and(|at| at as f64 <= now) && l.wanted.is_none()
+                });
             if moves {
                 self.paint_live(i);
             }
@@ -555,9 +597,65 @@ impl TreeView {
 
     // -- input ---------------------------------------------------------------
 
-    /// Whether (`x`, `y`) in the tree is on something it tracks.
-    pub fn hits(&self, x: f32, y: f32) -> bool {
-        (self.content.as_ref()).is_some_and(|c| c.hits.iter().any(|h| h.rect.contains(x, y)))
+    /// Whether a child control should take the press instead of dragging
+    /// the banner. A clickable root may still be dragged to dismiss it.
+    pub fn locks_swipe(&self, x: f32, y: f32) -> bool {
+        self.content.as_ref().is_some_and(|c| {
+            c.hits
+                .iter()
+                .rev()
+                .find(|h| h.press && h.rect.contains(x, y))
+                .is_some_and(|h| {
+                    h.kind == "link"
+                        || matches!(h.kind, "slider" | "toggle")
+                        || c.request.tree.key.as_ref() != Some(&h.key)
+                })
+        })
+    }
+
+    pub fn banner_swipe(&mut self, dir: Swipe) -> Option<(String, PopupEvent)> {
+        self.cancel_press();
+        self.tree.handlers.swipe.then(|| {
+            (
+                self.tree.key.clone().unwrap_or_default(),
+                PopupEvent::Swipe(dir),
+            )
+        })
+    }
+
+    pub fn cancel_press(&mut self) {
+        let before = self.state.clone();
+        self.state.pressed = None;
+        self.pressed_link = None;
+        self.swipe = None;
+        self.repaint(&before);
+    }
+
+    /// An actual key press, only called by a focused area.
+    pub fn shortcut(&self, sym: Keysym, mods: Modifiers) -> Option<(String, PopupEvent)> {
+        if self.frozen {
+            return None;
+        }
+        let c = self.content.as_ref()?;
+        self.tree.walk().into_iter().find_map(|n| {
+            let Kind::Button {
+                enabled: true,
+                armed,
+                shortcut: Some(s),
+                ..
+            } = &n.kind
+            else {
+                return None;
+            };
+            let key = n.key.as_ref()?;
+            (n.handlers.click
+                && (!armed || self.armed)
+                && shortcut_matches(s, sym, mods)
+                && c.hits
+                    .iter()
+                    .any(|h| h.kind == "button" && h.enabled && &h.key == key))
+            .then(|| (key.clone(), PopupEvent::Click))
+        })
     }
 
     /// A pointer event at (`x`, `y`) in the tree. Repaints what it
@@ -583,6 +681,11 @@ impl TreeView {
     fn input(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> Option<(String, PopupEvent)> {
         let c = self.content.as_ref()?;
         let hit = c.hits.iter().rev().find(|h| h.rect.contains(x, y));
+        let press = c
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.press && h.rect.contains(x, y));
         let state = &mut self.state;
         state.hovered = hit.filter(|h| h.enabled).map(|h| h.key.clone());
         match kind {
@@ -613,7 +716,26 @@ impl TreeView {
             PointerEventKind::Press {
                 button: BTN_LEFT, ..
             } => {
-                state.pressed = state.hovered.clone();
+                state.pressed = press
+                    .filter(|h| {
+                        h.enabled
+                            && (h.kind != "button"
+                                || button_enabled(&self.tree, &h.key, self.armed))
+                    })
+                    .map(|h| h.key.clone());
+                self.pressed_link = press.and_then(|h| h.link.clone());
+                self.swipe = if press.is_some_and(|h| {
+                    matches!(h.kind, "slider" | "toggle" | "link")
+                        || (h.kind == "button" && (!h.swipe || !h.enabled))
+                }) {
+                    None
+                } else {
+                    c.hits
+                        .iter()
+                        .rev()
+                        .find(|h| h.swipe && h.enabled && h.rect.contains(x, y))
+                        .map(|h| (h.key.clone(), x, y))
+                };
                 self.last_change = None;
             }
             PointerEventKind::Release {
@@ -624,14 +746,36 @@ impl TreeView {
             _ => return None,
         }
         let release = matches!(kind, PointerEventKind::Release { .. });
+        if release
+            && let Some((swipe, sx, sy)) = self.swipe.take()
+            && (x - sx).hypot(y - sy) >= ROW_SWIPE
+        {
+            state.pressed = None;
+            self.pressed_link = None;
+            return Some((swipe, PopupEvent::Swipe(Swipe::from_delta(x - sx, y - sy))));
+        }
+        let link = if release {
+            self.pressed_link.take()
+        } else {
+            self.pressed_link.clone()
+        };
         let key = match release {
             true => state.pressed.take(),
             false => state.pressed.clone(),
         }?;
-        let h = c.hits.iter().find(|h| h.key == key && h.enabled)?;
+        let h = c
+            .hits
+            .iter()
+            .find(|h| h.key == key && h.enabled && h.press && h.link == link)?;
         let nodes = c.request.tree.walk();
         let n = nodes.into_iter().find(|n| n.key.as_ref() == Some(&key))?;
-        let over = state.hovered.as_ref() == Some(&key);
+        let over = press.is_some_and(|h| h.key == key && h.link == link);
+        if matches!(n.kind, Kind::Button { .. }) && !button_enabled(&self.tree, &key, self.armed) {
+            return None;
+        }
+        if let Some(url) = link {
+            return (release && over).then(|| (key, PopupEvent::Link(url)));
+        }
         let event = match n.kind {
             Kind::Slider { min, max, .. } => {
                 let f = ((x - h.rect.x) / h.rect.w.max(1.0)).clamp(0.0, 1.0) as f64;
@@ -763,11 +907,57 @@ impl Drop for TreeView {
     }
 }
 
+fn button_enabled(tree: &ui::Node, key: &str, armed: bool) -> bool {
+    tree.walk().into_iter().any(|n| {
+        n.key.as_deref() == Some(key)
+            && matches!(n.kind, Kind::Button { enabled: true, armed: waits, .. } if !waits || armed)
+    })
+}
+
+fn shortcut_matches(s: &str, sym: Keysym, mods: Modifiers) -> bool {
+    if sym == Keysym::NoSymbol {
+        return false;
+    }
+    let mut parts = s.split('+');
+    let Some(name) = parts.next_back() else {
+        return false;
+    };
+    let (mut ctrl, mut shift) = (false, false);
+    for modifier in parts {
+        match modifier {
+            "Ctrl" if !ctrl => ctrl = true,
+            "Shift" if !shift => shift = true,
+            _ => return false,
+        }
+    }
+    if mods.ctrl != ctrl
+        || mods.shift != shift
+        || mods.alt
+        || mods.logo
+        || name.is_empty()
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let sym = if sym == Keysym::ISO_Left_Tab && shift {
+        Keysym::Tab
+    } else {
+        sym
+    };
+    xkbcommon::xkb::keysym_get_name(sym).eq_ignore_ascii_case(name)
+        || xkbcommon::xkb::keysym_from_name(name, xkbcommon::xkb::KEYSYM_NO_FLAGS) == sym
+}
+
 /// `n` with its buttons disabled.
 pub fn disarm(n: &ui::Node) -> ui::Node {
     let mut n = n.clone();
     fn go(n: &mut ui::Node) {
-        if let Kind::Button { enabled, .. } = &mut n.kind {
+        if let Kind::Button {
+            enabled,
+            armed: true,
+            ..
+        } = &mut n.kind
+        {
             *enabled = false;
         }
         n.children.iter_mut().for_each(go);
@@ -822,18 +1012,24 @@ mod tests {
     }
 
     #[test]
-    fn disarming_disables_every_button() {
-        let button = || {
+    fn disarming_disables_only_buttons_that_take_part() {
+        let button = |armed| {
             ui::Node::new(Kind::Button {
                 variant: ui::ButtonVariant::Filled,
                 enabled: true,
                 selected: false,
                 tooltip: None,
+                armed,
+                shortcut: None,
             })
         };
         let tree = ui::Node::new(Kind::Col).with_children(vec![
-            button(),
-            ui::Node::new(Kind::Row).with_children(vec![button(), ui::Node::text("x")]),
+            button(true),
+            ui::Node::new(Kind::Row).with_children(vec![
+                button(true),
+                button(false),
+                ui::Node::text("x"),
+            ]),
         ]);
         let off = disarm(&tree);
         let enabled: Vec<bool> = (off.walk().into_iter())
@@ -842,7 +1038,24 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(enabled, [false, false]);
+        assert_eq!(enabled, [false, false, true]);
         assert_eq!(off.count(), tree.count());
+    }
+
+    #[test]
+    fn shortcuts_match_the_xkb_key_and_exact_modifiers() {
+        let none = Modifiers::default();
+        let ctrl = Modifiers { ctrl: true, ..none };
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        assert!(shortcut_matches("Return", Keysym::Return, none));
+        assert!(!shortcut_matches("Return", Keysym::Return, ctrl));
+        assert!(shortcut_matches("Ctrl+Return", Keysym::Return, ctrl));
+        assert!(shortcut_matches("Shift+a", Keysym::A, shift));
+        assert!(shortcut_matches("Shift+Tab", Keysym::ISO_Left_Tab, shift));
+        assert!(!shortcut_matches("Ctrl+Ctrl+Return", Keysym::Return, ctrl));
+        assert!(!shortcut_matches("NotAKey", Keysym::NoSymbol, none));
     }
 }

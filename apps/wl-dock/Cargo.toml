@@ -27,6 +27,7 @@ ureq.workspace = true
 url.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+xkbcommon = "0.8"
 
 
 [dev-dependencies]

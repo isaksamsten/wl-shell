@@ -156,6 +156,69 @@ fn both(name: &str, tree: Node) {
     golden(&format!("{name}@2"), &two.image);
 }
 
+#[test]
+fn markup_hits_only_cover_visible_link_text() {
+    let marked = |clickable| {
+        with(
+            Node::text("<b>Prefix</b> <a href='https://e.test/?a=1&amp;b=2'>Link</a> suffix"),
+            |n| {
+                n.key = Some("body".into());
+                n.handlers.link = clickable;
+                if let Kind::Text { markup, .. } = &mut n.kind {
+                    *markup = true;
+                }
+            },
+        )
+    };
+    let plain = popup(marked(false), 1);
+    assert!(plain.hits.iter().all(|h| h.link.is_none()));
+    let linked = popup(marked(true), 2);
+    let hits: Vec<_> = linked.hits.iter().filter(|h| h.link.is_some()).collect();
+    assert!(!hits.is_empty());
+    assert!(
+        hits.iter()
+            .all(|h| h.link.as_deref() == Some("https://e.test/?a=1&b=2")
+                && h.key == "body"
+                && h.rect.x > 0.0
+                && h.rect.x + h.rect.w < linked.width)
+    );
+
+    let spacer = with(Node::new(Kind::Col), |n| {
+        n.layout.min_height = Some(Length::Px(40.0))
+    });
+    let scroll = sized(
+        Node::new(Kind::Scroll).with_children(vec![spacer, marked(true)]),
+        160.0,
+        25.0,
+    );
+    assert!(popup(scroll, 1).hits.iter().all(|h| h.link.is_none()));
+}
+
+#[test]
+fn timestamps_can_paint_apart() {
+    let now = ui::unix_now();
+    let req = Request {
+        apart: true,
+        ..Request::new(
+            Arc::new(Node::new(Kind::Time { at: now })),
+            ui::Bounds::Content {
+                max_w: 400.0,
+                max_h: 600.0,
+            },
+            1,
+            Arc::new(Theme::default()),
+        )
+    };
+    let mut text = Text::new();
+    let r = ui::render(&req, &mut text, &mut Fake);
+    assert!(r.image.data.iter().all(|&b| b == 0));
+    assert_eq!(r.live.len(), 1);
+    assert!(r.time_due.is_none());
+    let label = ui::render(&req.part(&r.live[0]), &mut text, &mut Fake);
+    assert!(label.image.data.iter().any(|&b| b != 0));
+    assert_eq!(label.time_due, Some(now + 60));
+}
+
 // -- builders --------------------------------------------------------------
 
 fn with(mut n: Node, f: impl FnOnce(&mut Node)) -> Node {
@@ -218,6 +281,8 @@ fn button(variant: ButtonVariant, key: &str, children: Vec<Node>) -> Node {
             enabled: true,
             selected: false,
             tooltip: None,
+            armed: true,
+            shortcut: None,
         })
         .with_children(children),
         |n| {
@@ -492,6 +557,7 @@ fn icons_and_images() {
         sized(
             Node::new(Kind::Image {
                 src: "art.png".into(),
+                pixels: None,
                 fit,
                 radius,
                 blur,

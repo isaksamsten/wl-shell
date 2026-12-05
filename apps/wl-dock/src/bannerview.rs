@@ -36,7 +36,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::{Core, FrameClock, Shell};
-use wl_shell_lua::channel::PopupEvent;
+use wl_shell_lua::channel::{PopupEvent, Swipe};
 use wl_shell_render::shadow;
 use wl_shell_render::ui::{self, Kind};
 use wl_shell_render::worker::Assets;
@@ -124,9 +124,8 @@ impl Card {
 struct Press {
     id: BannerId,
     at: (f64, f64),
-    /// On a node of its tree (it gets the press), or its `×`.
-    on_tree: bool,
     on_close: bool,
+    locked: bool,
     swiping: bool,
 }
 
@@ -571,14 +570,23 @@ impl BannerView {
                     return BannerInput::None;
                 };
                 let (lx, ly) = self.local(i, x, y);
-                let on_tree = !on_close && self.cards[i].tree.hits(lx, ly);
-                if on_tree {
-                    self.cards[i].tree.pointer(&e.kind, lx, ly);
+                let locked = self.cards[i].tree.locks_swipe(lx, ly);
+                if !on_close {
+                    if let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
+                        self.pressed = Some(Press {
+                            id: self.cards[i].id.clone(),
+                            at: (x, y),
+                            locked,
+                            on_close,
+                            swiping: false,
+                        });
+                        return BannerInput::Event(self.cards[i].id.clone(), key, ev);
+                    }
                 }
                 self.pressed = Some(Press {
                     id: self.cards[i].id.clone(),
                     at: (x, y),
-                    on_tree,
+                    locked,
                     on_close,
                     swiping: false,
                 });
@@ -586,7 +594,8 @@ impl BannerView {
             }
             PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
                 if let Some(p) = &mut self.pressed
-                    && !p.on_tree
+                    && !p.locked
+                    && !p.on_close
                 {
                     let d = (x - p.at.0, y - p.at.1);
                     if !p.swiping && d.0.hypot(d.1) >= DRAG {
@@ -626,8 +635,18 @@ impl BannerView {
                     let c = &mut self.cards[i];
                     if far {
                         c.swiped = true;
+                        if let Some((key, ev)) = c
+                            .tree
+                            .banner_swipe(Swipe::from_delta(c.swipe.0 as f32, c.swipe.1 as f32))
+                        {
+                            c.swiped = false;
+                            c.back.retarget(0.0);
+                            self.kick();
+                            return BannerInput::Event(p.id, key, ev);
+                        }
                         return BannerInput::Dismiss(p.id);
                     }
+                    c.tree.cancel_press();
                     c.back.retarget(0.0);
                     self.kick();
                     return BannerInput::None;
@@ -635,7 +654,7 @@ impl BannerView {
                 if p.on_close && on_close {
                     return BannerInput::Dismiss(p.id);
                 }
-                if p.on_tree {
+                if !p.on_close {
                     let (lx, ly) = self.local(i, x, y);
                     if let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
                         return BannerInput::Event(p.id, key, ev);
@@ -828,6 +847,7 @@ fn tree_style(style: &BannerStyle, max: (f32, f32)) -> TreeStyle {
         radius: 0.0,
         max,
         animations: style.animations,
+        initially_armed: true,
     }
 }
 

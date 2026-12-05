@@ -36,6 +36,7 @@ use super::tree::{
     BoxVariant, ButtonVariant, Color, Fit, Kind, Live, Node, TextAlign, TextStyle, Theme,
     ThemeColor,
 };
+use super::{markup, time};
 use crate::image::Image;
 use crate::text::{Text, family};
 
@@ -161,6 +162,11 @@ pub struct Hit {
     pub enabled: bool,
     /// A scroll area's content height.
     pub content: f32,
+    /// An actual link glyph region or a node with a swipe handler.
+    pub link: Option<Arc<str>>,
+    pub swipe: bool,
+    /// Tracks a press independently of its hover or swipe handlers.
+    pub press: bool,
 }
 
 /// A painted tree.
@@ -180,13 +186,22 @@ pub struct Rendered {
     pub scroll: Vec<(String, f32)>,
     /// The keys of the nodes asking to be revealed, for `State::revealed`.
     pub revealed: Vec<String>,
+    /// Unix second when the first visible timestamp needs updating.
+    pub time_due: Option<i64>,
 }
 
 /// Lay `req.tree` out and paint it.
 pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Rendered {
     let theme = &req.theme;
+    let mut time_size = None;
     let laid = layout::layout(&req.tree, req.bounds, theme, &mut |n, max| {
-        measure(text, theme, n, max)
+        if matches!(n.kind, Kind::Time { .. }) {
+            // A stable footprint lets the host replace just the label.
+            let (w, h) = *time_size.get_or_insert_with(|| measure_time(text, theme));
+            (max.map_or(w, |max| w.min(max)), h)
+        } else {
+            measure(text, theme, n, max)
+        }
     });
     let (w, h) = laid.size();
     let s = req.scale.max(1) as f32;
@@ -211,6 +226,14 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         scrolled: 0,
         live: Vec::new(),
         scroll: Vec::new(),
+        wall: std::cell::OnceCell::new(),
+        time_due: None,
+        visible: Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+        },
     };
     let mut index = 0;
     let fg = theme.get(ThemeColor::Text);
@@ -238,6 +261,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         live,
         scroll,
         revealed,
+        time_due: p.time_due,
     }
 }
 
@@ -258,7 +282,7 @@ fn text_spec(theme: &Theme, n: &Node) -> Option<(f32, u16, Option<u32>)> {
     let base = theme.font_size;
     let (s, w, c) = match style {
         TextStyle::Title => (base * 1.25, 700, None),
-        TextStyle::Body => (base, 400, None),
+        TextStyle::Body | TextStyle::Code => (base, 400, None),
         TextStyle::Muted => (base, 400, Some(theme.get(ThemeColor::Muted))),
         TextStyle::Caption => (base * 0.85, 400, None),
     };
@@ -310,8 +334,17 @@ fn shape(
         b.set_text(&mut t.fonts, s, &attrs, Shaping::Advanced, align);
         b
     };
-    let text = clean(text);
-    let buffer = build(t, &text, width);
+    limit(t, &clean(text), width, max_lines, build)
+}
+
+fn limit(
+    t: &mut Text,
+    text: &str,
+    width: Option<f32>,
+    max_lines: Option<u32>,
+    build: impl Fn(&mut Text, &str, Option<f32>) -> Buffer,
+) -> Buffer {
+    let buffer = build(t, text, width);
     let Some(max) = max_lines.filter(|&m| m > 0) else {
         return buffer;
     };
@@ -354,21 +387,130 @@ fn extent(b: &Buffer) -> (f32, f32) {
 
 /// The size of text node `n` wrapped at `max` (logical pixels).
 fn measure(t: &mut Text, theme: &Theme, n: &Node, max: Option<f32>) -> (f32, f32) {
+    let Some((b, _)) = shape_node(t, theme, n, max, 1.0, None) else {
+        return (0.0, 0.0);
+    };
+    let (w, h) = extent(&b);
+    (w.ceil(), h.ceil())
+}
+
+fn measure_time(t: &mut Text, theme: &Theme) -> (f32, f32) {
+    let size = theme.font_size.max(1.0);
+    let w = ["Yesterday", "8888-88-88"]
+        .into_iter()
+        .map(|s| {
+            extent(&shape(
+                t,
+                s,
+                &theme.font,
+                size,
+                400,
+                None,
+                TextAlign::Start,
+                None,
+            ))
+            .0
+        })
+        .fold(0.0, f32::max);
+    (w.ceil() + 2.0, line_height(size))
+}
+
+/// Shape plain or marked-up text. Rich styles survive wrapping and clipping.
+fn shape_node(
+    t: &mut Text,
+    theme: &Theme,
+    n: &Node,
+    width: Option<f32>,
+    s: f32,
+    link_color: Option<u32>,
+) -> Option<(Buffer, Option<markup::Markup>)> {
     let Kind::Text {
         text,
+        style,
         align,
         max_lines,
+        markup,
         ..
     } = &n.kind
     else {
-        return (0.0, 0.0);
+        return None;
     };
-    let Some((size, weight, _)) = text_spec(theme, n) else {
-        return (0.0, 0.0);
+    let (size, weight, _) = text_spec(theme, n)?;
+    let size = size * s;
+    let font = if *style == TextStyle::Code {
+        "monospace"
+    } else {
+        &theme.font
     };
-    let b = shape(t, text, &theme.font, size, weight, max, *align, *max_lines);
-    let (w, h) = extent(&b);
-    (w.ceil(), h.max(line_height(size)).ceil())
+    if !markup {
+        let text = if *style == TextStyle::Code {
+            std::borrow::Cow::Owned(text.replace('\t', "    "))
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
+        return Some((
+            shape(t, &text, font, size, weight, width, *align, *max_lines),
+            None,
+        ));
+    }
+    let m = markup::parse(&clean(text));
+    let attrs = Attrs::new().family(family(font)).weight(Weight(weight));
+    let align = match align {
+        TextAlign::Start => None,
+        TextAlign::Center => Some(TAlign::Center),
+        TextAlign::End => Some(TAlign::End),
+    };
+    let build = |t: &mut Text, input: &str, width| {
+        let mut b = Buffer::new(&mut t.fonts, Metrics::new(size, line_height(size)));
+        b.set_wrap(&mut t.fonts, Wrap::WordOrGlyph);
+        b.set_size(&mut t.fonts, width, None);
+        // A truncated buffer differs at its last line. Keep the styling of
+        // the unchanged prefix; the synthetic ellipsis is not itself a link.
+        let common = input
+            .bytes()
+            .zip(m.text.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let common = input.floor_char_boundary(common);
+        let spans = m
+            .spans
+            .iter()
+            .enumerate()
+            .take_while(|(_, (r, _))| r.start < common)
+            .map(|(i, (r, style))| {
+                let mut a = attrs.clone().metadata(i + 1);
+                if style.bold {
+                    a = a.weight(Weight(700));
+                }
+                if style.italic {
+                    a = a.style(cosmic_text::Style::Italic);
+                }
+                if style.link != 0
+                    && let Some(color) = link_color
+                {
+                    let [r, g, b, a8] = color.to_be_bytes();
+                    a = a.color(cosmic_text::Color::rgba(r, g, b, a8));
+                }
+                (&input[r.start..r.end.min(common)], a)
+            })
+            .chain(std::iter::once((&input[common..], attrs.clone())));
+        b.set_rich_text(&mut t.fonts, spans, &attrs, Shaping::Advanced, align);
+        b
+    };
+    let b = limit(t, &m.text, width, *max_lines, build);
+    Some((b, Some(m)))
+}
+
+pub(super) fn icon_source(src: &str) -> bool {
+    let src = src.trim();
+    !src.is_empty()
+        && !src.starts_with(['.', '~'])
+        && !src.contains(['/', ':'])
+        && !src.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["png", "jpeg", "jpg", "webp", "gif"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
 }
 
 /// Draw `buffer` with its top left at (`x`, `y`) pixels.
@@ -571,6 +713,9 @@ struct Painter<'a> {
     live: Vec<LivePart>,
     /// Scroll areas revealing moved, and their offsets.
     scroll: Vec<(String, f32)>,
+    wall: std::cell::OnceCell<jiff::ZonedDateTime>,
+    time_due: Option<i64>,
+    visible: Rect,
 }
 
 impl Painter<'_> {
@@ -667,23 +812,33 @@ impl Painter<'_> {
         if live
             && let Some(key) = key
             && (n.kind.interactive() || n.handlers.any() || n.hover.is_some())
+            && let Some(visible) = intersect(
+                self.visible,
+                Rect {
+                    y: rect.y - dy,
+                    ..rect
+                },
+            )
         {
-            let visible = Rect {
-                y: rect.y - dy,
-                ..rect
-            };
             self.hits.push(Hit {
                 key: key.to_string(),
                 kind: n.kind.name(),
                 rect: visible,
                 enabled,
                 content: self.laid.content[i],
+                link: None,
+                swipe: n.handlers.swipe,
+                press: n.handlers.click
+                    || matches!(
+                        n.kind,
+                        Kind::Button { .. } | Kind::Slider { .. } | Kind::Toggle { .. }
+                    ),
             });
         }
         // Painted on its own by the host, as it moves.
         let moves = match self.sheets_only {
             true => matches!(n.kind, Kind::Canvas { anim: Some(_), .. }),
-            false => n.kind.moves(),
+            false => n.kind.moves() || matches!(n.kind, Kind::Time { .. } if n.children.is_empty()),
         };
         if self.apart && self.scrolled == 0 && moves {
             self.live.push(LivePart {
@@ -761,26 +916,49 @@ impl Painter<'_> {
             Kind::Divider => {
                 fill_rounded(pm, r, 0.0, fade(theme.get(ThemeColor::Divider), alpha));
             }
-            Kind::Text {
-                text,
-                align,
-                max_lines,
-                ..
-            } => {
-                if let Some((size, weight, color)) = text_spec(theme, n) {
-                    let b = shape(
-                        self.text,
-                        text,
-                        &theme.font,
-                        size * s,
-                        weight,
-                        Some(r.2 + 0.5),
-                        *align,
-                        *max_lines,
-                    );
-                    let c = fade(color.unwrap_or(fg), alpha);
-                    draw_text(self.text, pm, &b, r.0, r.1, c);
+            Kind::Text { .. } => {
+                if let Some((_, _, color)) = text_spec(theme, n) {
+                    let link = fade(theme.get(ThemeColor::Accent), alpha);
+                    let (b, markup) =
+                        shape_node(self.text, theme, n, Some(r.2 + 0.5), s, Some(link)).unwrap();
+                    let color = fade(color.unwrap_or(fg), alpha);
+                    draw_text(self.text, pm, &b, r.0, r.1, color);
+                    if let Some(markup) = markup {
+                        self.decorations(pm, n, &b, &markup, r, color, link, live);
+                    }
                 }
+            }
+            Kind::Time { at } => {
+                let (label, next) = time::label(*at, self.wall.get_or_init(time::local_now));
+                if intersect(
+                    self.visible,
+                    Rect {
+                        y: rect.y - dy,
+                        ..rect
+                    },
+                )
+                .is_some()
+                {
+                    self.time_due = self.time_due.into_iter().chain(next).min();
+                }
+                let b = shape(
+                    self.text,
+                    &label,
+                    &theme.font,
+                    theme.font_size * s,
+                    400,
+                    Some(r.2 + 0.5),
+                    TextAlign::Start,
+                    Some(1),
+                );
+                draw_text(
+                    self.text,
+                    pm,
+                    &b,
+                    r.0,
+                    r.1,
+                    fade(theme.get(ThemeColor::Muted), alpha),
+                );
             }
             Kind::Icon { name, color, .. } => {
                 let px = r.2.max(r.3).round().max(1.0) as u32;
@@ -805,13 +983,25 @@ impl Painter<'_> {
             }
             Kind::Image {
                 src,
+                pixels,
                 fit,
                 radius,
                 blur,
                 opacity,
             } => {
-                let img = self.res.image(src);
-                let src = img.as_deref().and_then(|i| pixmap_of(i, None));
+                let mut tint = None;
+                let img = pixels.clone().or_else(|| {
+                    let name = src.trim();
+                    if icon_source(name)
+                        && let Some(icon) =
+                            self.res.icon(name, r.2.max(r.3).round().max(1.0) as u32)
+                    {
+                        tint = name.ends_with("-symbolic").then_some(fg);
+                        return Some(icon);
+                    }
+                    self.res.image(src)
+                });
+                let src = img.as_deref().and_then(|i| pixmap_of(i, tint));
                 let a = alpha * opacity.clamp(0.0, 1.0);
                 match src {
                     Some(src) if *blur > 0.0 => {
@@ -942,9 +1132,19 @@ impl Painter<'_> {
             match (&mut layer, mask) {
                 (Some(layer), Some(mask)) => {
                     self.scrolled += 1;
+                    let visible = self.visible;
+                    self.visible = intersect(
+                        visible,
+                        Rect {
+                            y: rect.y - dy,
+                            ..rect
+                        },
+                    )
+                    .unwrap_or_default();
                     for _ in 0..n.children.len() {
-                        self.child(layer, index, dy + offset, fg, alpha, live, rect, dy);
+                        self.node(layer, index, dy + offset, fg, alpha, live);
                     }
+                    self.visible = visible;
                     self.scrolled -= 1;
                     pm.draw_pixmap(
                         0,
@@ -964,42 +1164,82 @@ impl Painter<'_> {
         }
     }
 
-    /// A scroll area's child: hits only while it shows in the area
-    /// (`area`, scrolled by `area_dy`).
     #[allow(clippy::too_many_arguments)]
-    fn child(
+    fn decorations(
         &mut self,
         pm: &mut Pixmap,
-        index: &mut usize,
-        dy: f32,
+        n: &Node,
+        b: &Buffer,
+        markup: &markup::Markup,
+        r: (f32, f32, f32, f32),
         fg: u32,
-        alpha: f32,
-        live: bool,
-        area: Rect,
-        area_dy: f32,
+        accent: u32,
+        interactive: bool,
     ) {
-        let before = self.hits.len();
-        self.node(pm, index, dy, fg, alpha, live);
-        // Cut what it put in the hits to the area.
-        let (top, bottom) = (area.y - area_dy, area.y - area_dy + area.h);
-        let mut k = before;
-        while k < self.hits.len() {
-            let h = &mut self.hits[k];
-            let y0 = h.rect.y.max(top);
-            let y1 = (h.rect.y + h.rect.h).min(bottom);
-            if y1 <= y0 {
-                self.hits.remove(k);
-                continue;
+        let urls: Vec<Arc<str>> = markup.links.iter().map(|s| Arc::from(s.as_str())).collect();
+        for line in b.layout_runs() {
+            for g in line.glyphs {
+                let Some((_, style)) = g.metadata.checked_sub(1).and_then(|i| markup.spans.get(i))
+                else {
+                    continue;
+                };
+                let left = g.x.max(0.0);
+                let right = (g.x + g.w).min(r.2);
+                let bottom = (line.line_top + line.line_height).min(r.3);
+                if right <= left || bottom <= line.line_top {
+                    continue;
+                }
+                if style.underline {
+                    fill_rounded(
+                        pm,
+                        (
+                            r.0 + left,
+                            r.1 + (line.line_y + self.s).min(bottom - 1.0),
+                            right - left,
+                            self.s,
+                        ),
+                        0.0,
+                        if style.link != 0 { accent } else { fg },
+                    );
+                }
+                let hit = Rect {
+                    x: (r.0 + left) / self.s,
+                    y: (r.1 + line.line_top) / self.s,
+                    w: (right - left) / self.s,
+                    h: (bottom - line.line_top) / self.s,
+                };
+                if interactive
+                    && n.handlers.link
+                    && let Some(key) = &n.key
+                    && let Some(url) = style.link.checked_sub(1).and_then(|i| urls.get(i))
+                    && let Some(rect) = intersect(self.visible, hit)
+                {
+                    self.hits.push(Hit {
+                        key: key.clone(),
+                        kind: "link",
+                        enabled: true,
+                        content: 0.0,
+                        rect,
+                        link: Some(url.clone()),
+                        swipe: false,
+                        press: true,
+                    });
+                }
             }
-            h.rect.y = y0;
-            h.rect.h = y1 - y0;
-            k += 1;
         }
     }
 
     fn skip_children(&self, index: &mut usize, n: &Node) {
         *index += n.count() - 1;
     }
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let w = (a.x + a.w).min(b.x + b.w) - x;
+    let h = (a.y + a.h).min(b.y + b.h) - y;
+    (w > 0.0 && h > 0.0).then_some(Rect { x, y, w, h })
 }
 
 /// A mask of rect `r` (pixels) on `pm`.

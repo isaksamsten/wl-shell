@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 use futures_lite::StreamExt;
 use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value as LuaValue};
 use wl_shell_log::warn;
+use wl_shell_render::image::Image;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{
     Array, Dict, ObjectPath, OwnedValue, Signature, Str, Structure, StructureBuilder, Value,
@@ -693,10 +694,88 @@ fn list(lua: &Lua, values: &[Value]) -> mlua::Result<LuaValue> {
     Ok(LuaValue::Table(t))
 }
 
-pub(crate) fn args_list(lua: &Lua, values: &[OwnedValue]) -> mlua::Result<LuaValue> {
+pub(crate) type ImageHints = HashMap<String, Option<Arc<Image>>>;
+
+/// Decode notification hints on the bus worker. Other D-Bus methods still
+/// receive ordinary structures and byte strings.
+pub(crate) fn image_hints(arg: Option<&OwnedValue>) -> ImageHints {
+    let Some(Value::Dict(hints)) = arg.map(|v| &**v) else {
+        return ImageHints::new();
+    };
+    hints
+        .iter()
+        .filter_map(|(k, v)| {
+            let Value::Str(k) = k else { return None };
+            matches!(k.as_str(), "image-data" | "image_data" | "icon_data")
+                .then(|| (k.to_string(), decode_image(v).map(Arc::new)))
+        })
+        .collect()
+}
+
+fn decode_image(v: &Value) -> Option<Image> {
+    let Value::Value(v) = v else { return None };
+    let Value::Structure(s) = &**v else {
+        return None;
+    };
+    let [
+        Value::I32(w),
+        Value::I32(h),
+        Value::I32(stride),
+        Value::Bool(alpha),
+        Value::I32(bits),
+        Value::I32(channels),
+        Value::Array(bytes),
+    ] = s.fields()
+    else {
+        return None;
+    };
+    if bytes.element_signature() != &Signature::U8 {
+        return None;
+    }
+    Image::from_pixels(
+        (*w, *h, *stride, *alpha, *bits, *channels),
+        bytes.inner().iter().map(|b| match b {
+            Value::U8(b) => *b,
+            _ => unreachable!("array of bytes"),
+        }),
+    )
+}
+
+fn args_list(lua: &Lua, values: &[OwnedValue]) -> mlua::Result<LuaValue> {
+    method_args_list(lua, values, &ImageHints::new())
+}
+
+pub(crate) fn method_args_list(
+    lua: &Lua,
+    values: &[OwnedValue],
+    images: &ImageHints,
+) -> mlua::Result<LuaValue> {
     let t = lua.create_table_with_capacity(values.len(), 0)?;
     for (i, v) in values.iter().enumerate() {
-        t.raw_set(i + 1, to_lua(lua, v)?)?;
+        let v = if i == 6
+            && !images.is_empty()
+            && let Value::Dict(d) = &**v
+        {
+            let hints = lua.create_table()?;
+            for (k, v) in d.iter() {
+                if let Value::Str(name) = k
+                    && let Some(img) = images.get(name.as_str())
+                {
+                    if let Some(img) = img {
+                        hints.raw_set(
+                            name.as_str(),
+                            lua.create_userdata(crate::ui::Pixels(img.clone()))?,
+                        )?;
+                    }
+                } else {
+                    hints.raw_set(to_lua(lua, k)?, to_lua(lua, v)?)?;
+                }
+            }
+            LuaValue::Table(hints)
+        } else {
+            to_lua(lua, v)?
+        };
+        t.raw_set(i + 1, v)?;
     }
     Ok(LuaValue::Table(t))
 }

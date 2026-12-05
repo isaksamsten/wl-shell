@@ -1183,6 +1183,27 @@ Values for the layout props:
 - `justify`: how children spread along the axis: `start`, `center`, `end`,
   `between`, `around`, `evenly`
 
+#### Code, notification text, and timestamps
+
+- `ui.text{ 'cmd', style = 'code' }` uses the monospace font.
+  `ui.code{ lines = { 'context', { '+ added', color = 'accent', background = 'card' } }, line_numbers = true }`
+  draws a block of single lines; `line_numbers` defaults to `false`.
+- `ui.text{ body, markup = true, on_link = fn }` supports `<b>`, `<i>`,
+  `<u>`, `<a href="…">`, and `<img alt="…"/>` (only its alt text).
+  Other tags are literal text. Clicking the text of a link calls `fn(url)`;
+  the dock never opens the URL itself. For untrusted notification text,
+  validate the URL in the handler before opening it.
+- `ui.image{ src = 'dialog-information' }` resolves an icon theme name
+  like `ui.icon`. `ui.image{ pixels = hints['image-data'] }` uses the image
+  handle from a D-Bus `org.freedesktop.Notifications.Notify` call. The
+  `image-data`, `image_data` and `icon_data` hints arrive as handles, or are
+  omitted if invalid. `pixels` can also be a tuple
+  `{width, height, stride, has_alpha, bits, channels, bytes}` with RGB(A)8
+  data in a Lua byte string. Raw pixels take precedence over `src`.
+- `ui.time{ at = t }` takes Unix seconds (such as `dock.now()`) and shows
+  `now`, `2 min`, a local time, `Yesterday`, or a date. The dock updates it
+  without calling the plugin or requiring `dock.redraw()`.
+
 #### Props every node takes
 
 | Prop                                                 | Meaning                                                                                       |
@@ -1226,6 +1247,23 @@ Interactive nodes respond in popups, banners and areas.
 | `toggle` | `on_change(on)`    | When flipped                              |
 
 Any node can have an `on_click`, which makes it clickable.
+
+In a focused area, `ui.button{ shortcut = 'Ctrl+Return', … }` calls the
+same `on_click` as the pointer. Use an xkb keysym name, optionally with
+`Ctrl+` and/or `Shift+`. Repeated key events are ignored; an unhandled
+Escape closes the area. Disabled buttons don't fire. In prompts a button
+also waits for the arm delay unless it sets `armed = false`.
+
+Set `swipe = function(dir) … end` on a list row or the banner root to
+handle a pointer drag (`left`, `right`, `up`, `down`). A recognized swipe
+does not click. A banner without a handler keeps its default swipe-to-dismiss;
+with a handler, the plugin decides whether to close it.
+
+`dock.activation_token([app_id])` requests one Wayland activation token
+from a user click, link click, toggle, or area shortcut handler. It returns
+`nil` outside those handlers, after the first request, or if the compositor
+can't provide a token. Pass the token to the app that should receive focus
+(for example, in the notification service's `ActivationToken` signal).
 
 Handlers run on the plugin's thread like other callbacks. Update your state
 in them and call `dock.redraw()`. The dock shows hover, pressed and drag

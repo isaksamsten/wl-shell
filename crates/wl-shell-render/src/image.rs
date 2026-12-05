@@ -35,6 +35,53 @@ impl Image {
         })
     }
 
+    /// Freedesktop notification image data: straight RGB(A)8 with row padding.
+    /// The last row need not include its padding.
+    pub fn from_pixels(
+        (width, height, stride, alpha, bits, channels): (i32, i32, i32, bool, i32, i32),
+        mut bytes: impl ExactSizeIterator<Item = u8>,
+    ) -> Option<Self> {
+        if !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+            || bits != 8
+            || channels != if alpha { 4 } else { 3 }
+        {
+            return None;
+        }
+        let (w, h, stride, channels) = (
+            width as usize,
+            height as usize,
+            usize::try_from(stride).ok()?,
+            channels as usize,
+        );
+        let row = w * channels;
+        let len = stride.checked_mul(h - 1)?.checked_add(row)?;
+        if stride < row
+            || bytes.len() < len
+            || bytes.len() > stride.checked_mul(h)?
+            || bytes.len() > 64 * 1024 * 1024
+        {
+            return None;
+        }
+        let mut data = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for _ in 0..w {
+                let (r, g, b) = (bytes.next()?, bytes.next()?, bytes.next()?);
+                let a = if alpha { bytes.next()? } else { 255 };
+                let pre = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+                data.extend_from_slice(&[pre(b), pre(g), pre(r), a]);
+            }
+            if y + 1 < h && stride > row {
+                bytes.nth(stride - row - 1)?;
+            }
+        }
+        Some(Self {
+            width: width as u32,
+            height: height as u32,
+            data,
+        })
+    }
+
     pub fn stride(&self) -> i32 {
         self.width as i32 * 4
     }

@@ -111,6 +111,15 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
 
     let ns = lua.create_table()?;
     ns.set(
+        "activation_token",
+        lua.create_function(|lua, app: Option<String>| {
+            let app = app.filter(|s| !s.is_empty() && s.len() <= 255 && !s.contains('\0'));
+            Ok(lua
+                .remove_app_data::<crate::channel::Activation>()
+                .and_then(|a| a.token(app)))
+        })?,
+    )?;
+    ns.set(
         "redraw",
         lua.create_function(|lua, _: MultiValue| {
             host(lua)?
