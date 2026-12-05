@@ -339,6 +339,13 @@
 #popup-delay = 300
 #budget = 1000000                # Lua instructions per hook call
 
+# Messages to plugins that list `topics`: `wl-dock emit --topic t` sends
+# one; `wl-dock ask --topic t` waits for a plugin's reply and prints it
+# (nothing, exit 0, without one). stdin is the payload.
+#[messages]
+#enabled = true
+#ask-topics = []                 # Topics a client may wait on (example: ["agent.permission"])
+
 # --- Per-folder settings (example) ----------------------------------------
 # Customizes a pinned folder (`wl-dock pin ~/Downloads`); it does not pin it.
 

@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// A dock: pinned and running apps, one icon per app ID, magnified around
-/// the pointer, and pinned folders. Start it with the compositor. The
-/// subcommands edit the pins ($XDG_STATE_HOME/wl-dock/pinned), which a
-/// running dock picks up.
+/// the pointer, and pinned folders. Start it with the compositor. `pin`,
+/// `unpin` and `pins` edit the pins ($XDG_STATE_HOME/wl-dock/pinned),
+/// which a running dock picks up; `emit` and `ask` send messages to its
+/// plugins.
 #[derive(Parser, Debug)]
 #[command(version, args_conflicts_with_subcommands = true)]
 pub struct Options {
@@ -59,6 +60,46 @@ pub enum Cmd {
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
     },
+    /// Send a message to the plugins that take its topic, with what stdin
+    /// gives as its payload; exits 0 at once, printing nothing
+    Emit(MessageArgs),
+    /// Ask the plugin that takes the topic, with what stdin gives as the
+    /// payload, and print its reply. Without one (no dock, no plugin, a
+    /// timeout, or the plugin cancels), prints nothing and exits 0
+    Ask {
+        #[command(flatten)]
+        message: MessageArgs,
+        /// Give up after this many seconds
+        #[arg(
+            long,
+            value_name = "S",
+            default_value_t = 300,
+            value_parser = clap::value_parser!(u64).range(1..=86400),
+        )]
+        timeout: u64,
+    },
+}
+
+/// What `emit` and `ask` send.
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct MessageArgs {
+    /// The topic: letters, digits, ., - and _
+    #[arg(long, value_parser = topic)]
+    pub topic: String,
+    /// A string the plugin gets in `msg.meta`, to tell callers apart;
+    /// repeatable
+    #[arg(long = "set", value_name = "KEY=VALUE", value_parser = crate::ipc::key_value)]
+    pub set: Vec<(String, String)>,
+    /// Send no payload (the default when stdin is a terminal)
+    #[arg(long)]
+    pub no_stdin: bool,
+}
+
+fn topic(s: &str) -> Result<String, String> {
+    match wl_shell_lua::topic_ok(s) {
+        true => Ok(s.to_string()),
+        false => Err("expected letters, digits, ., - and _".into()),
+    }
 }
 
 impl Options {
@@ -150,5 +191,52 @@ mod tests {
         );
         assert!(parse(&["pin"]).is_err());
         assert!(parse(&["pins", "x"]).is_err());
+    }
+
+    #[test]
+    fn message_commands() {
+        let cmd = |args: &[&str]| parse(args).map(|o| o.command.unwrap());
+        assert_eq!(
+            cmd(&["emit", "--topic", "notifications.toggle"]).unwrap(),
+            Cmd::Emit(MessageArgs {
+                topic: "notifications.toggle".into(),
+                set: Vec::new(),
+                no_stdin: false,
+            })
+        );
+        let args = [
+            "ask",
+            "--topic",
+            "agent.permission",
+            "--set",
+            "agent=codex",
+            "--set",
+            "hook=a=b",
+            "--no-stdin",
+        ];
+        assert_eq!(
+            cmd(&args).unwrap(),
+            Cmd::Ask {
+                message: MessageArgs {
+                    topic: "agent.permission".into(),
+                    set: vec![
+                        ("agent".into(), "codex".into()),
+                        ("hook".into(), "a=b".into())
+                    ],
+                    no_stdin: true,
+                },
+                timeout: 300,
+            }
+        );
+        let ask = |extra: &[&str]| cmd(&[&["ask", "--topic", "t"], extra].concat());
+        assert!(matches!(
+            ask(&["--timeout", "5"]),
+            Ok(Cmd::Ask { timeout: 5, .. })
+        ));
+        assert!(ask(&["--timeout", "0"]).is_err());
+        assert!(ask(&["--set", "novalue"]).is_err());
+        assert!(cmd(&["emit"]).is_err());
+        assert!(cmd(&["emit", "--topic", "a b"]).is_err());
+        assert!(cmd(&["emit", "--topic", "t", "--timeout", "5"]).is_err());
     }
 }

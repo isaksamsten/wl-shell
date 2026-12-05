@@ -21,6 +21,7 @@ mod launcherview;
 mod layout;
 mod menu;
 mod menuview;
+mod messages;
 mod options;
 mod outputs;
 mod pins;
@@ -54,7 +55,13 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
     if let Some(cmd) = &opts.command {
-        return pins_command(cmd);
+        return match cmd {
+            Cmd::Emit(message) => messages::client(message, false, messages::EMIT_TIMEOUT),
+            Cmd::Ask { message, timeout } => {
+                messages::client(message, true, std::time::Duration::from_secs(*timeout))
+            }
+            cmd => pins_command(cmd),
+        };
     }
     let missing = "wl-dock isn't running (start it with the compositor)";
     if opts.launcher {
@@ -86,6 +93,7 @@ fn pins_command(cmd: &Cmd) -> ExitCode {
             print!("{list}");
             None
         }),
+        Cmd::Emit(_) | Cmd::Ask { .. } => Ok(None),
     };
     match result {
         Ok(note) => {
@@ -103,7 +111,7 @@ fn pins_command(cmd: &Cmd) -> ExitCode {
 
 /// The dock is always shown, so unlike wl-switcher it has no client/show
 /// cycle: it runs its own loop until the connection fails, and listens
-/// on its socket for `--launcher` and `--activate`.
+/// on its socket for `--launcher`, `--activate`, `emit` and `ask`.
 fn run(opts: &Options) -> Result<(), Error> {
     let dock = WlDock::new(opts.config.clone())?;
     let (mut shell, mut event_loop) = Shell::connect(dock)?;

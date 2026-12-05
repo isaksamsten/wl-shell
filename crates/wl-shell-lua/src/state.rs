@@ -1,9 +1,9 @@
 //! One plugin's Lua state: loading it into the sandbox, the instruction
 //! budget, and calling its hooks and callbacks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,9 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
 use crate::caps::{self, Capabilities};
-use crate::channel::{InstanceId, Tile};
+use crate::channel::{InstanceId, Message, MessageReply, RequestId, Tile};
 use crate::host;
-use crate::runtime::{Job, Link, Settings, lock};
+use crate::runtime::{Event, Job, Link, Settings, lock};
 use crate::spec::{AppInfo, InstanceSpec, Role};
 use crate::subject::{Choice, Item, MAX_CHOICES, MAX_ITEMS, MAX_RESULTS, Subject};
 use crate::ui::{Builder, Node};
@@ -123,11 +123,37 @@ pub(crate) struct Host {
     pub subs: Mutex<Vec<(crate::dbus::BusKind, u64)>>,
     /// File watches, cancelled with the state.
     pub watches: Mutex<Vec<u64>>,
+    /// The asks it was sent and hasn't answered, by their requests' ids:
+    /// answered "no answer" when the state goes.
+    pub asks: Mutex<HashSet<u64>>,
+    /// While `on_message` runs: the message's hops and one, which the
+    /// messages it sends carry. 0 otherwise.
+    pub hops: AtomicU8,
 }
 
 impl Host {
     pub fn next_id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Answer the ask `id`, if it is open: with `reply`, or (None) that
+    /// there is none. False if it was answered already.
+    pub fn answer(&self, id: u64, reply: Option<MessageReply>) -> bool {
+        if !lock(&self.asks).remove(&id) {
+            return false;
+        }
+        self.unanswered(id, reply);
+        true
+    }
+
+    /// Tell the host the ask `id`'s reply (None: there is none), open or
+    /// not.
+    fn unanswered(&self, id: u64, reply: Option<MessageReply>) {
+        self.link.emit(Event::Reply {
+            instance: self.instance.clone(),
+            ask: RequestId(id),
+            reply,
+        });
     }
 }
 
@@ -169,6 +195,11 @@ impl Drop for State {
         }
         for id in lock(&self.host.watches).drain(..) {
             crate::watch::cancel(id);
+        }
+        // Nobody will answer them now.
+        let asks: Vec<u64> = lock(&self.host.asks).drain().collect();
+        for id in asks {
+            self.host.unanswered(id, None);
         }
     }
 }
@@ -216,6 +247,8 @@ impl State {
             loaded: AtomicBool::new(false),
             subs: Mutex::default(),
             watches: Mutex::default(),
+            asks: Mutex::default(),
+            hops: AtomicU8::new(0),
         });
         lua.set_app_data(host.clone());
         host::install(&lua, settings).map_err(LoadError::fixed)?;
@@ -250,7 +283,7 @@ impl State {
             host,
             budget,
         };
-        if spec.role == Role::Widget || caps.launcher() {
+        if spec.role == Role::Widget || caps.kept() {
             match state.setup(&spec.options) {
                 Outcome::Ok(()) => {}
                 Outcome::Error(message) | Outcome::Fatal(message) => {
@@ -662,6 +695,68 @@ impl State {
             }),
             Ok(None) => Outcome::Ok(()),
             Err(e) => Outcome::Error(format!("watch: {e}")),
+        }
+    }
+
+    /// The message `msg`, which came with the request `id`: its
+    /// `on_message(msg, reply)`, with a `reply` for an ask. An ask the
+    /// plugin can't take (no hook, or the hook failed) is answered "no
+    /// answer"; else it stays open until the plugin replies.
+    pub fn message(&self, id: RequestId, msg: &Message) -> Outcome<()> {
+        let Some(f) = self.hook("on_message") else {
+            if msg.ask {
+                self.host.unanswered(id.0, None);
+            }
+            return Outcome::Ok(());
+        };
+        if msg.ask {
+            lock(&self.host.asks).insert(id.0);
+        }
+        let hops = msg.hops.saturating_add(1);
+        self.host.hops.store(hops, Ordering::Relaxed);
+        let outcome = self.enter("on_message", || {
+            let table = crate::messages::table(&self.lua, msg)?;
+            let reply = match msg.ask {
+                true => crate::messages::reply(&self.lua, id.0)?,
+                false => Value::Nil,
+            };
+            f.call::<()>((table, reply))
+        });
+        self.host.hops.store(0, Ordering::Relaxed);
+        if msg.ask && !matches!(outcome, Outcome::Ok(())) {
+            self.host.answer(id.0, None);
+        }
+        outcome
+    }
+
+    /// The asker of the ask `id` went away: `on_cancel(id)`, unless the
+    /// plugin answered it.
+    pub fn cancel(&self, id: RequestId) -> Outcome<()> {
+        if !lock(&self.host.asks).remove(&id.0) {
+            return Outcome::Ok(());
+        }
+        match self.hook("on_cancel") {
+            Some(f) => self.enter("on_cancel", || f.call::<()>(id.0)),
+            None => Outcome::Ok(()),
+        }
+    }
+
+    /// The plugin's own ask `ask` has its reply (Err: none, and why):
+    /// its callback gets `(out, nil)` or `(nil, why)`.
+    pub fn replied(&self, ask: u64, reply: Result<MessageReply, String>) -> Outcome<()> {
+        let found = (|| -> mlua::Result<Option<Function>> {
+            let asks: Table = self.lua.named_registry_value(crate::messages::ASKS)?;
+            let f = asks.get::<Option<Function>>(ask)?;
+            asks.set(ask, Value::Nil)?;
+            Ok(f)
+        })();
+        match found {
+            Ok(Some(f)) => self.enter("ask", || match reply {
+                Ok(r) => f.call::<()>((host::to_lua(&self.lua, &r.out)?, Value::Nil)),
+                Err(why) => f.call::<()>((Value::Nil, why)),
+            }),
+            Ok(None) => Outcome::Ok(()),
+            Err(e) => Outcome::Error(format!("ask: {e}")),
         }
     }
 }

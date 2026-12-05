@@ -43,8 +43,9 @@ pub enum Role {
     /// A widget placement: always set up.
     Widget,
     /// A `[plugin.<name>]` table: holds the plugin's launcher
-    /// capabilities, so it is only set up (and kept) if it declares
-    /// actions or sources.
+    /// capabilities and takes its messages, so it is only set up (and
+    /// kept) if it declares actions, sources or topics
+    /// ([`Capabilities::kept`](crate::Capabilities::kept)).
     Plugin,
 }
 
@@ -88,4 +89,13 @@ pub struct InstanceSpec {
     pub options: serde_json::Value,
     /// Lua instructions per hook call.
     pub budget: u64,
+    /// A widget placement that uses the state of its plugin's
+    /// [`Role::Plugin`] instance (instead of one of its own) if that
+    /// plugin is a service
+    /// ([`Capabilities::service`](crate::Capabilities::service)), so a
+    /// plugin that is both a widget and a service runs once. Its own
+    /// options don't count then. Until that instance has loaded, it
+    /// waits; without one, or if the plugin isn't a service, it runs its
+    /// own state as any placement does.
+    pub shared: bool,
 }

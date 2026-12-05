@@ -16,7 +16,8 @@
 //! `[widget.<name>]` tables are standalone widgets (placed as `@name` in
 //! the pins file), `[plugin.<name>]` tables load plugins with their
 //! default options, and `[widgets]` holds what every widget shares (see
-//! widgets.rs).
+//! widgets.rs). `[messages]` says what `wl-dock emit` and `ask` may send
+//! the plugins (see messages.rs).
 //!
 //! Colors live in `[appearance]`; `[appearance.dark]` and
 //! `[appearance.light]` override its keys in the desktop's dark or light
@@ -79,6 +80,8 @@ pub struct Config {
     pub widgets: WidgetsConfig,
     /// `[widget.<name>]`: standalone widgets.
     pub widget: BTreeMap<String, StandaloneConfig>,
+    /// `[messages]`: `wl-dock emit` and `ask`.
+    pub messages: MessagesConfig,
 }
 
 impl Default for Config {
@@ -113,6 +116,7 @@ impl Default for Config {
             plugin: BTreeMap::new(),
             widgets: WidgetsConfig::default(),
             widget: BTreeMap::new(),
+            messages: MessagesConfig::default(),
         }
     }
 }
@@ -735,6 +739,38 @@ impl Default for WidgetsConfig {
             budget: 1_000_000,
             animations: true,
         }
+    }
+}
+
+/// `[messages]`.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MessagesConfig {
+    /// Off: the socket refuses `emit` and `ask` (plugins still message
+    /// each other).
+    pub enabled: bool,
+    /// The topics a client may wait on (`ask`); others are refused.
+    #[serde(deserialize_with = "topics")]
+    pub ask_topics: Vec<String>,
+}
+
+impl Default for MessagesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ask_topics: Vec::new(),
+        }
+    }
+}
+
+fn topics<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    use serde::de::Error;
+    let topics = Vec::<String>::deserialize(d)?;
+    match topics.iter().find(|t| !wl_shell_lua::topic_ok(t)) {
+        Some(t) => Err(D::Error::custom(format!(
+            "bad topic {t:?} (letters, digits, ., - and _)"
+        ))),
+        None => Ok(topics),
     }
 }
 
@@ -1411,6 +1447,21 @@ mod tests {
     #[test]
     fn empty_is_default() {
         assert_eq!(parse(""), Ok(Config::default()));
+    }
+
+    #[test]
+    fn messages() {
+        let c = parse("").unwrap();
+        assert!(c.messages.enabled && c.messages.ask_topics.is_empty());
+        let c = parse("[messages]\nenabled = false\nask-topics = ['agent.permission']").unwrap();
+        assert!(!c.messages.enabled);
+        assert_eq!(c.messages.ask_topics, ["agent.permission"]);
+        assert!(
+            parse("[messages]\nask-topics = ['a b']")
+                .unwrap_err()
+                .contains("bad topic")
+        );
+        assert!(parse("[messages]\nask = []").is_err());
     }
 
     #[test]

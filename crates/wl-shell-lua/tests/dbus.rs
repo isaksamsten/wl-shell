@@ -185,6 +185,7 @@ fn every_type_round_trips_through_a_bus() {
         app: None,
         options: serde_json::json!({}),
         budget: 10_000_000,
+        shared: false,
     }]);
     let want = serde_json::json!({
         "reply": "same",

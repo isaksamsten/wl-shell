@@ -37,6 +37,7 @@ fn code(id: &str, code: &str) -> InstanceSpec {
         app: None,
         options: serde_json::json!({}),
         budget: 1_000_000,
+        shared: false,
     }
 }
 
@@ -694,4 +695,304 @@ fn launcher_sources_list_search_and_run() {
         _ => None,
     });
     assert_eq!(items("ssh").len(), 4);
+}
+
+/// Send `message` to `id`; the request's id (the ask's).
+fn send(rt: &Runtime, id: &str, message: wl_shell_lua::Message) -> wl_shell_lua::RequestId {
+    rt.request(id, RequestKind::Message(message), WAIT)
+        .unwrap()
+        .id
+}
+
+/// The reply to the ask `ask`.
+fn reply_to(
+    recv: &Receiver<Event>,
+    ask: wl_shell_lua::RequestId,
+) -> Option<wl_shell_lua::MessageReply> {
+    next(recv, |e| match e {
+        Event::Reply { ask: a, reply, .. } if a == ask => Some(reply),
+        _ => None,
+    })
+}
+
+fn ask(topic: &str, payload: serde_json::Value) -> wl_shell_lua::Message {
+    wl_shell_lua::Message {
+        ask: true,
+        ..wl_shell_lua::Message::new(topic, payload, "socket")
+    }
+}
+
+/// `on_message` and its `reply`: at once (with an exit code and stderr),
+/// later, cancelled, twice (an error), never (then the asker goes away:
+/// `on_cancel`, or the state goes: no answer), and from a hook that fails.
+#[test]
+fn messages_and_replies() {
+    use wl_shell_lua::{Message, MessageReply};
+    let (rt, recv) = runtime();
+    let source = "
+        local seen, kept = 'none', nil
+        return {
+          topics = { 'ask', 'tell' },
+          label = function() return seen end,
+          on_message = function(msg, reply)
+            if msg.topic == 'tell' then
+              seen = msg.payload .. ':' .. msg.meta.who .. ':' .. msg.from .. ':' .. tostring(reply)
+              return
+            end
+            local mode = msg.payload.mode
+            if mode == 'now' then
+              reply({ n = msg.payload.n + 1 }, { exit = 2, stderr = 'careful' })
+            elseif mode == 'later' then
+              dock.timer(10, function() reply('late') end)
+            elseif mode == 'cancel' then
+              reply.cancel()
+            elseif mode == 'twice' then
+              reply('first')
+              local ok, err = pcall(reply, 'second')
+              seen = tostring(ok) .. ':' .. tostring(err):match('answered already')
+            elseif mode == 'keep' then
+              kept = reply
+            elseif mode == 'boom' then
+              error('boom')
+            end
+          end,
+          on_cancel = function(id) seen = 'cancelled:' .. tostring(id == kept.id) end,
+        }";
+    let mut spec = InstanceSpec {
+        role: Role::Plugin,
+        ..code("p", source)
+    };
+    rt.configure(vec![spec.clone()]);
+    let caps = loaded(&recv, "p");
+    assert_eq!(caps.topics, ["ask", "tell"]);
+
+    // An emit: the payload as it came, the meta, the sender; no reply.
+    let mut tell = Message::new("tell", "hi".into(), "socket");
+    tell.meta.insert("who".into(), "claude".into());
+    send(&rt, "p", tell);
+    assert_eq!(
+        label(&rt, &recv, "p"),
+        Ok(Some("hi:claude:socket:nil".into()))
+    );
+
+    let id = send(
+        &rt,
+        "p",
+        ask("ask", serde_json::json!({ "mode": "now", "n": 41 })),
+    );
+    let reply = reply_to(&recv, id).expect("a reply");
+    assert_eq!(
+        reply,
+        MessageReply {
+            out: serde_json::json!({ "n": 42 }),
+            exit: 2,
+            stderr: Some("careful".into()),
+        }
+    );
+    assert_eq!(reply.stdout(), "{\"n\":42}\n");
+    let id = send(&rt, "p", ask("ask", serde_json::json!({ "mode": "later" })));
+    assert_eq!(reply_to(&recv, id).unwrap().out, "late");
+    let id = send(
+        &rt,
+        "p",
+        ask("ask", serde_json::json!({ "mode": "cancel" })),
+    );
+    assert_eq!(reply_to(&recv, id), None);
+    let id = send(&rt, "p", ask("ask", serde_json::json!({ "mode": "twice" })));
+    assert_eq!(reply_to(&recv, id).unwrap().out, "first");
+    assert_eq!(
+        label(&rt, &recv, "p"),
+        Ok(Some("false:answered already".into()))
+    );
+    let id = send(&rt, "p", ask("ask", serde_json::json!({ "mode": "boom" })));
+    assert_eq!(reply_to(&recv, id), None);
+
+    // Kept, then its asker goes away.
+    let id = send(&rt, "p", ask("ask", serde_json::json!({ "mode": "keep" })));
+    rt.request("p", RequestKind::Cancel(id), WAIT).unwrap();
+    assert_eq!(label(&rt, &recv, "p"), Ok(Some("cancelled:true".into())));
+    // Kept, then the state restarts: no answer.
+    let id = send(&rt, "p", ask("ask", serde_json::json!({ "mode": "keep" })));
+    label(&rt, &recv, "p").unwrap();
+    spec.options = serde_json::json!({ "changed": true });
+    rt.configure(vec![spec]);
+    assert_eq!(reply_to(&recv, id), None);
+    loaded(&recv, "p");
+
+    // No `on_message`, or not running: no answer either.
+    rt.configure(vec![code(
+        "q",
+        "return { label = function() return 'q' end }",
+    )]);
+    loaded(&recv, "q");
+    let id = send(&rt, "q", ask("ask", serde_json::Value::Null));
+    assert_eq!(reply_to(&recv, id), None);
+    rt.configure(vec![code("r", "return {")]);
+    failed(&recv, "r");
+    let id = send(&rt, "r", ask("ask", serde_json::Value::Null));
+    assert_eq!(reply_to(&recv, id), None);
+}
+
+/// `dock.emit` and `dock.ask`: the host hears the message (with the
+/// sender's name, and an id for an ask) and answers the ask with
+/// `Replied`; a message sent while handling one counts a hop more, and
+/// a loop stops.
+#[test]
+fn plugins_send_messages() {
+    use wl_shell_lua::{MAX_HOPS, Message, MessageReply};
+    let (rt, recv) = runtime();
+    let source = "
+        local got = 'none'
+        return {
+          topics = { 'echo' },
+          label = function() return got end,
+          on_click = function()
+            dock.emit('news', { n = 1 })
+            dock.ask('question', 'why?', function(out, err)
+              got = tostring(out and out.answer) .. ':' .. tostring(err)
+            end)
+            assert(not pcall(dock.emit, 'bad topic'))
+          end,
+          on_message = function(msg)
+            local ok, err = pcall(dock.emit, 'echo', msg.payload)
+            if not ok then got = 'stopped' end
+          end,
+        }";
+    rt.configure(vec![code("a", source)]);
+    loaded(&recv, "a");
+    rt.request("a", RequestKind::Click("left".into()), WAIT)
+        .unwrap();
+    let message = |recv: &Receiver<Event>| {
+        next(recv, |e| match e {
+            Event::Message {
+                instance,
+                message,
+                ask,
+            } => Some((instance, message, ask)),
+            _ => None,
+        })
+    };
+    let (instance, news, ask) = message(&recv);
+    assert_eq!(instance, "a");
+    assert_eq!(
+        (
+            news.topic.as_str(),
+            news.from.as_str(),
+            news.ask,
+            news.hops,
+            ask
+        ),
+        ("news", "a", false, 0, None)
+    );
+    assert_eq!(news.payload, serde_json::json!({ "n": 1 }));
+    let (_, question, ask) = message(&recv);
+    assert_eq!(
+        (question.payload.as_str(), question.ask),
+        (Some("why?"), true)
+    );
+    let ask = ask.expect("an ask's id");
+    let reply = MessageReply {
+        out: serde_json::json!({ "answer": 42 }),
+        ..MessageReply::default()
+    };
+    rt.request(
+        "a",
+        RequestKind::Replied {
+            ask,
+            reply: Ok(reply),
+        },
+        WAIT,
+    )
+    .unwrap();
+    assert_eq!(label(&rt, &recv, "a"), Ok(Some("42:nil".into())));
+    // Answered once: a second reply finds nothing.
+    let none = Err("nobody".to_string());
+    rt.request("a", RequestKind::Replied { ask, reply: none }, WAIT)
+        .unwrap();
+    assert_eq!(label(&rt, &recv, "a"), Ok(Some("42:nil".into())));
+
+    // Each echo is a hop more, until it stops.
+    let mut echo = Message::new("echo", "x".into(), "socket");
+    send(&rt, "a", echo.clone());
+    let (_, out, _) = message(&recv);
+    assert_eq!(out.hops, 1);
+    echo.hops = MAX_HOPS - 1;
+    send(&rt, "a", echo.clone());
+    assert_eq!(message(&recv).1.hops, MAX_HOPS);
+    echo.hops = MAX_HOPS;
+    send(&rt, "a", echo);
+    assert_eq!(label(&rt, &recv, "a"), Ok(Some("stopped".into())));
+}
+
+/// A shared placement of a plugin that takes messages uses its plugin
+/// table's state: its requests are answered in its name by that state,
+/// and that state's redraws are its too. Of a plugin that doesn't, it
+/// runs its own.
+#[test]
+fn shared_placements() {
+    let (rt, recv) = runtime();
+    let svc = "
+        local n = 0
+        return {
+          topics = { 'bump' },
+          setup = function(o) n = o.start or 0 end,
+          label = function() return tostring(n) end,
+          on_message = function() n = n + 1; dock.redraw() end,
+        }";
+    let plain = "local n = 0
+        return { setup = function() n = n + 1 end, label = function() return 'own ' .. n end }";
+    let plugin = |id: &str, plugin: &str, code_: &str| InstanceSpec {
+        role: Role::Plugin,
+        plugin: plugin.into(),
+        options: serde_json::json!({ "start": 10 }),
+        ..code(id, code_)
+    };
+    let widget = |id: &str, plugin: &str, code_: &str| InstanceSpec {
+        shared: true,
+        plugin: plugin.into(),
+        ..code(id, code_)
+    };
+    rt.configure(vec![
+        widget("widget:svc", "svc", svc),
+        plugin("plugin:svc", "svc", svc),
+        widget("widget:plain", "plain", plain),
+        plugin("plugin:plain", "plain", plain),
+    ]);
+    let mut waiting = vec!["widget:svc", "plugin:svc", "widget:plain", "plugin:plain"];
+    while !waiting.is_empty() {
+        let id = next(&recv, |e| match e {
+            Event::Loaded { instance, .. } => Some(instance),
+            Event::Failed { instance, error } => panic!("{instance}: {error}"),
+            _ => None,
+        });
+        waiting.retain(|w| *w != id);
+    }
+    // The plugin table's state, with its options.
+    assert_eq!(label(&rt, &recv, "widget:svc"), Ok(Some("10".into())));
+    send(
+        &rt,
+        "plugin:svc",
+        wl_shell_lua::Message::new("bump", serde_json::Value::Null, "socket"),
+    );
+    let mut redrawn = vec!["widget:svc", "plugin:svc"];
+    while !redrawn.is_empty() {
+        let id = next(&recv, |e| match e {
+            Event::Redraw(i) => Some(i),
+            _ => None,
+        });
+        redrawn.retain(|w| *w != id);
+    }
+    assert_eq!(label(&rt, &recv, "widget:svc"), Ok(Some("11".into())));
+    // Its own, set up once; the plugin table's isn't kept.
+    assert_eq!(label(&rt, &recv, "widget:plain"), Ok(Some("own 1".into())));
+    assert!(
+        label(&rt, &recv, "plugin:plain")
+            .unwrap_err()
+            .contains("not running")
+    );
+
+    // Without the plugin table, it runs its own state.
+    rt.configure(vec![widget("widget:svc", "svc", svc)]);
+    loaded(&recv, "widget:svc");
+    assert_eq!(label(&rt, &recv, "widget:svc"), Ok(Some("0".into())));
 }

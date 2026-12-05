@@ -43,11 +43,23 @@
 //!   calls its `search(query, emit)` per query with a generation, which
 //!   each [`Event::Emit`] carries back so the host drops what an older
 //!   query emits; Enter runs `run(item)`. Items are [`Item`]s.
+//! - Messages: a plugin declares `topics`, and the host sends it each
+//!   [`Message`] on one as a [`RequestKind::Message`]; `on_message(msg,
+//!   reply)` runs. An ask's reply (or that there is none) comes back as
+//!   [`Event::Reply`] with the request's id; a host whose asker goes away
+//!   sends [`RequestKind::Cancel`]. Plugins send messages with
+//!   `emit(topic, payload)` and `ask(topic, payload, fn)`, which the host
+//!   hears as [`Event::Message`] and routes (see `messages.rs`).
+//! - A `[plugin.<name>]` table ([`Role::Plugin`]) is set up and kept if
+//!   it has launcher actions or sources, or takes messages; a shared
+//!   widget placement ([`InstanceSpec::shared`]) of a plugin that takes
+//!   messages uses that state instead of starting its own.
 
 mod caps;
 pub mod channel;
 mod dbus;
 mod host;
+mod messages;
 mod runtime;
 mod spec;
 mod state;
@@ -61,7 +73,8 @@ pub use caps::{
     API, ActionDecl, Capabilities, PopupOn, Registry, SourceDecl, Span, Spans, WidgetCaps,
 };
 pub use channel::{
-    Answer, Axis, InstanceId, Pending, Reply, Request, RequestId, RequestKind, Ticket, Tile, Topic,
+    Answer, Axis, InstanceId, MAX_HOPS, Message, MessageReply, Pending, Reply, Request, RequestId,
+    RequestKind, Ticket, Tile, Topic, topic_ok,
 };
 pub use runtime::{Event, Runtime, Settings};
 pub use spec::{AppInfo, InstanceSpec, Role, Source};

@@ -341,6 +341,7 @@ fn shown_calendars_are_read_and_followed() {
         app: None,
         options: serde_json::json!({ "span": "extra-wide" }),
         budget: 1_000_000,
+        shared: false,
     }]);
     let p = Plugin {
         rt,

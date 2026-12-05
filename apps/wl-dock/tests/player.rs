@@ -276,6 +276,7 @@ fn spec(id: &str, app: Option<AppInfo>, options: serde_json::Value) -> InstanceS
         app,
         options,
         budget: 1_000_000,
+        shared: false,
     }
 }
 

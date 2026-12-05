@@ -174,6 +174,7 @@ fn launcher_entry_updates_show_on_the_icon() {
         app: Some(AppInfo::new("chat")),
         options: serde_json::json!({}),
         budget: 1_000_000,
+        shared: false,
     }]);
     let p = Plugin { rt, recv };
     let app = connect(&address);

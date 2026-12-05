@@ -191,13 +191,14 @@ use crate::engines::{self, Engine, Place};
 use crate::filesearch::{self, DirSearch, FileSearch, Found};
 use crate::folder;
 use crate::history::{self, History};
-use crate::ipc::DockRequest;
+use crate::ipc::{DockRequest, MessageRequest};
 use crate::launch::{self, Command};
 use crate::launcher::{self, Act, Ascend, Scope, Triggers};
 use crate::launcherview::{
     Detail, FileMatch, FilesStatus, LauncherInput, LauncherStyle, LauncherView, Match, SourceLook,
 };
 use crate::menu::{self, Action, MenuKey};
+use crate::messages;
 use crate::pins::{self, Pin, Zone};
 use crate::search::Search;
 use crate::sources::SourceKey;
@@ -205,7 +206,7 @@ use crate::strip::{self, Key};
 use crate::trash;
 use crate::view::{DockView, MenuEvent, Offer, Style};
 use crate::websuggest;
-use crate::widgets::{self, Effect, ItemRun, Widgets};
+use crate::widgets::{self, Asker, Effect, ItemRun, Widgets};
 use crate::windowsearch;
 
 /// How long the launcher (or the activate surface) waits for the
@@ -730,6 +731,8 @@ pub struct WlDock {
     launcher: Option<LauncherView>,
     /// The `--launcher` waiting for the launcher's outcome.
     launcher_client: Option<Client>,
+    /// The `wl-dock ask`s waiting for their plugins' replies, by client.
+    ask_clients: HashMap<u64, Client>,
     pending_open: Option<PendingOpen>,
     /// A file the launcher opened (with `open-command`), and the path
     /// its client is told; run once it gave up the keyboard.
@@ -854,6 +857,7 @@ impl WlDock {
             listener: None,
             launcher: None,
             launcher_client: None,
+            ask_clients: HashMap::new(),
             pending_open: None,
             pending_path: None,
             pending_url: None,
@@ -917,7 +921,7 @@ impl WlDock {
         }
         match Listener::bind(core) {
             Ok(listener) => self.listener = Some(listener),
-            Err(e) => warn!("no launcher: {e}"),
+            Err(e) => warn!("no launcher or messages: {e}"),
         }
         self.after_dispatch(core);
         Ok(())
@@ -1008,7 +1012,9 @@ impl WlDock {
         let (send, events) = channel::channel();
         let send = std::sync::Mutex::new(send);
         let started = self.widgets.start(move |e| {
-            let _ = send.lock().map(|s| s.send(e));
+            if let Ok(s) = send.lock() {
+                let _ = s.send(e);
+            }
         });
         if let Err(e) = started {
             return warn!("no widgets: {e}");
@@ -1101,7 +1107,16 @@ impl WlDock {
             choices,
             results,
             sources,
+            reply,
         } = self.widgets.event(event);
+        if let Some((client, reply)) = reply
+            && let Some(client) = self.ask_clients.remove(&client)
+        {
+            client.answer(match reply {
+                Some(reply) => Reply::Picked(messages::output(&reply).encode()),
+                None => Reply::Cancelled,
+            });
+        }
         if let Some((id, answer)) = choices {
             self.choices_arrived(id, answer);
         }
@@ -1653,6 +1668,7 @@ impl WlDock {
                         client.answer(Reply::Done);
                         self.activate_request(core, n.map(usize::from));
                     }
+                    DockRequest::Message(req) => self.message_request(client, req),
                 },
                 SocketEvent::Gone(id) => {
                     // Closing the client cancels.
@@ -1660,8 +1676,37 @@ impl WlDock {
                         self.launcher_client = None;
                         self.close_launcher(core, None);
                     }
+                    if self.ask_clients.remove(&id).is_some() {
+                        self.widgets.cancel_ask(id);
+                    }
                 }
             }
+        }
+    }
+
+    /// `wl-dock emit` or `ask`: hand the message to the plugins that take
+    /// its topic. An emit is done at once; an ask's client waits for the
+    /// reply (`plugin_event`), and is told at once if there will be none.
+    fn message_request(&mut self, client: Client, req: MessageRequest) {
+        let config = &self.config.messages;
+        if !config.enabled {
+            return client.answer(Reply::Error("messages are off ([messages] enabled)".into()));
+        }
+        if req.ask && !config.ask_topics.contains(&req.topic) {
+            let e = format!("{} isn't one of [messages] ask-topics", req.topic);
+            return client.answer(Reply::Error(e));
+        }
+        let message = messages::message(req);
+        if !message.ask {
+            self.widgets.emit(message, None);
+            return client.answer(Reply::Done);
+        }
+        let id = client.id();
+        match self.widgets.ask(message, Asker::Socket(id), None) {
+            true => {
+                self.ask_clients.insert(id, client);
+            }
+            false => client.answer(Reply::Cancelled),
         }
     }
 

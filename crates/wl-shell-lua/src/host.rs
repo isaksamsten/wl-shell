@@ -16,6 +16,7 @@
 //! | `app`                             | The app the widget backs (`id`, `desktop`, `wm_class`, `name`); nil for a standalone widget. |
 //! | `dbus.session()`, `dbus.system()` | A D-Bus client (`dbus.rs`).                                           |
 //! | `tz.find`, `tz.system`, `tz.time`, `tz.date`, `tz.vtimezone` | Time zones: `os.time` and `os.date` in any zone (`tz.rs`). |
+//! | `emit(topic, payload)`, `ask(topic, payload, fn)` | Messages to the plugins that take `topic` (`messages.rs`). |
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
 //!
 //! `argv` is a list of strings, or one string run with `sh -c`.
@@ -62,7 +63,15 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
         safe.set(name, os.get::<Value>(name)?)?;
     }
     g.set("os", safe)?;
-    for name in [TIMERS, PROCS, LOADED, HANDLERS, BUS, WATCHES] {
+    for name in [
+        TIMERS,
+        PROCS,
+        LOADED,
+        HANDLERS,
+        BUS,
+        WATCHES,
+        crate::messages::ASKS,
+    ] {
         lua.set_named_registry_value(name, lua.create_table()?)?;
     }
     // `load` takes text only; `print` goes to the log.
@@ -178,6 +187,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     crate::dbus::install(lua, &ns)?;
     crate::watch::install(lua, &ns)?;
     crate::tz::install(lua, &ns)?;
+    crate::messages::install(lua, &ns)?;
     crate::ui::install(lua, &ns)?;
     g.set(namespace, ns)?;
     Ok(())

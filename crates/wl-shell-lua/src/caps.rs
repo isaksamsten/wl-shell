@@ -11,7 +11,9 @@
 //! `choices(s)`. A source has an `id`, a `name`, an `icon`, a `trigger`
 //! (one character), either `items()` (a fixed list the host ranks) or
 //! `search(query, emit)` (live results per query), and optionally
-//! `run(item)`. `api`, if given, must be 1.
+//! `run(item)`. `topics` is a list of the message topics the plugin takes
+//! (`on_message(msg, reply)`, see `messages.rs`). `api`, if given, must
+//! be 1.
 
 use std::collections::HashMap;
 
@@ -140,12 +142,27 @@ pub struct Capabilities {
     pub widget: Option<WidgetCaps>,
     pub actions: Vec<ActionDecl>,
     pub sources: Vec<SourceDecl>,
+    /// The message topics it takes, in the order it declares them.
+    pub topics: Vec<String>,
 }
 
 impl Capabilities {
     /// Whether the launcher has anything to take from it.
     pub fn launcher(&self) -> bool {
         !self.actions.is_empty() || !self.sources.is_empty()
+    }
+
+    /// Whether it serves something besides its widget and the launcher:
+    /// it takes messages (later also: owns bus names). A shared widget
+    /// placement uses its plugin table's state then.
+    pub fn service(&self) -> bool {
+        !self.topics.is_empty()
+    }
+
+    /// Whether a plugin table's state is set up and kept: it has
+    /// something for the launcher, or is a service.
+    pub fn kept(&self) -> bool {
+        self.launcher() || self.service()
     }
 
     /// Read what `plugin` (the table a plugin file returned) provides.
@@ -226,13 +243,53 @@ impl Capabilities {
                 return Err(format!("sources[{}]: the id {:?} is taken", i + 1, s.id));
             }
         }
+        let topics = topics(&plugin.get::<Value>("topics").map_err(e)?)?;
         Ok(Capabilities {
             setup,
             widget: any.then_some(caps),
             actions,
             sources,
+            topics,
         })
     }
+}
+
+/// The most topics a plugin takes.
+const MAX_TOPICS: usize = 64;
+
+/// `topics = { 'agent.permission', 'agent.notify' }`: each once.
+fn topics(v: &Value) -> Result<Vec<String>, String> {
+    let list = match v {
+        Value::Nil => return Ok(Vec::new()),
+        Value::Table(t) => t,
+        _ => return Err("topics: expected a list of strings".into()),
+    };
+    let mut topics: Vec<String> = Vec::new();
+    for (i, v) in list.sequence_values::<Value>().enumerate() {
+        let topic = match v.map_err(|e| e.to_string())? {
+            Value::String(s) => s.to_string_lossy(),
+            v => {
+                return Err(format!(
+                    "topics[{}]: expected a string, got {}",
+                    i + 1,
+                    show(&v)
+                ));
+            }
+        };
+        if !crate::channel::topic_ok(&topic) {
+            return Err(format!(
+                "topics[{}]: bad topic {topic:?} (letters, digits, ., - and _)",
+                i + 1
+            ));
+        }
+        if !topics.contains(&topic) {
+            topics.push(topic);
+        }
+    }
+    if topics.len() > MAX_TOPICS {
+        return Err(format!("topics: more than {MAX_TOPICS}"));
+    }
+    Ok(topics)
 }
 
 /// A source's `trigger`: one character, not a space.
@@ -393,6 +450,17 @@ impl Registry {
             .collect()
     }
 
+    /// The instances `keep` takes that take messages on `topic`, by
+    /// instance.
+    pub fn takers(&self, topic: &str, mut keep: impl FnMut(&str) -> bool) -> Vec<&str> {
+        let mut instances: Vec<&str> = (self.loaded.iter())
+            .filter(|(i, c)| keep(i) && c.topics.iter().any(|t| t == topic))
+            .map(|(i, _)| i.as_str())
+            .collect();
+        instances.sort();
+        instances
+    }
+
     /// The launcher sources declared, with their instances.
     pub fn sources(&self) -> impl Iterator<Item = (&str, &SourceDecl)> {
         (self.loaded.iter()).flat_map(|(i, c)| c.sources.iter().map(move |s| (i.as_str(), s)))
@@ -518,6 +586,26 @@ mod tests {
                                   { id = 'x', trigger = '<', items = print } } }",
         );
         assert!(e.contains("taken"), "{e}");
+    }
+
+    #[test]
+    fn message_topics() {
+        let c = caps("return { topics = { 'agent.permission', 'agent.notify', 'agent.notify' } }")
+            .unwrap();
+        assert_eq!(c.topics, ["agent.permission", "agent.notify"]);
+        assert!(c.service() && c.kept() && !c.launcher() && c.widget.is_none());
+        assert!(!caps("return {}").unwrap().kept());
+        let err = |code: &str| caps(code).unwrap_err();
+        assert!(err("return { topics = 'a' }").contains("list of strings"));
+        assert!(err("return { topics = { 1 } }").contains("topics[1]"));
+        assert!(err("return { topics = { 'a b' } }").contains("bad topic"));
+        let mut r = Registry::default();
+        r.insert("plugin:b", c.clone());
+        r.insert("plugin:a", c);
+        r.insert("plugin:c", caps("return { topics = { 'x' } }").unwrap());
+        assert_eq!(r.takers("agent.notify", |_| true), ["plugin:a", "plugin:b"]);
+        assert_eq!(r.takers("agent.notify", |i| i != "plugin:a"), ["plugin:b"]);
+        assert!(r.takers("nope", |_| true).is_empty());
     }
 
     #[test]

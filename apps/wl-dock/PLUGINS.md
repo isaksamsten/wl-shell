@@ -619,12 +619,76 @@ source; plugins by name) is ignored. See the
 [reference](#launcher-sources-1) for the item tables.
 The bundled [`calc`](#calc) is a source too, and its file a fuller example.
 
+### Messages
+
+A plugin can take messages from outside the dock (a script, an agent's
+hook) and from other plugins. List the topics it takes in `topics`, give
+it a `[plugin.<name>]` table, and answer them in `on_message`:
+
+```lua
+return {
+  topics = { 'build.done', 'build.confirm' },
+  on_message = function(msg, reply)
+    if msg.topic == 'build.done' then          -- an emit: no reply
+      last = msg.payload.status
+      dock.redraw()
+    else                                       -- an ask: answer it, now or later
+      pending = reply
+      dock.redraw()                            -- e.g. a popup with Yes and No
+    end
+  end,
+  on_cancel = function(id) pending = nil end,  -- the asker went away
+}
+```
+
+```toml
+[plugin.build]
+
+[messages]
+ask-topics = ["build.confirm"]                 # Topics a client may wait on
+```
+
+```sh
+echo '{"status": "ok"}' | wl-dock emit --topic build.done
+wl-dock ask --topic build.confirm --set project=wl-shell < request.json
+```
+
+- **`msg`** has the `topic`; the `payload`, decoded if it was JSON, else a
+  string (`nil` without one); `meta`, the strings the sender set
+  (`--set key=value`, to tell callers apart); and `from`, `'socket'` or the
+  sending plugin's name.
+- **`reply`** is `nil` for an emit. For an ask, `reply(out, opts)` answers
+  once: `out` is a string, printed as it is, or a table, printed as JSON,
+  followed by a newline (`nil` prints nothing); `opts.exit` is the client's
+  exit code and `opts.stderr` text for its stderr. `reply.cancel()` answers
+  that there is no answer. Answering twice is an error. Keep `reply` to
+  answer later, from a timer or a popup's button; `reply.id` is what
+  `on_cancel(id)` gets if the client goes away first (Ctrl+C).
+- **Without a reply, `wl-dock ask` prints nothing and exits 0**: when the
+  dock isn't running, no plugin takes the topic, the plugin cancels, fails
+  or reloads, or `--timeout` (300 s) runs out. Hook protocols read that as
+  "no answer", never as approval: deny by replying a denial in your caller's
+  format.
+- An emit goes to every plugin that takes its topic, an ask to the first
+  (by plugin name). Only topics in `[messages] ask-topics` may be asked over
+  the socket; `emit` takes any.
+- Plugins message each other with `dock.emit(topic, payload)` and
+  `dock.ask(topic, payload, fn)`: `fn(out, nil)` gets the reply as it was
+  given (a table stays a table), `fn(nil, why)` that there is none. A
+  plugin's own messages don't come back to it.
+
+A plugin that takes messages and is also a standalone widget runs once:
+its pinned `@name` uses the `[plugin.<name>]` table's state (and options)
+instead of starting another, so the widget shows what the messages did.
+
 ## How a plugin runs
 
 - **One state per placement.** Each `[app.*]` widget and each pinned
   `[widget.*]` gets its own Lua state. Two placements of the same plugin
   share nothing, not even globals. A `[plugin.*]` table whose plugin has
-  launcher `actions` or `sources` gets one more state for them.
+  launcher `actions` or `sources`, or takes messages (`topics`), gets one
+  more state for them; a pinned `[widget.*]` of a plugin that takes
+  messages uses that state instead of its own.
 - **Threads.** States run on a small thread pool. A state never runs on two
   threads at once, so a plugin needs no locking. Nothing in the API blocks:
   processes, timers and D-Bus calls all report back through callbacks on the
@@ -649,13 +713,16 @@ The bundled [`calc`](#calc) is a source too, and its file a fuller example.
 - **Deadlines.** `label()` must answer within 0.5 s and `icon()` or `popup()`
   within 1 s, or the answer is thrown away. A launcher action's `choices(s)`
   has 0.5 s, a source's `items()` 2 s, and `search` 2 s to run (what it
-  emits later counts as long as its query is the latest). Do slow work,
-  such as running commands or reading the network, ahead of time in timers
-  or callbacks, and have the hooks only return what is already known.
+  emits later counts as long as its query is the latest). A message must
+  reach `on_message` within 10 s; an ask's reply may come any time later.
+  Do slow work, such as running commands or reading the network, ahead of
+  time in timers or callbacks, and have the hooks only return what is
+  already known.
 - **Reloading.** Saving the plugin file starts a fresh state: timers stop,
-  processes are killed, and D-Bus and file watches are cancelled. Modules
-  loaded with `require` are not watched, so save the plugin file to pick up
-  changes to them. Changes to the config apply too.
+  processes are killed, D-Bus and file watches are cancelled, and open asks
+  are answered "no answer". Modules loaded with `require` are not watched,
+  so save the plugin file to pick up changes to them. Changes to the config
+  apply too.
 - **When hooks run.** The dock calls `label()` and `icon()` when the plugin
   loads and after each `dock.redraw()`. It also calls `icon()` when the tile
   changes size. `popup()` runs when the popup opens and after each
@@ -678,6 +745,8 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | `on_close()`    | When the popup closes                                           |                                                                         |
 | `on_click(btn)` | A standalone widget's item is clicked (left: see `popup_on`)    | `btn`: `'left'` or `'middle'`                                           |
 | `on_app()`      | `dock.app` gained names (see above)                             |                                                                         |
+| `on_message(msg, reply)` | A message on one of its `topics` (see [Messages](#messages)) | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
+| `on_cancel(id)` | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                              |
 
 The plugin table also takes these keys:
 
@@ -686,6 +755,7 @@ The plugin table also takes these keys:
 | `span`     | The tile's length along the dock: `'normal'` (square, the default), `'wide'` (1.5 icons) or `'extra-wide'` (2 icons), or per dock direction `{ horizontal = 'extra-wide', vertical = 'normal' }`. Change it at run time with `dock.span()`. |
 | `popup_on` | What opens the popup: `'hover'` (default) or `'click'`. See [`popup()`](#popup). On an app's item the popup always opens on hover.                                                                                                          |
 | `api`      | The API version the plugin was written for. If given, it must be `1`.                                                                                                                                                                       |
+| `topics`   | The message topics it takes (letters, digits, `.`, `-` and `_`), with a `[plugin.<name>]` table. See [Messages](#messages).                                                                                                                 |
 
 `actions` adds [launcher actions](#launcher-actions), and `sources`
 [launcher sources](#launcher-sources).
@@ -826,6 +896,8 @@ error in `items()`, or in the `emit` call.
 | `dock.theme.*`                     | [Theme color names](#colors)                                                                                                                                        |
 | `dock.dbus.session()`, `.system()` | [D-Bus clients](#d-bus)                                                                                                                                             |
 | `dock.tz.*`                        | `os.time` and `os.date` in any time zone. See [Time zones](#time-zones)                                                                                             |
+| `dock.emit(topic, payload)`        | Send a message to the other plugins that take `topic`. See [Messages](#messages)                                                                                    |
+| `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                      |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.

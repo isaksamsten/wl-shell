@@ -154,6 +154,7 @@ fn start(file: &Path, out: &Path) -> Recent {
             "open": ["cp", "{path}", out.to_string_lossy()],
         }),
         budget: 1_000_000,
+        shared: false,
     }]);
     Recent { rt, recv }
 }

@@ -9,9 +9,14 @@
 //!
 //! Each (re)start of a state is a new generation: jobs of an older one
 //! (a timer it armed, a line from a process it spawned) are ignored.
+//!
+//! A shared placement ([`InstanceSpec::shared`]) may have no state of its
+//! own: while its plugin table's state is a service, it uses that one.
+//! The requests sent to it go to that state (answered in its name), and
+//! that state's redraws, spans and failures are told in its name too.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -21,7 +26,9 @@ use std::time::{Duration, Instant};
 use wl_shell_log::warn;
 
 use crate::caps::Capabilities;
-use crate::channel::{Answer, InstanceId, Reply, Request, RequestKind, Ticket};
+use crate::channel::{
+    Answer, InstanceId, Message, MessageReply, Reply, Request, RequestId, RequestKind, Ticket,
+};
 use crate::spec::{AppInfo, InstanceSpec, Role};
 use crate::state::{LoadError, Outcome, State};
 
@@ -73,6 +80,23 @@ pub enum Event {
         instance: InstanceId,
         span: crate::caps::Spans,
     },
+    /// `emit(topic, payload)` or `ask(topic, payload, fn)`: a message for
+    /// the plugins that take its topic (`message.from` is the sender's
+    /// name). An ask has an id, which the host's
+    /// [`RequestKind::Replied`] answers it with.
+    Message {
+        instance: InstanceId,
+        message: Message,
+        ask: Option<u64>,
+    },
+    /// The answer to the ask that came with the request `ask`: the
+    /// plugin's reply, or None if there will be none (it cancelled, it
+    /// failed, reloaded or stopped, or it doesn't take messages).
+    Reply {
+        instance: InstanceId,
+        ask: RequestId,
+        reply: Option<MessageReply>,
+    },
 }
 
 /// How the runtime runs.
@@ -111,6 +135,9 @@ pub(crate) struct Shared {
     timers: Mutex<TimerQueue>,
     timer_cv: Condvar,
     slots: Mutex<HashMap<InstanceId, Arc<Slot>>>,
+    /// The shared placements using each plugin table's state, by its
+    /// instance.
+    shares: Mutex<HashMap<InstanceId, BTreeSet<InstanceId>>>,
 }
 
 #[derive(Default)]
@@ -157,8 +184,49 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// Tell the host; what a state tells of itself it tells in the name
+    /// of the shared placements using it too.
     fn emit(&self, event: Event) {
+        let instance = match &event {
+            Event::Redraw(i)
+            | Event::Span { instance: i, .. }
+            | Event::Failed { instance: i, .. } => Some(i),
+            _ => None,
+        };
+        let users: Vec<InstanceId> = (instance)
+            .and_then(|i| Some(lock(&self.shares).get(i)?.iter().cloned().collect()))
+            .unwrap_or_default();
+        for user in users {
+            (self.sink)(match &event {
+                Event::Redraw(_) => Event::Redraw(user),
+                Event::Span { span, .. } => Event::Span {
+                    instance: user,
+                    span: *span,
+                },
+                Event::Failed { error, .. } => Event::Failed {
+                    instance: user,
+                    error: error.clone(),
+                },
+                _ => continue,
+            });
+        }
         (self.sink)(event);
+    }
+
+    /// The plugin table `target`'s state changed: its shared placements
+    /// look again at what it serves.
+    fn share(&self, target: &Slot) {
+        let plugin = lock(&target.spec).plugin.clone();
+        let users: Vec<Arc<Slot>> = (lock(&self.slots).values())
+            .filter(|s| {
+                let spec = lock(&s.spec);
+                spec.shared && spec.role == Role::Widget && spec.plugin == plugin
+            })
+            .cloned()
+            .collect();
+        for user in users {
+            Slot::push(&user, self, Job::Share);
+        }
     }
 
     fn ready(&self, slot: Arc<Slot>) {
@@ -191,7 +259,12 @@ pub(crate) enum Job {
     Restart {
         epoch: u64,
     },
-    Request(Request),
+    /// A request, answered in the name of the instance given (a shared
+    /// placement's), else the slot's.
+    Request(Request, Option<InstanceId>),
+    /// A shared placement: its plugin table's state changed; use it, or
+    /// a state of its own.
+    Share,
     Timer {
         epoch: u64,
         id: u64,
@@ -269,6 +342,23 @@ pub(crate) struct Slot {
     app: Mutex<Option<AppInfo>>,
     jobs: Mutex<Jobs>,
     life: Mutex<Life>,
+    /// What its state serves shared placements.
+    status: Mutex<Status>,
+    /// A shared placement: the instance whose state it uses, while it
+    /// does (or waits for it).
+    uses: Mutex<Option<InstanceId>>,
+}
+
+/// What a slot's state serves the shared placements of its plugin.
+#[derive(Clone, Debug, Default)]
+enum Status {
+    /// Not loaded, yet or since it failed: they wait.
+    #[default]
+    Loading,
+    /// Loaded, not a service: they run states of their own.
+    Plain,
+    /// Loaded, a service: they use it, with what it provides.
+    Service(Capabilities),
 }
 
 #[derive(Default)]
@@ -317,10 +407,17 @@ impl Slot {
                     life.failures = 0;
                     life.last_error = None;
                 }
-                self.start(life, shared);
+                if !self.join(life, shared) {
+                    self.start(life, shared);
+                }
             }
             Job::Restart { epoch } => {
                 if life.epoch == epoch && life.state.is_none() && !life.removed {
+                    self.start(life, shared);
+                }
+            }
+            Job::Share => {
+                if !life.removed && !self.join(life, shared) && life.state.is_none() {
                     self.start(life, shared);
                 }
             }
@@ -328,13 +425,23 @@ impl Slot {
                 life.removed = true;
                 life.state = None;
                 life.epoch += 1;
+                self.leave(shared);
+                *lock(&self.status) = Status::Loading;
+                // Its shared placements run their own states now.
+                if lock(&self.spec).role == Role::Plugin {
+                    shared.share(self);
+                }
             }
-            Job::Request(request) => {
+            Job::Request(request, answer_as) => {
                 if !request.live(Instant::now()) {
+                    self.unanswered(shared, &request);
                     return;
                 }
                 let result = match &life.state {
-                    None => Err("not running".to_string()),
+                    None => {
+                        self.unanswered(shared, &request);
+                        Err("not running".to_string())
+                    }
                     Some(state) => match request.kind {
                         RequestKind::Label => {
                             let outcome = state.label();
@@ -390,10 +497,22 @@ impl Slot {
                             let outcome = state.open(&source, &item);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
+                        RequestKind::Message(message) => {
+                            let outcome = state.message(request.id, &message);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::Cancel(id) => {
+                            let outcome = state.cancel(id);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::Replied { ask, reply } => {
+                            let outcome = state.replied(ask, reply);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
                     },
                 };
                 shared.emit(Event::Answer(Answer {
-                    instance: self.id.clone(),
+                    instance: answer_as.unwrap_or_else(|| self.id.clone()),
                     id: request.id,
                     result,
                 }));
@@ -440,10 +559,86 @@ impl Slot {
         }
     }
 
+    /// `request` won't reach the state: if it brought an ask, that has
+    /// no answer.
+    fn unanswered(&self, shared: &Shared, request: &Request) {
+        if let RequestKind::Message(m) = &request.kind
+            && m.ask
+        {
+            shared.emit(Event::Reply {
+                instance: self.id.clone(),
+                ask: request.id,
+                reply: None,
+            });
+        }
+    }
+
+    /// For a shared placement, its plugin's plugin table.
+    fn target(&self, shared: &Shared) -> Option<Arc<Slot>> {
+        let (shared_spec, role, plugin) = {
+            let spec = lock(&self.spec);
+            (spec.shared, spec.role, spec.plugin.clone())
+        };
+        if !shared_spec || role != Role::Widget {
+            return None;
+        }
+        (lock(&shared.slots).values())
+            .find(|s| {
+                let spec = lock(&s.spec);
+                spec.role == Role::Plugin && spec.plugin == plugin
+            })
+            .cloned()
+    }
+
+    /// A shared placement: use its plugin table's state if it is a
+    /// service, or wait for it while it loads (true); false if it runs a
+    /// state of its own (not shared, no such table, or not a service).
+    fn join(self: &Arc<Self>, life: &mut Life, shared: &Arc<Shared>) -> bool {
+        let target = self.target(shared);
+        let status = target.as_ref().map(|t| lock(&t.status).clone());
+        let (target, caps) = match (target, status) {
+            (Some(t), Some(Status::Service(caps))) => (t, Some(caps)),
+            (Some(t), Some(Status::Loading)) => (t, None),
+            _ => {
+                self.leave(shared);
+                return false;
+            }
+        };
+        // Its own state (and what it armed) goes.
+        life.state = None;
+        life.epoch += 1;
+        *lock(&self.uses) = Some(target.id.clone());
+        (lock(&shared.shares).entry(target.id.clone()))
+            .or_default()
+            .insert(self.id.clone());
+        if let Some(caps) = caps {
+            shared.emit(Event::Loaded {
+                instance: self.id.clone(),
+                caps,
+            });
+        }
+        true
+    }
+
+    /// A shared placement stops using another's state.
+    fn leave(&self, shared: &Shared) {
+        let Some(target) = lock(&self.uses).take() else {
+            return;
+        };
+        let mut shares = lock(&shared.shares);
+        if let Some(users) = shares.get_mut(&target) {
+            users.remove(&self.id);
+            if users.is_empty() {
+                shares.remove(&target);
+            }
+        }
+    }
+
     /// Load the state anew (dropping the old one).
     fn start(self: &Arc<Self>, life: &mut Life, shared: &Arc<Shared>) {
         life.state = None;
         life.epoch += 1;
+        *lock(&self.status) = Status::Loading;
         if life.removed {
             return;
         }
@@ -462,14 +657,22 @@ impl Slot {
                 if let (Some(w), Some(span)) = (caps.widget.as_mut(), state.span()) {
                     w.span = span;
                 }
-                // A plugin table's state is only for the launcher.
-                if spec.role == Role::Widget || caps.launcher() {
+                // A plugin table's state is only for the launcher and
+                // messages.
+                if spec.role == Role::Widget || caps.kept() {
                     life.state = Some(state);
                 }
+                *lock(&self.status) = match caps.service() {
+                    true => Status::Service(caps.clone()),
+                    false => Status::Plain,
+                };
                 shared.emit(Event::Loaded {
                     instance: self.id.clone(),
                     caps,
                 });
+                if spec.role == Role::Plugin {
+                    shared.share(self);
+                }
             }
             Err(LoadError { message, retry }) => {
                 let instance = self.id.clone();
@@ -523,6 +726,7 @@ impl Slot {
         error: String,
     ) {
         life.state = None;
+        *lock(&self.status) = Status::Loading;
         if life.started.is_some_and(|t| t.elapsed() >= HEALTHY) {
             life.failures = 0;
         }
@@ -569,6 +773,7 @@ impl Runtime {
             timers: Mutex::default(),
             timer_cv: Condvar::new(),
             slots: Mutex::default(),
+            shares: Mutex::default(),
         });
         let mut runtime = Runtime {
             shared: shared.clone(),
@@ -617,6 +822,8 @@ impl Runtime {
                         app: Mutex::default(),
                         jobs: Mutex::default(),
                         life: Mutex::default(),
+                        status: Mutex::default(),
+                        uses: Mutex::default(),
                     });
                     Slot::push(&slot, shared, Job::Start { fresh: true });
                     slots.insert(spec.id, slot);
@@ -636,11 +843,24 @@ impl Runtime {
     }
 
     /// Ask `instance` for `kind`, due in `timeout`; None if there is no
-    /// such instance.
+    /// such instance. A shared placement's request goes to the state it
+    /// uses, which answers it in its name.
     pub fn request(&self, instance: &str, kind: RequestKind, timeout: Duration) -> Option<Ticket> {
-        let slot = lock(&self.shared.slots).get(instance).cloned()?;
+        let (slot, uses) = {
+            let slots = lock(&self.shared.slots);
+            let slot = slots.get(instance).cloned()?;
+            let uses = lock(&slot.uses).clone();
+            let target = uses.and_then(|t| slots.get(&t).cloned());
+            (slot, target)
+        };
         let (request, ticket) = Request::new(kind, timeout);
-        Slot::push(&slot, &self.shared, Job::Request(request));
+        match uses {
+            Some(target) => {
+                let job = Job::Request(request, Some(slot.id.clone()));
+                Slot::push(&target, &self.shared, job);
+            }
+            None => Slot::push(&slot, &self.shared, Job::Request(request, None)),
+        }
         Some(ticket)
     }
 

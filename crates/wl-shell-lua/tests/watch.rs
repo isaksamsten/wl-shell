@@ -35,6 +35,7 @@ fn code(id: &str, code: &str) -> InstanceSpec {
         app: None,
         options: serde_json::json!({}),
         budget: 1_000_000,
+        shared: false,
     }
 }
 

@@ -166,6 +166,7 @@ fn start_with(app: Option<AppInfo>, options: serde_json::Value) -> Plugin {
         app,
         options,
         budget: 1_000_000,
+        shared: false,
     }]);
     Plugin { rt, recv }
 }

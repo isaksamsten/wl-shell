@@ -4,10 +4,13 @@
 //! `[app.<id>]` table with a `widget`, one per standalone widget
 //! (`[widget.<name>]`) placed in the pins file (`@name`), and one per
 //! `[plugin.<name>]` table (kept only if the plugin has launcher
-//! capabilities). A plugin name is looked up as `plugins/<name>.lua`
-//! next to the config file, then among the bundled plugins (`BUNDLED`);
-//! `[plugin.<name>] path` overrides that. A placement's options are its
-//! plugin table's, with its own over them.
+//! capabilities or takes messages). A standalone widget of a plugin
+//! with a `[plugin.<name>]` table is shared: if the plugin takes
+//! messages, it uses that table's state rather than one of its own, so
+//! the plugin runs once. A plugin name is looked up as
+//! `plugins/<name>.lua` next to the config file, then among the bundled
+//! plugins (`BUNDLED`); `[plugin.<name>] path` overrides that. A
+//! placement's options are its plugin table's, with its own over them.
 //!
 //! `Widgets` is the dock's side of the runtime: what each instance
 //! provides (the registry), its open requests, and what the widgets show
@@ -42,8 +45,16 @@
 //! `send_search` once the typing settles); sources.rs keeps both, and
 //! drops what an older query emits. `Effect::results` says a source has
 //! new items or results, `Effect::sources` that a plugin's changed.
+//!
+//! Messages (`emit`, `ask`) go to the `[plugin.<name>]` instances that
+//! take their topic, by name: an emit to every one, an ask to the first.
+//! A plugin's own messages don't come back to it. The dock keeps who
+//! waits for each open ask (`Asker`): a socket client (its reply comes
+//! out as `Effect::reply`) or a plugin (it gets it as `Replied`). A
+//! client that goes away cancels its ask (`cancel_ask`); a plugin that
+//! fails, reloads or stops answers its open asks "no answer".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,8 +62,9 @@ use std::time::{Duration, Instant};
 use wl_shell_log::warn;
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
-    AppInfo, Axis, Choice, Event, InstanceSpec, Item, Pending, PopupOn, Registry, Reply, RequestId,
-    RequestKind, Role, Runtime, Settings, Source, SourceDecl, Span, Spans, Tile, Topic,
+    AppInfo, Axis, Choice, Event, InstanceSpec, Item, Message, MessageReply, Pending, PopupOn,
+    Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl, Span,
+    Spans, Tile, Topic,
 };
 use wl_shell_render::icons::AppEntry;
 
@@ -90,6 +102,9 @@ const ITEMS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a source's `search` may take to run (what it emits later
 /// counts while its query is the latest).
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a message may wait for its plugin to take it (what it does
+/// with it then takes as long as it takes).
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The instance of the widget on the app `app_id`.
 pub fn app_instance(app_id: &str) -> String {
@@ -247,6 +262,7 @@ pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<Inst
             app: None,
             options: json(&plugin.options),
             budget,
+            shared: false,
         });
     }
     for (app_id, app) in &config.app {
@@ -264,6 +280,7 @@ pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<Inst
             app: Some(app_info(config, app_id, None)),
             options: merged(config, &widget.plugin, &widget.options),
             budget,
+            shared: false,
         });
     }
     for name in placed {
@@ -288,6 +305,7 @@ pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<Inst
             app: None,
             options: merged(config, plugin, &widget.options),
             budget,
+            shared: config.plugin.contains_key(plugin),
         });
     }
     specs
@@ -312,6 +330,26 @@ pub struct Effect {
     /// This plugin instance's sources changed (it loaded, failed, or
     /// invalidated them): what they gave is asked for again.
     pub sources: Option<String>,
+    /// The reply to a socket client's ask (by the client's ID), or None
+    /// if there is none.
+    pub reply: Option<(u64, Option<MessageReply>)>,
+}
+
+/// Who waits for an ask's reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asker {
+    /// The socket client with this ID.
+    Socket(u64),
+    /// The plugin instance whose `dock.ask` this is.
+    Plugin { instance: String, ask: u64 },
+}
+
+/// An ask on its way to a plugin, or waiting for its reply.
+#[derive(Debug)]
+struct OpenAsk {
+    /// The instance it went to.
+    target: String,
+    asker: Asker,
 }
 
 /// An item of a source to run (`run(item)`).
@@ -368,6 +406,8 @@ pub struct Widgets {
     pub watching: Vec<PathBuf>,
     /// The launcher sources' items and search.
     sources: Sources,
+    /// The open asks, by the requests that took them to their plugins.
+    asks: HashMap<RequestId, OpenAsk>,
 }
 
 impl Widgets {
@@ -752,6 +792,73 @@ impl Widgets {
         }
     }
 
+    /// The `[plugin.<name>]` instances that take `topic`, by name, but
+    /// `except`.
+    fn takers(&self, topic: &str, except: Option<&str>) -> Vec<String> {
+        (self.registry)
+            .takers(topic, |i| i.starts_with("plugin:") && Some(i) != except)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Send `message` to every plugin that takes its topic but `except`;
+    /// how many do.
+    pub fn emit(&self, message: Message, except: Option<&str>) -> usize {
+        let Some(runtime) = &self.runtime else {
+            return 0;
+        };
+        let takers = self.takers(&message.topic, except);
+        for instance in &takers {
+            let kind = RequestKind::Message(message.clone());
+            runtime.request(instance, kind, MESSAGE_TIMEOUT);
+        }
+        takers.len()
+    }
+
+    /// Send the ask `message` to the first plugin that takes its topic
+    /// but `except`, for `asker`; false if none does (nobody will
+    /// answer).
+    pub fn ask(&mut self, message: Message, asker: Asker, except: Option<&str>) -> bool {
+        let message = Message {
+            ask: true,
+            ..message
+        };
+        let target = self.takers(&message.topic, except).into_iter().next();
+        let (Some(target), Some(runtime)) = (target, &self.runtime) else {
+            return false;
+        };
+        let kind = RequestKind::Message(message);
+        let Some(ticket) = runtime.request(&target, kind, MESSAGE_TIMEOUT) else {
+            return false;
+        };
+        self.asks.insert(ticket.id, OpenAsk { target, asker });
+        true
+    }
+
+    /// The socket client `client` went away: its ask is cancelled (the
+    /// plugin's `on_cancel`).
+    pub fn cancel_ask(&mut self, client: u64) {
+        let asker = Asker::Socket(client);
+        let Some(id) = (self.asks.iter())
+            .find(|(_, a)| a.asker == asker)
+            .map(|(id, _)| *id)
+        else {
+            return;
+        };
+        if let (Some(open), Some(runtime)) = (self.asks.remove(&id), &self.runtime) {
+            runtime.request(&open.target, RequestKind::Cancel(id), MESSAGE_TIMEOUT);
+        }
+    }
+
+    /// Give the plugin `instance` the reply to its ask `ask`.
+    fn replied(&self, instance: &str, ask: u64, reply: Result<MessageReply, String>) {
+        if let Some(runtime) = &self.runtime {
+            let kind = RequestKind::Replied { ask, reply };
+            runtime.request(instance, kind, MESSAGE_TIMEOUT);
+        }
+    }
+
     /// `instance`'s sources changed: what they gave goes.
     fn sources_changed(&mut self, instance: &str, fx: &mut Effect) {
         if instance.starts_with("plugin:") {
@@ -868,6 +975,41 @@ impl Widgets {
                 let key = self.sources.key(&instance, &source);
                 if self.sources.emitted(key, generation, items) {
                     fx.results = Some(key);
+                }
+            }
+            Event::Message {
+                instance,
+                message,
+                ask,
+            } => {
+                // Not back to the plugin that sent it.
+                let own = plugin_instance(&message.from);
+                match ask {
+                    None => {
+                        self.emit(message, Some(&own));
+                    }
+                    Some(ask) => {
+                        let topic = message.topic.clone();
+                        let asker = Asker::Plugin {
+                            instance: instance.clone(),
+                            ask,
+                        };
+                        if !self.ask(message, asker, Some(&own)) {
+                            self.replied(&instance, ask, Err(format!("no plugin takes {topic}")));
+                        }
+                    }
+                }
+            }
+            Event::Reply { ask, reply, .. } => {
+                let Some(open) = self.asks.remove(&ask) else {
+                    return fx;
+                };
+                match open.asker {
+                    Asker::Socket(client) => fx.reply = Some((client, reply)),
+                    Asker::Plugin { instance, ask } => {
+                        let reply = reply.ok_or_else(|| format!("{}: no answer", open.target));
+                        self.replied(&instance, ask, reply);
+                    }
                 }
             }
         }
@@ -1068,6 +1210,180 @@ mod tests {
         assert!(w.image_arrived("https://x/a.png"));
         assert!(w.icons["a"].version > 2 && w.icons["b"].version == 2);
         assert!(!w.image_arrived("https://x/c.png"));
+    }
+
+    /// Messages through the runtime: a socket client's ask is replied
+    /// to, cancelled by the plugin, unanswered when the plugin fails, and
+    /// cancelled when the client goes; an emit reaches every plugin that
+    /// takes it; a plugin asks another (not itself) and hears back; and
+    /// a standalone widget of a plugin that takes messages shares its
+    /// plugin table's state.
+    #[test]
+    fn messages_between_the_socket_and_plugins() {
+        let dir = std::env::temp_dir().join(format!("wl-dock-messages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent.lua"),
+            "local held
+             return {
+               topics = { 'agent.permission', 'agent.notify' },
+               on_message = function(msg, reply)
+                 if msg.topic == 'agent.notify' then
+                   dock.ask('notifications.post', { summary = msg.payload.message }, function(id, err)
+                     dock.emit('agent.logged', tostring(id) .. ':' .. tostring(err))
+                   end)
+                   dock.ask('agent.permission', 'to myself?', function(_, err)
+                     dock.emit('agent.logged', err)
+                   end)
+                   return
+                 end
+                 local tool = msg.payload.tool
+                 if tool == 'Bash' then
+                   reply({ decision = 'allow', agent = msg.meta.agent }, { exit = 3, stderr = 'ok' })
+                 elseif tool == 'Wait' then held = reply
+                 elseif tool == 'Crash' then error('boom')
+                 else reply.cancel() end
+               end,
+               on_cancel = function(id) dock.emit('agent.cancelled', tostring(id == held.id)) end,
+             }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("notes.lua"),
+            "local got = {}
+             return {
+               topics = { 'notifications.post', 'agent.logged', 'agent.cancelled', 'agent.notify' },
+               label = function() return table.concat(got, ' ') end,
+               on_message = function(msg, reply)
+                 local p = msg.payload
+                 if msg.topic == 'notifications.post' then
+                   got[#got + 1] = 'post:' .. p.summary .. ':' .. msg.from
+                   reply(7)
+                 elseif msg.topic == 'agent.notify' then
+                   got[#got + 1] = 'notify:' .. msg.from
+                 else
+                   got[#got + 1] = msg.topic .. ':' .. p
+                 end
+                 dock.redraw()
+               end,
+             }",
+        )
+        .unwrap();
+        let config = format!(
+            "[plugin.agent]\npath = '{0}/agent.lua'\n[plugin.notes]\npath = '{0}/notes.lua'\n\
+             [widget.notes]\nname = 'Notes'",
+            dir.display()
+        );
+        let c = parse(&config);
+        let (send, recv) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let mut w = Widgets::default();
+        w.start(move |e| {
+            let _ = send.lock().unwrap().send(e);
+        })
+        .unwrap();
+        let specs = specs(&c, None, &["notes".to_string()]);
+        assert!(specs.iter().any(|s| s.id == "widget:notes" && s.shared));
+        w.configure(specs);
+        let end = Instant::now() + Duration::from_secs(10);
+        type Recv = std::sync::mpsc::Receiver<Event>;
+        /// Take events until `done` says so.
+        fn pump(
+            w: &mut Widgets,
+            recv: &Recv,
+            end: Instant,
+            done: &mut dyn FnMut(&Widgets, Effect) -> bool,
+        ) {
+            loop {
+                let e = recv.recv_timeout(end - Instant::now()).expect("in time");
+                if let Event::Failed { instance, error } = &e
+                    && !error.contains("boom")
+                {
+                    panic!("{instance}: {error}");
+                }
+                let fx = w.event(e);
+                if done(w, fx) {
+                    return;
+                }
+            }
+        }
+        /// The reply to the socket client `client`'s ask.
+        fn reply_to(
+            w: &mut Widgets,
+            recv: &Recv,
+            end: Instant,
+            client: u64,
+        ) -> Option<MessageReply> {
+            let mut got = None;
+            pump(w, recv, end, &mut |_, fx| match fx.reply {
+                Some((c, reply)) if c == client => {
+                    got = Some(reply);
+                    true
+                }
+                _ => false,
+            });
+            got.unwrap()
+        }
+        /// Until the notes widget's label (its plugin table's state)
+        /// holds `want`.
+        fn wait_label(w: &mut Widgets, recv: &Recv, end: Instant, want: &dyn Fn(&str) -> bool) {
+            let key = dock::widget_key("notes");
+            let ok = |w: &Widgets| w.labels().get(&key).is_some_and(|l| want(l));
+            if !ok(w) {
+                pump(w, recv, end, &mut |w, _| ok(w));
+            }
+        }
+        pump(&mut w, &recv, end, &mut |w, _| {
+            ["plugin:agent", "plugin:notes", "widget:notes"]
+                .iter()
+                .all(|i| w.registry.get(i).is_some())
+        });
+        let mut client = 0;
+        let mut ask = |w: &mut Widgets, payload: serde_json::Value| {
+            client += 1;
+            let mut m = Message::new("agent.permission", payload, "socket");
+            m.meta.insert("agent".into(), "claude".into());
+            assert!(w.ask(m, Asker::Socket(client), None));
+            client
+        };
+        let c = ask(&mut w, serde_json::json!({ "tool": "Bash" }));
+        let reply = reply_to(&mut w, &recv, end, c).expect("a reply");
+        assert_eq!(
+            reply.out,
+            serde_json::json!({ "decision": "allow", "agent": "claude" })
+        );
+        assert_eq!((reply.exit, reply.stderr.as_deref()), (3, Some("ok")));
+        let c = ask(&mut w, serde_json::json!({ "tool": "Read" }));
+        assert_eq!(reply_to(&mut w, &recv, end, c), None);
+        let c = ask(&mut w, serde_json::json!({ "tool": "Crash" }));
+        assert_eq!(reply_to(&mut w, &recv, end, c), None);
+
+        // Held, then its client goes away.
+        let c = ask(&mut w, serde_json::json!({ "tool": "Wait" }));
+        w.cancel_ask(c);
+        wait_label(&mut w, &recv, end, &|l| l.contains("agent.cancelled:true"));
+
+        // Both take it; the agent asks the notes, but not itself.
+        let notify = Message::new(
+            "agent.notify",
+            serde_json::json!({ "message": "done" }),
+            "socket",
+        );
+        assert_eq!(w.emit(notify, None), 2);
+        wait_label(&mut w, &recv, end, &|l| {
+            [
+                "notify:socket",
+                "post:done:agent",
+                "agent.logged:7:nil",
+                "agent.logged:no plugin takes agent.permission",
+            ]
+            .iter()
+            .all(|s| l.contains(s))
+        });
+        // Nobody takes it.
+        let none = Message::new("nobody.here", serde_json::Value::Null, "socket");
+        assert!(!w.ask(none, Asker::Socket(99), None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The bundled player loads (whatever the session bus has), with its

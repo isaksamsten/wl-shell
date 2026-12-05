@@ -8,8 +8,12 @@
 //! cancels) the last one, and an answer that comes after its deadline, or
 //! for a request no longer open, is dropped. A worker skips requests that
 //! were cancelled or are past their deadline before running them.
+//!
+//! Messages ([`Message`]) are the exception: each one stands alone, so
+//! the host doesn't keep them in [`Pending`]. An ask's reply comes later,
+//! as [`Event::Reply`](crate::Event::Reply) with the request's id.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -107,6 +111,93 @@ pub enum RequestKind {
         source: String,
         item: Item,
     },
+    /// A message on a topic the plugin takes: its `on_message(msg,
+    /// reply)`. An ask's reply (or that there is none) comes as
+    /// [`Event::Reply`](crate::Event::Reply) with this request's id.
+    Message(Message),
+    /// The asker of the ask with this id (a request's) went away: the
+    /// plugin's `on_cancel(id)`, if it hasn't replied.
+    Cancel(RequestId),
+    /// The plugin's own ask `ask` (`dock.ask`) has its reply, or none
+    /// (Err: why).
+    Replied {
+        ask: u64,
+        reply: Result<MessageReply, String>,
+    },
+}
+
+/// The longest topic.
+pub const MAX_TOPIC: usize = 128;
+
+/// Whether `topic` can name a topic: letters, digits, `.`, `-` and `_`.
+pub fn topic_ok(topic: &str) -> bool {
+    !topic.is_empty()
+        && topic.len() <= MAX_TOPIC
+        && (topic.chars()).all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// A message for the plugins that take its topic, from the host's
+/// socket or another plugin. The runtime only carries it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub topic: String,
+    /// What came with it: JSON as it was decoded, else a string; Null
+    /// for nothing. Lua gets it as a value (`msg.payload`).
+    pub payload: serde_json::Value,
+    /// Strings the sender set, to tell callers apart (`msg.meta`).
+    pub meta: BTreeMap<String, String>,
+    /// `"socket"`, or the sending plugin's name (`msg.from`).
+    pub from: String,
+    /// An ask: the plugin gets a `reply` for it.
+    pub ask: bool,
+    /// How many messages led to this one, each sent while a plugin
+    /// handled the last: a loop between plugins stops at
+    /// [`MAX_HOPS`].
+    pub hops: u8,
+}
+
+/// The most messages that lead to one another.
+pub const MAX_HOPS: u8 = 8;
+
+impl Message {
+    /// A message on `topic` with `payload`, from `from`.
+    pub fn new(
+        topic: impl Into<String>,
+        payload: serde_json::Value,
+        from: impl Into<String>,
+    ) -> Self {
+        Message {
+            topic: topic.into(),
+            payload,
+            meta: BTreeMap::new(),
+            from: from.into(),
+            ask: false,
+            hops: 0,
+        }
+    }
+}
+
+/// A plugin's reply to an ask: `reply(out, { exit = n, stderr = s })`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MessageReply {
+    /// What it replied, as JSON (a string stays a string); Null for nil.
+    pub out: serde_json::Value,
+    /// The exit code a client of the socket ends with.
+    pub exit: u8,
+    /// Text for that client's stderr.
+    pub stderr: Option<String>,
+}
+
+impl MessageReply {
+    /// What a client of the socket prints: a string as it is, anything
+    /// else as JSON, followed by a newline; nothing for Null.
+    pub fn stdout(&self) -> String {
+        match &self.out {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => format!("{s}\n"),
+            v => format!("{v}\n"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +221,9 @@ impl RequestKind {
             RequestKind::Run { .. } | RequestKind::Open { .. } => Topic::Run,
             RequestKind::Items { .. } => Topic::Items,
             RequestKind::Search { .. } => Topic::Search,
+            RequestKind::Message(_) | RequestKind::Cancel(_) | RequestKind::Replied { .. } => {
+                Topic::Message
+            }
         }
     }
 }
@@ -151,6 +245,9 @@ pub enum Topic {
     Items,
     /// A source's search for a query: a newer one supersedes it.
     Search,
+    /// A message, a cancelled ask or a reply to the plugin's own: each
+    /// stands alone (none is kept in [`Pending`]).
+    Message,
 }
 
 /// An answer's payload.
@@ -367,5 +464,31 @@ mod tests {
         p.insert("a", ticket);
         p.expire(req.deadline + Duration::from_millis(1));
         assert!(!p.is_open("a", Topic::Label));
+    }
+
+    #[test]
+    fn topics() {
+        for ok in ["agent.permission", "a", "notifications-v2_x"] {
+            assert!(topic_ok(ok), "{ok}");
+        }
+        for bad in ["", "a b", "a/b", "ä", &"x".repeat(MAX_TOPIC + 1)] {
+            assert!(!topic_ok(bad), "{bad}");
+        }
+        let m = Message::new("t", serde_json::Value::Null, "socket");
+        assert_eq!(RequestKind::Message(m).topic(), Topic::Message);
+    }
+
+    #[test]
+    fn what_a_reply_prints() {
+        let out = |v: serde_json::Value| {
+            MessageReply {
+                out: v,
+                ..Default::default()
+            }
+            .stdout()
+        };
+        assert_eq!(out(serde_json::Value::Null), "");
+        assert_eq!(out("a\nb".into()), "a\nb\n");
+        assert_eq!(out(serde_json::json!({ "a": [1] })), "{\"a\":[1]}\n");
     }
 }
