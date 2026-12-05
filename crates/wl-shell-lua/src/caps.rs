@@ -12,8 +12,9 @@
 //! (one character), either `items()` (a fixed list the host ranks) or
 //! `search(query, emit)` (live results per query), and optionally
 //! `run(item)`. `topics` is a list of the message topics the plugin takes
-//! (`on_message(msg, reply)`, see `messages.rs`). `api`, if given, must
-//! be 1.
+//! (`on_message(msg, reply)`, see `messages.rs`), and `services` a list of
+//! the bus names it owns (`bus:own`, see `service.rs`). `api`, if given,
+//! must be 1.
 
 use std::collections::HashMap;
 
@@ -144,6 +145,8 @@ pub struct Capabilities {
     pub sources: Vec<SourceDecl>,
     /// The message topics it takes, in the order it declares them.
     pub topics: Vec<String>,
+    /// The D-Bus names it owns, in the order it declares them.
+    pub services: Vec<String>,
 }
 
 impl Capabilities {
@@ -153,10 +156,10 @@ impl Capabilities {
     }
 
     /// Whether it serves something besides its widget and the launcher:
-    /// it takes messages (later also: owns bus names). A shared widget
-    /// placement uses its plugin table's state then.
+    /// it takes messages, or owns bus names. A shared widget placement
+    /// uses its plugin table's state then.
     pub fn service(&self) -> bool {
-        !self.topics.is_empty()
+        !self.topics.is_empty() || !self.services.is_empty()
     }
 
     /// Whether a plugin table's state is set up and kept: it has
@@ -244,12 +247,14 @@ impl Capabilities {
             }
         }
         let topics = topics(&plugin.get::<Value>("topics").map_err(e)?)?;
+        let services = services(&plugin.get::<Value>("services").map_err(e)?)?;
         Ok(Capabilities {
             setup,
             widget: any.then_some(caps),
             actions,
             sources,
             topics,
+            services,
         })
     }
 }
@@ -290,6 +295,39 @@ fn topics(v: &Value) -> Result<Vec<String>, String> {
         return Err(format!("topics: more than {MAX_TOPICS}"));
     }
     Ok(topics)
+}
+
+/// `services = { 'org.freedesktop.Notifications' }`: well-known bus
+/// names, each once.
+fn services(v: &Value) -> Result<Vec<String>, String> {
+    let list = match v {
+        Value::Nil => return Ok(Vec::new()),
+        Value::Table(t) => t,
+        _ => return Err("services: expected a list of bus names".into()),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for (i, v) in list.sequence_values::<Value>().enumerate() {
+        let name = match v.map_err(|e| e.to_string())? {
+            Value::String(s) => s.to_string_lossy(),
+            v => {
+                return Err(format!(
+                    "services[{}]: expected a string, got {}",
+                    i + 1,
+                    show(&v)
+                ));
+            }
+        };
+        if let Err(e) = zbus::names::WellKnownName::try_from(name.as_str()) {
+            return Err(format!("services[{}]: {name:?}: {e}", i + 1));
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.len() > crate::service::MAX_NAMES {
+        return Err(format!("services: more than {}", crate::service::MAX_NAMES));
+    }
+    Ok(names)
 }
 
 /// A source's `trigger`: one character, not a space.
@@ -606,6 +644,18 @@ mod tests {
         assert_eq!(r.takers("agent.notify", |_| true), ["plugin:a", "plugin:b"]);
         assert_eq!(r.takers("agent.notify", |i| i != "plugin:a"), ["plugin:b"]);
         assert!(r.takers("nope", |_| true).is_empty());
+    }
+
+    #[test]
+    fn bus_services() {
+        let c = caps("return { services = { 'org.example.A', 'org.example.A' } }").unwrap();
+        assert_eq!(c.services, ["org.example.A"]);
+        assert!(c.service() && c.kept() && c.topics.is_empty());
+        let err = |code: &str| caps(code).unwrap_err();
+        assert!(err("return { services = 'a' }").contains("list of bus names"));
+        assert!(err("return { services = { 1 } }").contains("services[1]"));
+        assert!(err("return { services = { 'nodots' } }").contains("services[1]"));
+        assert!(err("return { services = { ':1.5' } }").contains("services[1]"));
     }
 
     #[test]

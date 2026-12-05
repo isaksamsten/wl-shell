@@ -1,4 +1,5 @@
-//! `dock.dbus`: a generic D-Bus client, so services are Lua code.
+//! `dock.dbus`: a generic D-Bus client, so services are Lua code; and
+//! services of its own (`own`, `export`, see `service.rs`).
 //!
 //! ```lua
 //! local bus = dock.dbus.session()                 -- or dock.dbus.system()
@@ -12,6 +13,7 @@
 //! bus:watch_props(dest, path, iface, function(changed, invalidated) end)
 //! bus:watch_names(prefix, function(name, owner) end)  -- owner nil: gone
 //! sub:cancel()
+//! bus:own(name, opts); bus:export(path, iface, decl)  -- see service.rs
 //! ```
 //!
 //! - Each bus has a thread of its own, shared by every state: it owns
@@ -53,6 +55,7 @@ use zbus::zvariant::{
 use zbus::{Connection, MatchRule, MessageStream, OwnedMatchRule};
 
 use crate::runtime::{Job, lock};
+use crate::service::{Emission, Incoming, NameEvent};
 use crate::state::{BUS, host};
 
 /// How long a call waits for its reply by default.
@@ -62,11 +65,11 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long after failing to connect the bus is tried again.
 const RETRY: Duration = Duration::from_secs(10);
 /// Signals a watch keeps while its plugin is busy.
-const QUEUE: usize = 256;
+pub(crate) const QUEUE: usize = 256;
 
-const DBUS: &str = "org.freedesktop.DBus";
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+pub(crate) const DBUS: &str = "org.freedesktop.DBus";
+pub(crate) const DBUS_PATH: &str = "/org/freedesktop/DBus";
+pub(crate) const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BusKind {
@@ -75,7 +78,7 @@ pub(crate) enum BusKind {
 }
 
 impl BusKind {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             BusKind::Session => "session",
             BusKind::System => "system",
@@ -104,10 +107,14 @@ pub(crate) enum BusEvent {
         name: String,
         owner: Option<String>,
     },
+    /// A call for an exported object.
+    Call(Incoming),
+    /// A name `own` asked for was acquired or lost.
+    Owner(NameEvent),
 }
 
 /// A call to make.
-struct Call {
+pub(crate) struct Call {
     dest: Option<String>,
     path: String,
     iface: Option<String>,
@@ -120,7 +127,7 @@ type Reply = Box<dyn FnOnce(Result<Vec<OwnedValue>, String>) + Send>;
 /// Hands something on; false once nobody listens.
 type Deliver<T> = Box<dyn Fn(T) -> bool + Send + Sync>;
 
-enum Command {
+pub(crate) enum Command {
     Call {
         call: Call,
         reply: Reply,
@@ -138,15 +145,28 @@ enum Command {
         deliver: Deliver<(String, Option<String>)>,
     },
     Cancel(u64),
+    /// Serve the exported objects (once).
+    Serve,
+    /// Ask for a name, for the `own` of `ticket`.
+    Own {
+        name: String,
+        ticket: u64,
+        flags: u32,
+    },
+    Release(String),
+    Emit(Emission),
+    /// Drop what lingers once this time has passed.
+    Linger(Instant),
 }
 
 /// A bus's thread, by its queue.
-struct Bus {
+pub(crate) struct Bus {
+    kind: BusKind,
     commands: async_channel::Sender<Command>,
 }
 
 /// The bus `kind`, its thread started when first asked for.
-fn bus(kind: BusKind) -> &'static Bus {
+pub(crate) fn bus(kind: BusKind) -> &'static Bus {
     static SESSION: OnceLock<Bus> = OnceLock::new();
     static SYSTEM: OnceLock<Bus> = OnceLock::new();
     let cell = match kind {
@@ -161,17 +181,26 @@ fn bus(kind: BusKind) -> &'static Bus {
         if let Err(e) = spawned {
             warn!("D-Bus {} bus: {e}", kind.name());
         }
-        Bus { commands }
+        Bus { kind, commands }
     })
 }
 
 impl Bus {
-    fn send(&self, command: Command) {
-        if let Err(e) = self.commands.try_send(command)
-            && let Command::Call { reply, .. } = e.into_inner()
-        {
-            reply(Err("no D-Bus thread".into()));
+    pub(crate) fn send(&self, command: Command) {
+        if let Err(e) = self.commands.try_send(command) {
+            refuse(self.kind, e.into_inner(), "no D-Bus thread");
         }
+    }
+}
+
+/// `command` can't be run: answer what waits for it.
+fn refuse(kind: BusKind, command: Command, e: &str) {
+    match command {
+        Command::Call { reply, .. } => reply(Err(e.into())),
+        Command::Own { name, ticket, .. } => {
+            crate::service::settle_name(kind, &name, ticket, Err(e.into()));
+        }
+        _ => {}
     }
 }
 
@@ -188,6 +217,8 @@ fn serve(kind: BusKind, inbox: async_channel::Receiver<Command>) {
         let mut conn: Option<Connection> = None;
         let mut failed: Option<(Instant, String)> = None;
         let mut tasks: HashMap<u64, async_executor::Task<()>> = HashMap::new();
+        // Serving the exported objects, once asked to.
+        let mut served: Vec<async_executor::Task<()>> = Vec::new();
         while let Ok(command) = inbox.recv().await {
             tasks.retain(|_, t| !t.is_finished());
             if let Command::Cancel(id) = command {
@@ -213,10 +244,8 @@ fn serve(kind: BusKind, inbox: async_channel::Receiver<Command>) {
                 }
             }
             let Some(c) = &conn else {
-                if let Command::Call { reply, .. } = command {
-                    let e = (failed.as_ref()).map_or_else(|| "no bus".into(), |(_, e)| e.clone());
-                    reply(Err(e));
-                }
+                let e = (failed.as_ref()).map_or_else(|| "no bus".into(), |(_, e)| e.clone());
+                refuse(kind, command, &e);
                 continue;
             };
             match command {
@@ -241,13 +270,36 @@ fn serve(kind: BusKind, inbox: async_channel::Receiver<Command>) {
                     tasks.insert(id, task);
                 }
                 Command::Cancel(_) => {}
+                Command::Serve => {
+                    if served.is_empty() {
+                        served = crate::service::serve(kind, c, &spawner).await;
+                    }
+                }
+                Command::Own {
+                    name,
+                    ticket,
+                    flags,
+                } => {
+                    // Serving before the name is ours, so no call to it
+                    // is missed; in turn, so a release and a request of
+                    // a name keep their order.
+                    if served.is_empty() {
+                        served = crate::service::serve(kind, c, &spawner).await;
+                    }
+                    crate::service::request_name(kind, c, name, ticket, flags).await;
+                }
+                Command::Release(name) => crate::service::release_name(c, &name).await,
+                Command::Emit(e) => spawner.spawn(crate::service::emit(c.clone(), e)).detach(),
+                Command::Linger(until) => spawner
+                    .spawn(crate::service::expire(kind, c.clone(), until))
+                    .detach(),
             }
         }
     }));
 }
 
 /// A D-Bus error as text: its name and message.
-fn error_text(e: zbus::Error) -> String {
+pub(crate) fn error_text(e: zbus::Error) -> String {
     match e {
         zbus::Error::MethodError(name, Some(text), _) => format!("{name}: {text}"),
         zbus::Error::MethodError(name, None, _) => name.to_string(),
@@ -256,7 +308,7 @@ fn error_text(e: zbus::Error) -> String {
 }
 
 /// A message's arguments.
-fn arguments(msg: &zbus::Message) -> Result<Vec<OwnedValue>, String> {
+pub(crate) fn arguments(msg: &zbus::Message) -> Result<Vec<OwnedValue>, String> {
     let body = msg.body();
     if matches!(body.signature(), Signature::Unit) {
         return Ok(Vec::new());
@@ -301,7 +353,7 @@ async fn run_call(conn: Connection, call: Call, reply: Reply) {
 }
 
 /// The unique name owning `name` now.
-async fn name_owner(conn: &Connection, name: &str) -> Option<String> {
+pub(crate) async fn name_owner(conn: &Connection, name: &str) -> Option<String> {
     let reply = conn
         .call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "GetNameOwner", &(name,))
         .await
@@ -549,12 +601,27 @@ pub(crate) fn to_dbus(v: &LuaValue, sig: &Signature) -> Result<Value<'static>, S
 
 /// `args` as a body of `signature` (a list of complete types, e.g.
 /// `ox`): None if there are none.
-fn body(
+pub(crate) fn body(
     signature: Option<&str>,
     args: Option<&Table>,
 ) -> Result<Option<Structure<'static>>, String> {
-    let signature = signature.map(str::trim).unwrap_or_default();
-    let given = args.map_or(0, |t| t.raw_len());
+    let values: Vec<LuaValue> = match args {
+        Some(t) => (1..=t.raw_len())
+            .map(|i| t.raw_get(i))
+            .collect::<mlua::Result<_>>()
+            .map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    body_of(signature.unwrap_or_default(), &values)
+}
+
+/// `values` as a body of `signature`: None if there are none.
+pub(crate) fn body_of(
+    signature: &str,
+    values: &[LuaValue],
+) -> Result<Option<Structure<'static>>, String> {
+    let signature = signature.trim();
+    let given = values.len();
     if signature.is_empty() {
         return match given {
             0 => Ok(None),
@@ -571,12 +638,8 @@ fn body(
         ));
     }
     let mut b = StructureBuilder::new();
-    for (i, field) in fields.iter().enumerate() {
-        let v: LuaValue = match args {
-            Some(t) => t.raw_get(i + 1).map_err(|e| e.to_string())?,
-            None => LuaValue::Nil,
-        };
-        let v = to_dbus(&v, field).map_err(|e| format!("argument {}: {e}", i + 1))?;
+    for (i, (field, v)) in fields.iter().zip(values).enumerate() {
+        let v = to_dbus(v, field).map_err(|e| format!("argument {}: {e}", i + 1))?;
         b = b.append_field(v);
     }
     b.build().map(Some).map_err(|e| e.to_string())
@@ -630,7 +693,7 @@ fn list(lua: &Lua, values: &[Value]) -> mlua::Result<LuaValue> {
     Ok(LuaValue::Table(t))
 }
 
-fn args_list(lua: &Lua, values: &[OwnedValue]) -> mlua::Result<LuaValue> {
+pub(crate) fn args_list(lua: &Lua, values: &[OwnedValue]) -> mlua::Result<LuaValue> {
     let t = lua.create_table_with_capacity(values.len(), 0)?;
     for (i, v) in values.iter().enumerate() {
         t.raw_set(i + 1, to_lua(lua, v)?)?;
@@ -651,12 +714,13 @@ pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
         "system",
         lua.create_function(|_, ()| Ok(BusHandle(BusKind::System)))?,
     )?;
-    ns.set("dbus", dbus)
+    ns.set("dbus", dbus)?;
+    crate::service::install(lua)
 }
 
 /// What a callback is called with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
+pub(crate) enum Shape {
     /// `on_reply(ret, err)`: the reply's arguments as a list.
     Reply,
     /// `fn(value, err)`: the first argument (a property's value).
@@ -669,10 +733,14 @@ enum Shape {
     Props,
     /// `fn(name, owner)`.
     Name,
+    /// An exported object's calls (`service::call`).
+    Object,
+    /// An owned name's `on_acquired()` and `on_lost(why)`.
+    Owner,
 }
 
 impl Shape {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Shape::Reply => "reply",
             Shape::First => "first",
@@ -680,6 +748,8 @@ impl Shape {
             Shape::Signal => "signal",
             Shape::Props => "props",
             Shape::Name => "name",
+            Shape::Object => "object",
+            Shape::Owner => "owner",
         }
     }
 
@@ -691,6 +761,8 @@ impl Shape {
             Shape::Signal,
             Shape::Props,
             Shape::Name,
+            Shape::Object,
+            Shape::Owner,
         ]
         .into_iter()
         .find(|s| s.name() == name)
@@ -700,15 +772,27 @@ impl Shape {
 /// Keep `f` in the state's callbacks; its id (unique in the process,
 /// since a bus's watches of every state are kept by it).
 fn register(lua: &Lua, f: Option<Function>, shape: Shape) -> mlua::Result<u64> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    if let Some(f) = f {
-        let entry = lua.create_table()?;
-        entry.set("fn", f)?;
-        entry.set("shape", shape.name())?;
-        let callbacks: Table = lua.named_registry_value(BUS)?;
-        callbacks.set(id, entry)?;
+    match f {
+        Some(f) => {
+            let entry = lua.create_table()?;
+            entry.set("fn", f)?;
+            entry.set("shape", shape.name())?;
+            keep(lua, entry)
+        }
+        None => Ok(next_id()),
     }
+}
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Keep `entry` (with its `shape`) in the state's callbacks; its id.
+pub(crate) fn keep(lua: &Lua, entry: Table) -> mlua::Result<u64> {
+    let id = next_id();
+    let callbacks: Table = lua.named_registry_value(BUS)?;
+    callbacks.set(id, entry)?;
     Ok(id)
 }
 
@@ -943,6 +1027,15 @@ impl UserData for BusHandle {
                 Ok(Subscription { kind: this.0, id })
             },
         );
+        methods.add_method("own", |lua, this, (name, opts): (String, Option<Table>)| {
+            crate::service::own(lua, this.0, name, opts)
+        });
+        methods.add_method(
+            "export",
+            |lua, this, (path, iface, decl): (String, String, Table)| {
+                crate::service::export(lua, this.0, path, iface, decl)
+            },
+        );
     }
 }
 
@@ -970,9 +1063,17 @@ impl UserData for Subscription {
 
 /// Call `entry`'s function (see `register`) about `event`.
 pub(crate) fn deliver(lua: &Lua, entry: &Table, event: BusEvent) -> mlua::Result<()> {
-    let f: Function = entry.get("fn")?;
     let shape: String = entry.get("shape")?;
     let shape = Shape::of(&shape).ok_or_else(|| runtime("bad callback"))?;
+    let event = match (shape, event) {
+        (Shape::Object, BusEvent::Call(incoming)) => {
+            return crate::service::call(lua, entry, incoming);
+        }
+        (Shape::Owner, BusEvent::Owner(e)) => return crate::service::owner(entry, e),
+        (Shape::Object | Shape::Owner, _) => return Ok(()),
+        (_, event) => event,
+    };
+    let f: Function = entry.get("fn")?;
     let nil = LuaValue::Nil;
     match (shape, event) {
         (Shape::Reply, BusEvent::Reply(Ok(args))) => f.call((args_list(lua, &args)?, nil)),

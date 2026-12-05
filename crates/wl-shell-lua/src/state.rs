@@ -129,6 +129,11 @@ pub(crate) struct Host {
     /// While `on_message` runs: the message's hops and one, which the
     /// messages it sends carry. 0 otherwise.
     pub hops: AtomicU8,
+    /// Bus names it owns and objects it exports (`service.rs`): released
+    /// with the state, or kept for the next one over a reload.
+    pub held: Mutex<Vec<crate::service::Held>>,
+    /// Dropped for a reload: what it holds on the bus lingers.
+    pub linger: AtomicBool,
 }
 
 impl Host {
@@ -201,6 +206,8 @@ impl Drop for State {
         for id in asks {
             self.host.unanswered(id, None);
         }
+        let held: Vec<_> = lock(&self.host.held).drain(..).collect();
+        crate::service::detach(held, self.host.linger.load(Ordering::Relaxed));
     }
 }
 
@@ -249,6 +256,8 @@ impl State {
             watches: Mutex::default(),
             asks: Mutex::default(),
             hops: AtomicU8::new(0),
+            held: Mutex::default(),
+            linger: AtomicBool::new(false),
         });
         lua.set_app_data(host.clone());
         host::install(&lua, settings).map_err(LoadError::fixed)?;
@@ -340,6 +349,12 @@ impl State {
     /// Whether `redraw()` was called since the last time.
     pub fn take_redraw(&self) -> bool {
         self.host.redraw.swap(false, Ordering::Relaxed)
+    }
+
+    /// It is being replaced by a new state of its plugin (a reload): its
+    /// bus names and objects wait for that one, when it is dropped.
+    pub fn linger(&self) {
+        self.host.linger.store(true, Ordering::Relaxed);
     }
 
     /// `label()`: the text, or None for the default.

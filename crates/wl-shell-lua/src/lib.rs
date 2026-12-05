@@ -26,7 +26,8 @@
 //!   `json.encode`, `read(path)`, `clipboard(text)`, `span(s)` and
 //!   `now()` (see `host.rs`), `watch(path, fn, opts)` (see `watch.rs`),
 //!   `app` (the app a widget backs, by its names, nil for a standalone
-//!   one; see [`AppInfo`]), the `dbus` client (see `dbus.rs`), time
+//!   one; see [`AppInfo`]), the `dbus` client and services (see `dbus.rs`
+//!   and `service.rs`), time
 //!   zones as `tz.find`, `tz.system`, `tz.time`, `tz.date` and
 //!   `tz.vtimezone` (see
 //!   `tz.rs`), the `ui`
@@ -50,10 +51,15 @@
 //!   sends [`RequestKind::Cancel`]. Plugins send messages with
 //!   `emit(topic, payload)` and `ask(topic, payload, fn)`, which the host
 //!   hears as [`Event::Message`] and routes (see `messages.rs`).
+//! - D-Bus services: a plugin owns bus names (`bus:own`) and exports
+//!   objects (`bus:export`); the bus thread serves them and hands each
+//!   call to the plugin's thread. Over a reload its names and objects
+//!   wait a few seconds for the new state, holding the calls to them.
 //! - A `[plugin.<name>]` table ([`Role::Plugin`]) is set up and kept if
-//!   it has launcher actions or sources, or takes messages; a shared
-//!   widget placement ([`InstanceSpec::shared`]) of a plugin that takes
-//!   messages uses that state instead of starting its own.
+//!   it has launcher actions or sources, takes messages, or declares bus
+//!   names (`services`); a shared widget placement
+//!   ([`InstanceSpec::shared`]) of a plugin that takes messages or owns
+//!   names uses that state instead of starting its own.
 
 mod caps;
 pub mod channel;
@@ -61,6 +67,7 @@ mod dbus;
 mod host;
 mod messages;
 mod runtime;
+mod service;
 mod spec;
 mod state;
 mod subject;

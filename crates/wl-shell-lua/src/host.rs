@@ -14,7 +14,7 @@
 //! | `now()`                           | Unix time in seconds, with a fraction: the clock of `live.at`.        |
 //! | `watch(path, fn, {recursive})`    | Calls `fn(paths)` when the file, or anything in the folder, changes; returns a handle with `cancel()`, or nil and the error (`watch.rs`). |
 //! | `app`                             | The app the widget backs (`id`, `desktop`, `wm_class`, `name`); nil for a standalone widget. |
-//! | `dbus.session()`, `dbus.system()` | A D-Bus client (`dbus.rs`).                                           |
+//! | `dbus.session()`, `dbus.system()` | A D-Bus client (`dbus.rs`), and services: `own`, `export` (`service.rs`). |
 //! | `tz.find`, `tz.system`, `tz.time`, `tz.date`, `tz.vtimezone` | Time zones: `os.time` and `os.date` in any zone (`tz.rs`). |
 //! | `emit(topic, payload)`, `ask(topic, payload, fn)` | Messages to the plugins that take `topic` (`messages.rs`). |
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |

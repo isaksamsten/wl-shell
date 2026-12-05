@@ -425,6 +425,7 @@ impl Slot {
                 life.removed = true;
                 life.state = None;
                 life.epoch += 1;
+                crate::service::forget(&self.id);
                 self.leave(shared);
                 *lock(&self.status) = Status::Loading;
                 // Its shared placements run their own states now.
@@ -634,9 +635,12 @@ impl Slot {
         }
     }
 
-    /// Load the state anew (dropping the old one).
+    /// Load the state anew (dropping the old one, whose bus names and
+    /// objects wait for the new one).
     fn start(self: &Arc<Self>, life: &mut Life, shared: &Arc<Shared>) {
-        life.state = None;
+        if let Some(old) = life.state.take() {
+            old.linger();
+        }
         life.epoch += 1;
         *lock(&self.status) = Status::Loading;
         if life.removed {
@@ -726,6 +730,8 @@ impl Slot {
         error: String,
     ) {
         life.state = None;
+        // What lingers of a state before it goes too.
+        crate::service::forget(&self.id);
         *lock(&self.status) = Status::Loading;
         if life.started.is_some_and(|t| t.elapsed() >= HEALTHY) {
             life.failures = 0;

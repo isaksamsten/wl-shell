@@ -4,10 +4,10 @@
 //! `[app.<id>]` table with a `widget`, one per standalone widget
 //! (`[widget.<name>]`) placed in the pins file (`@name`), and one per
 //! `[plugin.<name>]` table (kept only if the plugin has launcher
-//! capabilities or takes messages). A standalone widget of a plugin
-//! with a `[plugin.<name>]` table is shared: if the plugin takes
-//! messages, it uses that table's state rather than one of its own, so
-//! the plugin runs once. A plugin name is looked up as
+//! capabilities, takes messages or owns bus names). A standalone widget
+//! of a plugin with a `[plugin.<name>]` table is shared: if the plugin
+//! takes messages or owns bus names, it uses that table's state rather
+//! than one of its own, so the plugin runs once. A plugin name is looked up as
 //! `plugins/<name>.lua` next to the config file, then among the bundled
 //! plugins (`BUNDLED`); `[plugin.<name>] path` overrides that. A
 //! placement's options are its plugin table's, with its own over them.

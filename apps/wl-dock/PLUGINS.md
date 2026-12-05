@@ -677,18 +677,20 @@ wl-dock ask --topic build.confirm --set project=wl-shell < request.json
   given (a table stays a table), `fn(nil, why)` that there is none. A
   plugin's own messages don't come back to it.
 
-A plugin that takes messages and is also a standalone widget runs once:
-its pinned `@name` uses the `[plugin.<name>]` table's state (and options)
-instead of starting another, so the widget shows what the messages did.
+A plugin that takes messages (or owns bus names) and is also a standalone
+widget runs once: its pinned `@name` uses the `[plugin.<name>]` table's
+state (and options) instead of starting another, so the widget shows what
+the messages did.
 
 ## How a plugin runs
 
 - **One state per placement.** Each `[app.*]` widget and each pinned
   `[widget.*]` gets its own Lua state. Two placements of the same plugin
   share nothing, not even globals. A `[plugin.*]` table whose plugin has
-  launcher `actions` or `sources`, or takes messages (`topics`), gets one
-  more state for them; a pinned `[widget.*]` of a plugin that takes
-  messages uses that state instead of its own.
+  launcher `actions` or `sources`, takes messages (`topics`) or owns bus
+  names (`services`) gets one more state for them; a pinned `[widget.*]`
+  of a plugin that takes messages or owns bus names uses that state
+  instead of its own.
 - **Threads.** States run on a small thread pool. A state never runs on two
   threads at once, so a plugin needs no locking. Nothing in the API blocks:
   processes, timers and D-Bus calls all report back through callbacks on the
@@ -720,9 +722,10 @@ instead of starting another, so the widget shows what the messages did.
   already known.
 - **Reloading.** Saving the plugin file starts a fresh state: timers stop,
   processes are killed, D-Bus and file watches are cancelled, and open asks
-  are answered "no answer". Modules loaded with `require` are not watched,
-  so save the plugin file to pick up changes to them. Changes to the config
-  apply too.
+  are answered "no answer". Bus names and exported objects wait up to 5 s
+  for the new state (see [D-Bus services](#d-bus-services)). Modules loaded
+  with `require` are not watched, so save the plugin file to pick up
+  changes to them. Changes to the config apply too.
 - **When hooks run.** The dock calls `label()` and `icon()` when the plugin
   loads and after each `dock.redraw()`. It also calls `icon()` when the tile
   changes size. `popup()` runs when the popup opens and after each
@@ -756,6 +759,7 @@ The plugin table also takes these keys:
 | `popup_on` | What opens the popup: `'hover'` (default) or `'click'`. See [`popup()`](#popup). On an app's item the popup always opens on hover.                                                                                                          |
 | `api`      | The API version the plugin was written for. If given, it must be `1`.                                                                                                                                                                       |
 | `topics`   | The message topics it takes (letters, digits, `.`, `-` and `_`), with a `[plugin.<name>]` table. See [Messages](#messages).                                                                                                                 |
+| `services` | The D-Bus names it owns with `bus:own`, with a `[plugin.<name>]` table. See [D-Bus services](#d-bus-services).                                                                                                                              |
 
 `actions` adds [launcher actions](#launcher-actions), and `sources`
 [launcher sources](#launcher-sources).
@@ -1182,6 +1186,85 @@ sub:cancel()
   already exist and each later change. All watches end when the plugin
   reloads or stops.
 
+### D-Bus services
+
+A plugin can also be a D-Bus service: own a well-known name and export
+objects whose methods, signals and properties are Lua. List the names in
+`services` and give the plugin a `[plugin.<name>]` table, so it runs once,
+from the dock's start:
+
+```lua
+local bus = dock.dbus.session()
+local notes, obj, pending = {}, nil, nil
+
+return {
+  services = { 'org.example.Notes' },
+  setup = function()
+    obj = bus:export('/org/example/Notes', 'org.example.Notes', {
+      methods = {
+        -- { argument types, reply types, fn(args, call) }
+        Add = { 's', 'u', function(args, call)
+          notes[#notes + 1] = args[1]
+          obj:signal('Added', { #notes, args[1] })
+          return #notes                          -- the reply, by the reply types
+        end },
+        Remove = { 'u', '', function(args)
+          if not notes[args[1]] then
+            error({ name = 'org.example.Error.NoSuchNote', message = 'no such note' })
+          end
+          table.remove(notes, args[1])
+        end },
+        Ask = { 's', 'b', function(args, call)   -- answered later, from a popup
+          pending = call
+          dock.redraw()
+          return call:later()                    -- then call:reply(true) or call:fail('why')
+        end },
+      },
+      signals = { Added = 'us' },
+      properties = {
+        Count = { 'u', get = function() return #notes end },
+      },
+    })
+    -- Export first, then own the name, so no call finds nothing.
+    bus:own('org.example.Notes', {
+      on_acquired = function() end,
+      on_lost = function(why) print('lost the name: ' .. why) end,
+    })
+  end,
+}
+```
+
+- **Methods.** `fn(args, call)` gets the arguments as a list, converted as
+  [call replies](#d-bus) are, and `call.sender`, the caller's unique name.
+  What it returns is the reply, converted by the reply types. `error('…')`
+  answers `org.freedesktop.DBus.Error.Failed` with that text, and
+  `error({ name = …, message = … })` any D-Bus error. A call with the wrong
+  argument types is refused before it reaches the plugin.
+- **Later replies.** Return `call:later()` and answer with
+  `call:reply(…)` or `call:fail(…)` within 25 s; after that, the caller gets
+  an error. Each call is answered once.
+- **Signals** are declared with their types; `obj:signal(name, args, {
+  dest = sender })` sends one, to everyone or to `dest`.
+- **Properties** are `{ type, get = fn, set = fn }`; `get()` returns the
+  value and `set(value)` takes a new one (leave either out for read-only or
+  write-only). `obj:changed(name)` (or a list of names) sends
+  `PropertiesChanged` with the getters' values.
+- **Names.** `bus:own(name, opts)` asks for the name and doesn't queue for
+  it: `on_acquired()` once it is ours, `on_lost(why)` with `'exists'`
+  (another program owns it and won't let go), `'taken'` (another program
+  replaced us) or `'error'`. `replace = true` asks to replace the current
+  owner, if it allows that; `allow_replacement = true` lets others replace
+  this plugin.
+- The dock answers `Introspect`, `Peer` and the `Properties` methods
+  itself, from the declarations, so `busctl` and `gdbus introspect` show
+  the objects.
+- `name:release()` and `obj:remove()` undo them. A plugin owns at most 16
+  names and exports at most 64 objects.
+- **Reloading keeps the names.** Saving the file keeps the plugin's names
+  for up to 5 s, and calls that come meanwhile wait: they go to the new
+  state once it exports the same path and interface, and fail if it
+  doesn't in time, when the names are released too. A plugin that fails
+  or is removed from the config releases its names at once.
 ### The `mpris` module
 
 `require('mpris')` provides the MPRIS logic that `player` uses, for plugins
