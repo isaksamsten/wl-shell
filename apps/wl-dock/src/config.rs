@@ -17,8 +17,9 @@
 //! the pins file), `[plugin.<name>]` tables load plugins with their
 //! default options, and `[widgets]` holds what every widget shares (see
 //! widgets.rs). `[messages]` says what `wl-dock emit` and `ask` may send
-//! the plugins (see messages.rs), and `[attention]` how plugins' calls
-//! for attention look (see attention.rs).
+//! the plugins (see messages.rs), `[attention]` how plugins' calls for
+//! attention look (see attention.rs), and `[banners]` and `[area]` how
+//! their banners and areas show (see banners.rs and areas.rs).
 //!
 //! Colors live in `[appearance]`; `[appearance.dark]` and
 //! `[appearance.light]` override its keys in the desktop's dark or light
@@ -85,6 +86,10 @@ pub struct Config {
     pub messages: MessagesConfig,
     /// `[attention]`: plugins drawing the eye.
     pub attention: AttentionConfig,
+    /// `[banners]`: plugins' banners.
+    pub banners: BannersConfig,
+    /// `[area]`: plugins' areas.
+    pub area: AreaConfig,
 }
 
 impl Default for Config {
@@ -121,6 +126,8 @@ impl Default for Config {
             widget: BTreeMap::new(),
             messages: MessagesConfig::default(),
             attention: AttentionConfig::default(),
+            banners: BannersConfig::default(),
+            area: AreaConfig::default(),
         }
     }
 }
@@ -810,6 +817,81 @@ fn halo_size<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
 /// A number from 0 to 1.
 fn unit<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     ranged(d, 0.0, 1.0)
+}
+
+/// `[banners]`.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BannersConfig {
+    /// The most that show at once; the others wait.
+    #[serde(deserialize_with = "banner_max")]
+    pub max: u32,
+    /// A banner's width, px.
+    #[serde(deserialize_with = "banner_width")]
+    pub width: u32,
+    /// Which docks they rise out of: the focused output's, every one, or
+    /// the ones a pattern matches.
+    #[serde(
+        deserialize_with = "output::mode::<_, { output::ALL | output::FOCUSED | output::ONLY }>"
+    )]
+    pub output: Mode,
+}
+
+impl Default for BannersConfig {
+    fn default() -> Self {
+        Self {
+            max: 3,
+            width: 360,
+            output: Mode::Focused,
+        }
+    }
+}
+
+fn banner_max<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 1, 10)
+}
+
+fn banner_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 160, 1200)
+}
+
+/// `[area]`.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AreaConfig {
+    /// The largest an area is, of the output's width and height.
+    #[serde(deserialize_with = "fraction")]
+    pub max_width: f64,
+    #[serde(deserialize_with = "fraction")]
+    pub max_height: f64,
+    /// A prompt's buttons take clicks this long after it opened, ms.
+    #[serde(deserialize_with = "arm")]
+    pub arm: u32,
+}
+
+impl Default for AreaConfig {
+    fn default() -> Self {
+        Self {
+            max_width: 0.5,
+            max_height: 0.6,
+            arm: 400,
+        }
+    }
+}
+
+/// A fraction from 0.1 to 1.
+fn fraction<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    ranged(d, 0.1, 1.0)
+}
+
+/// Arming, 0 to 5000 ms.
+fn arm<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    use serde::de::Error;
+    let v = de::duration(d)?;
+    match v <= 5000 {
+        true => Ok(v),
+        false => Err(D::Error::custom("expected at most 5000 ms")),
+    }
 }
 
 /// Whether `name` can name a plugin (and its file).
@@ -1530,6 +1612,40 @@ mod tests {
             "pulse = 1",
         ] {
             assert!(parse(&format!("[attention]\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn banners_and_areas() {
+        let c = parse("").unwrap();
+        assert_eq!(c.banners, BannersConfig::default());
+        assert_eq!(c.area, AreaConfig::default());
+        let c = parse(
+            "[banners]\nmax = 5\nwidth = 400\noutput = \"all\"\n\
+             [area]\nmax-width = 0.8\nmax-height = 1\narm = 0",
+        )
+        .unwrap();
+        assert_eq!((c.banners.max, c.banners.width), (5, 400));
+        assert_eq!(c.banners.output, Mode::All);
+        assert_eq!(
+            (c.area.max_width, c.area.max_height, c.area.arm),
+            (0.8, 1.0, 0)
+        );
+        assert!(matches!(
+            parse("[banners]\noutput = \"DP-*\"")
+                .unwrap()
+                .banners
+                .output,
+            Mode::Only(_)
+        ));
+        for bad in [
+            "[banners]\nmax = 0",
+            "[banners]\nwidth = 50",
+            "[banners]\ntimeout = 1",
+            "[area]\nmax-width = 0",
+            "[area]\narm = 9000",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

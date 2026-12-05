@@ -105,6 +105,21 @@ pub enum Event {
         key: String,
         attention: Option<crate::attention::Attention>,
     },
+    /// `banner.show{…}` showed (or updated) the banner `key` (Some), or
+    /// `banner.close` closed it (None); a state that goes closes its
+    /// own.
+    Banner {
+        instance: InstanceId,
+        key: String,
+        banner: Option<crate::views::Banner>,
+    },
+    /// `area.open{…}` opened (or updated) the area `key` (Some), or
+    /// `area.close` closed it (None); a state that goes closes its own.
+    Area {
+        instance: InstanceId,
+        key: String,
+        area: Option<crate::views::Area>,
+    },
 }
 
 /// How the runtime runs.
@@ -516,6 +531,19 @@ impl Slot {
                         }
                         RequestKind::Replied { ask, reply } => {
                             let outcome = state.replied(ask, reply);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::Tree(view) => {
+                            let outcome = state.tree(&view);
+                            self.settle(life, shared, outcome)
+                                .map(|tree| Reply::Popup(tree.map(Arc::new)))
+                        }
+                        RequestKind::ViewInteraction { view, key, event } => {
+                            let outcome = state.view_interaction(&view, &key, event);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::Closed { view, why } => {
+                            let outcome = state.closed(&view, &why);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                     },

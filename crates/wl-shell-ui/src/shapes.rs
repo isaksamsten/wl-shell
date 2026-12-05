@@ -327,6 +327,77 @@ pub fn place_panel(
     }
 }
 
+/// The nine slices of a panel shape (`shape`: where its image goes
+/// relative to the panel it was rendered for, `rendered` wide and tall)
+/// shown for a card now at `card`, stretched both ways: its corners as
+/// rendered, its edges stretched along them, its middle both ways. Per
+/// slice, where it goes and the part of the buffer it shows (as
+/// `panel_slices`).
+pub fn card_slices(
+    shape: shadow::Rect,
+    card: Rect,
+    rendered: (f64, f64),
+    scale: f64,
+) -> [(Rect, [f64; 4]); 9] {
+    let (rw, rh) = (shape.w as f64, shape.h as f64);
+    let full = Rect::new(
+        card.x + shape.x as f64,
+        card.y + shape.y as f64,
+        rw + (card.w - rendered.0).max(0.0),
+        rh + (card.h - rendered.1).max(0.0),
+    );
+    let cap = |r: f64| ((r / 2.0).floor() - 1.0).max(1.0);
+    let (cx, cy) = (cap(rw), cap(rh));
+    // Per axis: (where it goes, its length; where it comes from, its length).
+    let spans = |at: f64, len: f64, r: f64, c: f64| {
+        [
+            (at, c, 0.0, c),
+            (at + c, (len - 2.0 * c).max(0.0), c, (r - 2.0 * c).max(0.0)),
+            (at + len - c, c, r - c, c),
+        ]
+    };
+    let xs = spans(full.x, full.w, rw, cx);
+    let ys = spans(full.y, full.h, rh, cy);
+    std::array::from_fn(|i| {
+        let (x, w, sx, sw) = xs[i % 3];
+        let (y, h, sy, sh) = ys[i / 3];
+        (
+            Rect::new(x, y, w, h),
+            [sx * scale, sy * scale, sw * scale, sh * scale],
+        )
+    })
+}
+
+/// Show a panel `shape` (rendered for a panel `rendered` in size) on the
+/// nine `subs` for a card now at `card` (see `card_slices`), or hide
+/// them without a shape or if fully transparent. Commits the subs.
+pub fn place_card(
+    subs: &mut [Sub; 9],
+    shape: Option<&Shape>,
+    card: Rect,
+    rendered: (f64, f64),
+    scale: f64,
+    alpha: f64,
+) {
+    match shape {
+        Some(shape) if alpha > 0.0 => {
+            let slices = card_slices(shape.rect, card, rendered, scale);
+            for (sub, (rect, src)) in subs.iter_mut().zip(slices) {
+                if rect.w <= 0.0 || rect.h <= 0.0 || src[2] <= 0.0 || src[3] <= 0.0 {
+                    sub.clear();
+                    continue;
+                }
+                sub.show(&shape.buffer);
+                sub.crop(Some(src));
+                sub.place(IRect::round(rect));
+                sub.set_alpha(alpha);
+                sub.commit();
+            }
+        }
+        _ => subs.iter_mut().for_each(Sub::clear),
+    }
+}
+
 /// The slices of a halo `shape` (rendered for a strip `rendered` in size)
 /// for the strip now at `strip` over `edge`, reaching `k` (0 to 1) of the
 /// way over it: as a panel's slices (`panel_slices`), squeezed toward the
@@ -426,6 +497,34 @@ pub fn place_card_shadow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_stretch_both_ways() {
+        // A 20x20 panel rendered with 10 px of shadow around it.
+        let shape = shadow::Rect {
+            x: -10,
+            y: -10,
+            w: 40,
+            h: 40,
+        };
+        let slices = card_slices(
+            shape,
+            Rect::new(100.0, 50.0, 220.0, 120.0),
+            (20.0, 20.0),
+            2.0,
+        );
+        let (top_left, src) = slices[0];
+        assert_eq!(top_left, Rect::new(90.0, 40.0, 19.0, 19.0));
+        assert_eq!(src, [0.0, 0.0, 38.0, 38.0]);
+        // The bottom right corner ends where the shadow does.
+        let (br, src) = slices[8];
+        assert_eq!((br.right(), br.bottom()), (330.0, 180.0));
+        assert_eq!(src, [42.0, 42.0, 38.0, 38.0]);
+        // The middle fills the rest, from the shape's middle.
+        let (mid, src) = slices[4];
+        assert_eq!(mid, Rect::new(109.0, 59.0, 202.0, 102.0));
+        assert_eq!(src, [38.0, 38.0, 4.0, 4.0]);
+    }
 
     #[test]
     fn dot_row() {

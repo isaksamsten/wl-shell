@@ -354,6 +354,20 @@
 #halo-strength = 0.6             # Its peak opacity; 0–1 (0: no glow)
 #reduce-motion = false           # No pulses or bounces: the glow and border just light up
 
+# Plugins' banners (`dock.banner.show{…}`): cards rising out of the dock.
+#[banners]
+#max = 3                         # Shown at once; the others wait; 1–10
+#width = 360                     # px; 160–1200
+#output = "focused"              # focused, all, or an output pattern
+
+# Plugins' areas (`dock.area.open{…}`): the dock's panel grown into a
+# prompt or a panel. Bind `wl-dock area --focus` to answer prompts from
+# the keyboard.
+#[area]
+#max-width = 0.5                 # Of the output's width; 0.1–1
+#max-height = 0.6                # Of its height
+#arm = 400                       # ms a prompt's buttons take no clicks after it opens; 0–5000
+
 # --- Per-folder settings (example) ----------------------------------------
 # Customizes a pinned folder (`wl-dock pin ~/Downloads`); it does not pin it.
 

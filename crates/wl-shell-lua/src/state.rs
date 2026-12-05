@@ -17,6 +17,7 @@ use crate::runtime::{Event, Job, Link, Settings, lock};
 use crate::spec::{AppInfo, InstanceSpec, Role};
 use crate::subject::{Choice, Item, MAX_CHOICES, MAX_ITEMS, MAX_RESULTS, Subject};
 use crate::ui::{Builder, Node};
+use crate::views::View;
 
 /// The budget is counted in steps of this many instructions.
 const STEP: u32 = 1000;
@@ -137,6 +138,10 @@ pub(crate) struct Host {
     /// The keys of the attentions it set (`attention.rs`): cleared with
     /// the state.
     pub attention: Mutex<BTreeSet<String>>,
+    /// The keys of its open banners and areas (`views.rs`): closed with
+    /// the state.
+    pub banners: Mutex<BTreeSet<String>>,
+    pub areas: Mutex<BTreeSet<String>>,
 }
 
 impl Host {
@@ -220,6 +225,23 @@ impl Drop for State {
                 attention: None,
             });
         }
+        // So do its banners and areas.
+        let banners = std::mem::take(&mut *lock(&self.host.banners));
+        for key in banners {
+            self.host.link.emit(Event::Banner {
+                instance: self.host.instance.clone(),
+                key,
+                banner: None,
+            });
+        }
+        let areas = std::mem::take(&mut *lock(&self.host.areas));
+        for key in areas {
+            self.host.link.emit(Event::Area {
+                instance: self.host.instance.clone(),
+                key,
+                area: None,
+            });
+        }
     }
 }
 
@@ -271,6 +293,8 @@ impl State {
             held: Mutex::default(),
             linger: AtomicBool::new(false),
             attention: Mutex::default(),
+            banners: Mutex::default(),
+            areas: Mutex::default(),
         });
         lua.set_app_data(host.clone());
         host::install(&lua, settings).map_err(LoadError::fixed)?;
@@ -569,6 +593,12 @@ impl State {
     }
 
     pub fn interaction(&self, key: &str, event: crate::channel::PopupEvent) -> Outcome<()> {
+        self.handle("popup", key, event)
+    }
+
+    /// Node `key` of the tree last shown at `handlers` (`popup`, or a
+    /// banner's or an area's) heard `event`: its handler.
+    fn handle(&self, handlers: &str, key: &str, event: crate::channel::PopupEvent) -> Outcome<()> {
         use crate::channel::PopupEvent::*;
         let name = match event {
             Click => "on_click",
@@ -576,11 +606,11 @@ impl State {
             _ => "on_change",
         };
         self.enter(name, || {
-            let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
-            let Some(popup) = handlers.get::<Option<Table>>("popup")? else {
+            let all: Table = self.lua.named_registry_value(HANDLERS)?;
+            let Some(tree) = all.get::<Option<Table>>(handlers)? else {
                 return Ok(());
             };
-            let Some(node) = popup.get::<Option<Table>>(key)? else {
+            let Some(node) = tree.get::<Option<Table>>(key)? else {
                 return Ok(());
             };
             let Some(f) = node.get::<Option<Function>>(name)? else {
@@ -592,6 +622,65 @@ impl State {
                 Change(v) | Commit(v) => f.call::<()>(v),
             }
         })
+    }
+
+    /// The set of the open banners' or areas' keys.
+    fn open_views(&self, view: &View) -> &Mutex<BTreeSet<String>> {
+        match view {
+            View::Banner(_) => &self.host.banners,
+            View::Area(_) => &self.host.areas,
+        }
+    }
+
+    /// A banner's or an area's tree: `banner(key)` or `area(key)`; None
+    /// without the hook, or once it is closed. Its handlers replace the
+    /// last tree's of the same.
+    pub fn tree(&self, view: &View) -> Outcome<Option<Node>> {
+        let Some(f) = self.hook(view.kind()) else {
+            return Outcome::Ok(None);
+        };
+        if !lock(self.open_views(view)).contains(view.key()) {
+            return Outcome::Ok(None);
+        }
+        self.enter(view.kind(), || {
+            let mut builder = Builder::new(&self.lua)?;
+            let tree = builder
+                .root(f.call::<Value>(view.key())?)
+                .map_err(mlua::Error::runtime)?;
+            let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
+            handlers.set(view.handlers(), builder.handlers())?;
+            Ok(tree)
+        })
+    }
+
+    /// Node `key` of a banner's or an area's tree heard `event`.
+    pub fn view_interaction(
+        &self,
+        view: &View,
+        key: &str,
+        event: crate::channel::PopupEvent,
+    ) -> Outcome<()> {
+        self.handle(&view.handlers(), key, event)
+    }
+
+    /// A banner or an area closed by itself: it is no longer open, and
+    /// its `on_banner_closed(key, why)` or `on_area_closed(key, why)`
+    /// hears it. Nothing if the plugin closed it first.
+    pub fn closed(&self, view: &View, why: &str) -> Outcome<()> {
+        if !lock(self.open_views(view)).remove(view.key()) {
+            return Outcome::Ok(());
+        }
+        let forget = (|| -> mlua::Result<()> {
+            let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
+            handlers.set(view.handlers(), Value::Nil)
+        })();
+        if let Err(e) = forget {
+            return Outcome::Error(format!("{}: {e}", view.closed_hook()));
+        }
+        match self.hook(view.closed_hook()) {
+            Some(f) => self.enter(view.closed_hook(), || f.call::<()>((view.key(), why))),
+            None => Outcome::Ok(()),
+        }
     }
 
     /// Timer `id`, due at `due`, fired.

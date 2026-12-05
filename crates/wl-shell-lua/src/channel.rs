@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::subject::{Choice, Item, Subject};
 use crate::ui::Node;
+pub use crate::views::View;
 
 /// Which plugin state a request goes to: one per widget placement, one
 /// per `[plugin.<name>]` table.
@@ -124,6 +125,22 @@ pub enum RequestKind {
         ask: u64,
         reply: Result<MessageReply, String>,
     },
+    /// The tree of a banner or an area the plugin opened: its
+    /// `banner(key)` or `area(key)`, answered as a [`Reply::Popup`].
+    Tree(View),
+    /// Something happened to a node of a banner's or an area's tree.
+    ViewInteraction {
+        view: View,
+        key: String,
+        event: PopupEvent,
+    },
+    /// A banner or an area closed by itself (`why`: `'timeout'`,
+    /// `'dismissed'`, `'replaced'`, `'closed'`): its
+    /// `on_banner_closed(key, why)` or `on_area_closed(key, why)`.
+    Closed {
+        view: View,
+        why: String,
+    },
 }
 
 /// The longest topic.
@@ -224,6 +241,9 @@ impl RequestKind {
             RequestKind::Message(_) | RequestKind::Cancel(_) | RequestKind::Replied { .. } => {
                 Topic::Message
             }
+            RequestKind::Tree(_)
+            | RequestKind::ViewInteraction { .. }
+            | RequestKind::Closed { .. } => Topic::View,
         }
     }
 }
@@ -248,6 +268,9 @@ pub enum Topic {
     /// A message, a cancelled ask or a reply to the plugin's own: each
     /// stands alone (none is kept in [`Pending`]).
     Message,
+    /// A banner's or an area's: there may be many, so none is kept in
+    /// [`Pending`]; the host matches the answers itself.
+    View,
 }
 
 /// An answer's payload.

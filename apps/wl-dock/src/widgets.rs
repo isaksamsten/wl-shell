@@ -59,6 +59,15 @@
 //! plugin table's are its shared standalone widgets'); a state that goes
 //! clears its own, and so does an instance that is no longer configured.
 //! `Effect::attention` says they changed.
+//!
+//! Banners (`dock.banner.show{…}`) are kept in a stack (banners.rs) and
+//! areas (`dock.area.open{…}`) in a queue (areas.rs), by instance and
+//! key; their trees are asked for as they come and after every
+//! `redraw()` (`RequestKind::Tree`, matched by request here, not in
+//! `Pending`). One that goes by itself (a timeout, a swipe, Escape, a
+//! prompt replacing a panel) is told to its plugin (`RequestKind::Closed`).
+//! An area waiting in the queue shows its attention as the plugin's.
+//! `Effect::banners` and `Effect::areas` say they changed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -66,17 +75,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wl_shell_log::warn;
+use wl_shell_lua::channel::PopupEvent;
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
     AppInfo, Attention, Axis, Choice, Event, InstanceSpec, Item, Message, MessageReply, Pending,
     PopupOn, Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl,
-    Span, Spans, Tile, Topic,
+    Span, Spans, Tile, Topic, View,
 };
 use wl_shell_render::icons::AppEntry;
 
 use crate::actions::{self, PluginAction, PluginRun};
 use crate::anim;
+use crate::areas::{self, AreaId};
 use crate::attention;
+use crate::banners::{self, BannerId};
 use crate::config::{Config, plugin_name_ok};
 use crate::dock;
 use crate::sources::{SourceEntry, SourceKey, Sources};
@@ -343,6 +355,10 @@ pub struct Effect {
     pub reply: Option<(u64, Option<MessageReply>)>,
     /// The attentions plugins set changed.
     pub attention: bool,
+    /// The banners changed: which show, or their trees.
+    pub banners: bool,
+    /// The areas changed: which shows, or its tree.
+    pub areas: bool,
 }
 
 /// Who waits for an ask's reply.
@@ -432,6 +448,14 @@ pub struct Widgets {
     /// The standalone widgets that share a plugin table's state, by
     /// plugin: (instance, plugin).
     shared: Vec<(String, String)>,
+    /// The banners plugins show.
+    banners: banners::Stack,
+    /// The areas plugins opened, and when each was (`anim::now`).
+    areas: areas::Queue,
+    area_since: HashMap<AreaId, f64>,
+    /// The trees of banners and areas asked for: by request, whose and
+    /// until when.
+    trees: HashMap<RequestId, (String, View, Instant)>,
 }
 
 impl Widgets {
@@ -942,6 +966,12 @@ impl Widgets {
                 self.ask_label(&instance);
                 self.ask_icon(&instance);
                 self.ask_popup(&instance);
+                for key in self.banners.keys_of(&instance) {
+                    self.ask_tree(&instance, View::Banner(key));
+                }
+                for key in self.areas.keys_of(&instance) {
+                    self.ask_tree(&instance, View::Area(key));
+                }
             }
             Event::Span { instance, span } => {
                 fx.spans = self.set_span(&instance, Some(span));
@@ -952,6 +982,12 @@ impl Widgets {
             }
             Event::Answer(answer) => {
                 let id = answer.id;
+                if let Some((instance, view, until)) = self.trees.remove(&id) {
+                    if Instant::now() <= until {
+                        self.tree_arrived(&instance, view, answer.result, &mut fx);
+                    }
+                    return fx;
+                }
                 let Some((topic, answer)) = self.pending.accept_topic(answer, Instant::now())
                 else {
                     // Items too late: asked for again when needed.
@@ -1046,6 +1082,51 @@ impl Widgets {
                 key,
                 attention,
             } => fx.attention = self.set_attention(&instance, &key, attention),
+            Event::Banner {
+                instance,
+                key,
+                banner,
+            } => {
+                let now = Instant::now();
+                match banner {
+                    Some(banner) => {
+                        let gone = self.banners.show(&instance, banner, now);
+                        for (i, k) in gone {
+                            let why = banners::Why::Replaced.name();
+                            self.tell_closed(&i, View::Banner(k), why);
+                        }
+                        self.ask_tree(&instance, View::Banner(key));
+                    }
+                    None => {
+                        self.banners.close(&instance, &key, now);
+                    }
+                }
+                fx.banners = true;
+            }
+            Event::Area {
+                instance,
+                key,
+                area,
+            } => {
+                match area {
+                    Some(area) => {
+                        let gone = self.areas.open(&instance, area);
+                        for id in gone {
+                            self.area_since.remove(&id);
+                            self.tell_closed(&id.0, View::Area(id.1), "replaced");
+                        }
+                        let id = (instance.clone(), key.clone());
+                        self.area_since.entry(id).or_insert_with(anim::now);
+                        self.ask_tree(&instance, View::Area(key));
+                    }
+                    None => {
+                        self.areas.close(&instance, &key);
+                        self.area_since.remove(&(instance, key));
+                    }
+                }
+                fx.areas = true;
+                fx.attention = true;
+            }
         }
         fx
     }
@@ -1069,7 +1150,7 @@ impl Widgets {
     /// The keys of the items `instance` is behind: its own (an app's, or
     /// a standalone widget's), or for a plugin table's, those of the
     /// standalone widgets that share it.
-    fn items_of(&self, instance: &str) -> Vec<String> {
+    pub fn items_of(&self, instance: &str) -> Vec<String> {
         if let Some(key) = instance_key(instance) {
             return vec![key];
         }
@@ -1082,19 +1163,144 @@ impl Widgets {
             .collect()
     }
 
-    /// The attentions set, oldest first, as the docks show them.
+    /// The attentions set, oldest first, as the docks show them: the
+    /// plugins' own, and those of the areas waiting in the queue.
     pub fn attentions(&self) -> Vec<attention::Attention> {
-        (self.attentions.iter())
-            .map(|h| attention::Attention {
-                id: h.attention.serial,
-                style: h.attention.style,
-                color: h.attention.color,
-                pulses: h.attention.pulses,
-                reveal: h.attention.reveal,
-                items: self.items_of(&h.instance),
-                since: h.since,
-            })
-            .collect()
+        let shown = |instance: &str, a: &Attention, since: f64| attention::Attention {
+            id: a.serial,
+            style: a.style,
+            color: a.color,
+            pulses: a.pulses,
+            reveal: a.reveal,
+            items: self.items_of(instance),
+            since,
+        };
+        let own = (self.attentions.iter()).map(|h| shown(&h.instance, &h.attention, h.since));
+        let waiting = (self.areas.waiting()).filter_map(|h| {
+            let since = self.area_since.get(&h.id()).copied().unwrap_or(0.0);
+            Some(shown(&h.instance, h.area.attention.as_ref()?, since))
+        });
+        let mut all: Vec<attention::Attention> = own.chain(waiting).collect();
+        all.sort_by(|a, b| a.since.total_cmp(&b.since));
+        all
+    }
+
+    // -- banners and areas ---------------------------------------------------
+
+    /// Ask `instance` for the tree of `view`.
+    fn ask_tree(&mut self, instance: &str, view: View) {
+        if let Some(rt) = &self.runtime
+            && let Some(ticket) =
+                rt.request(instance, RequestKind::Tree(view.clone()), ICON_TIMEOUT)
+        {
+            let now = Instant::now();
+            self.trees.retain(|_, (_, _, until)| *until >= now);
+            (self.trees).insert(ticket.id, (instance.to_string(), view, ticket.deadline));
+        }
+    }
+
+    /// Tell `instance` its banner or area `view` went by itself.
+    fn tell_closed(&self, instance: &str, view: View, why: &str) {
+        if let Some(rt) = &self.runtime {
+            let kind = RequestKind::Closed {
+                view,
+                why: why.to_string(),
+            };
+            rt.request(instance, kind, MESSAGE_TIMEOUT);
+        }
+    }
+
+    /// A tree of a banner or an area arrived (`Err`: the hook failed,
+    /// which keeps the one shown).
+    fn tree_arrived(
+        &mut self,
+        instance: &str,
+        view: View,
+        result: Result<Reply, String>,
+        fx: &mut Effect,
+    ) {
+        let tree = match result {
+            Ok(Reply::Popup(tree)) => tree,
+            _ => return,
+        };
+        match view {
+            View::Banner(key) => {
+                self.banners.set_tree(instance, &key, tree, Instant::now());
+                fx.banners = true;
+            }
+            View::Area(key) => {
+                self.areas.set_tree(instance, &key, tree);
+                fx.areas = true;
+                fx.attention = true;
+            }
+        }
+    }
+
+    /// The banners plugins show.
+    pub fn banners(&self) -> &banners::Stack {
+        &self.banners
+    }
+
+    /// At most `max` banners show.
+    pub fn set_banner_max(&mut self, max: usize) {
+        self.banners.set_max(max, Instant::now());
+    }
+
+    /// The pointer is on banner `id` (or none).
+    pub fn hover_banner(&mut self, id: Option<&BannerId>) {
+        self.banners.hover(id, Instant::now());
+    }
+
+    /// Close the banners whose time is up; true if any did.
+    pub fn expire_banners(&mut self) -> bool {
+        let gone = self.banners.expire(Instant::now());
+        for (instance, key) in &gone {
+            self.tell_closed(
+                instance,
+                View::Banner(key.clone()),
+                banners::Why::Timeout.name(),
+            );
+        }
+        !gone.is_empty()
+    }
+
+    /// When the next banner's time is up.
+    pub fn banner_due(&self) -> Option<Duration> {
+        self.banners.next_due(Instant::now())
+    }
+
+    /// The user dismissed banner `id`.
+    pub fn dismiss_banner(&mut self, id: &BannerId) {
+        let (instance, key) = id;
+        if self.banners.close(instance, key, Instant::now()) {
+            let why = banners::Why::Dismissed.name();
+            self.tell_closed(instance, View::Banner(key.clone()), why);
+        }
+    }
+
+    /// The areas plugins opened.
+    pub fn areas(&self) -> &areas::Queue {
+        &self.areas
+    }
+
+    /// Area `id` closed by itself (`why`: `dismissed`, `closed`).
+    pub fn close_area(&mut self, id: &AreaId, why: &str) -> bool {
+        let (instance, key) = id;
+        if !self.areas.close(instance, key) {
+            return false;
+        }
+        self.area_since.remove(id);
+        self.tell_closed(instance, View::Area(key.clone()), why);
+        true
+    }
+
+    /// Something happened to node `key` of banner or area `view` of
+    /// `instance`.
+    pub fn view_event(&self, instance: &str, view: View, key: String, event: PopupEvent) {
+        if let Some(rt) = &self.runtime {
+            let kind = RequestKind::ViewInteraction { view, key, event };
+            rt.request(instance, kind, ICON_TIMEOUT);
+        }
     }
 }
 
@@ -1553,6 +1759,113 @@ mod tests {
         w.configure(specs.into_iter().filter(|s| s.plugin != "bell").collect());
         until(&mut w, &|w| w.attentions().len() == 1);
         assert_eq!(w.attentions()[0].items, ["foot"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Banners and areas from a plugin table: their trees come, a banner
+    /// dismissed is told to its plugin, a prompt replaces a panel (told
+    /// too) and its attention shows while another waits.
+    #[test]
+    fn banners_and_areas() {
+        let dir = std::env::temp_dir().join(format!("wl-dock-views-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("bell.lua"),
+            "local log = {}
+             return {
+               topics = { 'bell.post', 'bell.panel', 'bell.prompt' },
+               on_message = function(msg)
+                 if msg.topic == 'bell.post' then
+                   dock.banner.show{ key = msg.payload, timeout = 0 }
+                 elseif msg.topic == 'bell.panel' then
+                   dock.area.open{ key = 'history' }
+                 else
+                   dock.area.open{ key = msg.payload, kind = 'prompt',
+                                   attention = { color = '#e5a50a' } }
+                 end
+               end,
+               banner = function(key) return dock.ui.text(key .. ' ' .. #log) end,
+               area = function(key) return dock.ui.text(key) end,
+               on_banner_closed = function(key, why)
+                 log[#log + 1] = key .. ' ' .. why
+                 dock.redraw()
+               end,
+               on_area_closed = function(key, why)
+                 log[#log + 1] = key .. ' ' .. why
+                 dock.redraw()
+               end,
+             }",
+        )
+        .unwrap();
+        let c = parse(&format!(
+            "[plugin.bell]\npath = '{}/bell.lua'",
+            dir.display()
+        ));
+        let (send, recv) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let mut w = Widgets::default();
+        w.start(move |e| {
+            let _ = send.lock().unwrap().send(e);
+        })
+        .unwrap();
+        w.configure(specs(&c, None, &[]));
+        let end = Instant::now() + Duration::from_secs(10);
+        let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
+            while !done(w) {
+                let e = recv.recv_timeout(end - Instant::now()).expect("in time");
+                if let Event::Failed { instance, error } = &e {
+                    panic!("{instance}: {error}");
+                }
+                w.event(e);
+            }
+        };
+        until(&mut w, &|w| w.registry.get("plugin:bell").is_some());
+        let send = |w: &mut Widgets, topic: &str, payload: &str| {
+            let m = Message::new(topic, serde_json::json!(payload), "socket");
+            assert_eq!(w.emit(m, None), 1);
+        };
+        let texts = |w: &Widgets| -> Vec<String> {
+            (w.banners().shown().into_iter())
+                .filter_map(|h| match &h.tree.as_ref()?.kind {
+                    wl_shell_lua::ui::Kind::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        send(&mut w, "bell.post", "a");
+        send(&mut w, "bell.post", "b");
+        until(&mut w, &|w| texts(w).len() == 2);
+        // Newest nearest the dock; no timeout set.
+        assert_eq!(texts(&w), ["b 0", "a 0"]);
+        assert_eq!(w.banner_due(), None);
+        // Dismissed: the plugin hears it (and redraws the other).
+        w.dismiss_banner(&("plugin:bell".into(), "b".into()));
+        until(&mut w, &|w| texts(w) == ["a 1"]);
+        // A panel, then a prompt replaces it; a second prompt waits with
+        // its attention.
+        send(&mut w, "bell.panel", "");
+        until(&mut w, &|w| w.areas().current().is_some());
+        assert_eq!(w.areas().current().unwrap().area.key, "history");
+        assert!(w.attentions().is_empty());
+        send(&mut w, "bell.prompt", "p1");
+        until(&mut w, &|w| {
+            w.areas().current().is_some_and(|h| h.area.key == "p1")
+        });
+        send(&mut w, "bell.prompt", "p2");
+        until(&mut w, &|w| w.attentions().len() == 1);
+        // Its tree came: it waits, its attention on.
+        until(&mut w, &|w| w.areas().all_drawn());
+        assert_eq!(w.areas().position(), Some((1, 2)));
+        assert_eq!(w.attentions().len(), 1);
+        // The user closes the first: the second shows, nothing waits.
+        assert!(w.close_area(&("plugin:bell".into(), "p1".into()), "dismissed"));
+        assert!(w.attentions().is_empty());
+        until(&mut w, &|w| texts(w) == ["a 3"]);
+        // Its state goes: so do its banners and areas.
+        w.configure(Vec::new());
+        until(&mut w, &|w| {
+            w.banners().shown().is_empty() && w.areas().is_empty()
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 

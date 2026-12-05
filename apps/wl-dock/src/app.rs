@@ -139,6 +139,18 @@
 //! click on a standalone widget opens or closes its popup if it opens
 //! on click, else calls its `on_click`, else opens or closes its popup.
 //! While a popup is open, no label shows.
+//!
+//! Plugins' banners (bannerview.rs) show on a surface per output that
+//! shows them (`[banners] output`): the focused one's (a surface the
+//! compositor places), every dock's, or the matching ones'. Their
+//! timeouts are one timer, set again as the stack changes (a hover
+//! pauses a banner). Plugins' areas (areaview.rs) show one at a time, as
+//! the queue says (areas.rs): the area's surface is placed like the
+//! launcher's, and the bottom dock on its output hands its panel over
+//! (`begin_takeover`, as for the launcher); the launcher goes first, and
+//! an area waits while it is open. A side dock holds itself shown
+//! instead. `wl-dock area --focus` gives the area the keyboard, and
+//! Escape on it (or `--dismiss`) closes it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -175,7 +187,7 @@ use wl_shell_core::toplevel::Toplevel;
 use wl_shell_core::{Core, Program, Shell};
 use wl_shell_daemon::{Client, Incoming as SocketEvent, Listener, Reply};
 use wl_shell_log::warn;
-use wl_shell_lua::{PopupOn, RequestId};
+use wl_shell_lua::{PopupOn, RequestId, View};
 use wl_shell_render::files::{self, FileEntry, FolderRequest};
 use wl_shell_render::icons::{AppEntry, DesktopAction, IndexedApp};
 use wl_shell_render::worker::{Assets, Done};
@@ -184,6 +196,9 @@ use wl_shell_ui::Cache;
 use crate::actions::{self, Does, FileType, Icon, PluginRun, Subject};
 use crate::activate::{self, Press, Release};
 use crate::activateview::ActivateView;
+use crate::areaview::{self, AreaInput, AreaStyle, AreaView};
+use crate::banners::BannerId;
+use crate::bannerview::{BannerInput, BannerStyle, BannerView};
 use crate::config::{AutohideMode, Config, FolderView, LauncherEnter, Previews, Windows};
 use crate::dock::{self, Click, Item, Kind, Order, Placement};
 use crate::drag::{self, DropTarget, Payload};
@@ -191,7 +206,7 @@ use crate::engines::{self, Engine, Place};
 use crate::filesearch::{self, DirSearch, FileSearch, Found};
 use crate::folder;
 use crate::history::{self, History};
-use crate::ipc::{DockRequest, MessageRequest};
+use crate::ipc::{AreaCommand, DockRequest, MessageRequest};
 use crate::launch::{self, Command};
 use crate::launcher::{self, Act, Ascend, Scope, Triggers};
 use crate::launcherview::{
@@ -800,6 +815,12 @@ pub struct WlDock {
     widget_grace: u64,
     /// Watching the plugin files.
     plugin_watches: Vec<RegistrationToken>,
+    /// The plugins' banners, on the outputs that show them.
+    banner_views: Vec<BannerView>,
+    /// Counts banner timers set: only the latest one acts.
+    banner_epoch: u64,
+    /// The area that shows (or closes).
+    area: Option<AreaView>,
 }
 
 impl WlDock {
@@ -897,6 +918,9 @@ impl WlDock {
             widget_pins: Vec::new(),
             widget_grace: 0,
             plugin_watches: Vec::new(),
+            banner_views: Vec::new(),
+            banner_epoch: 0,
+            area: None,
         })
     }
 
@@ -1035,6 +1059,7 @@ impl WlDock {
     /// Run the plugins the config asks for (and the standalone widgets
     /// pinned), and watch their files.
     fn configure_widgets(&mut self, core: &Core<Self>) {
+        (self.widgets).set_banner_max(self.config.banners.max as usize);
         let dir = widgets::plugin_dir(self.reloader.path().as_deref());
         self.widget_pins = pins::widgets(&self.pins);
         let specs = widgets::specs(&self.config, dir.as_deref(), &self.widget_pins);
@@ -1111,9 +1136,17 @@ impl WlDock {
             sources,
             reply,
             attention,
+            banners,
+            areas,
         } = self.widgets.event(event);
         if attention {
             self.show_attentions();
+        }
+        if banners {
+            self.show_banners(core);
+        }
+        if areas {
+            self.show_area(core);
         }
         if let Some((client, reply)) = reply
             && let Some(client) = self.ask_clients.remove(&client)
@@ -1178,6 +1211,321 @@ impl WlDock {
         for dock in &mut self.docks {
             dock.set_attentions(&set);
         }
+    }
+
+    // -- banners -------------------------------------------------------------
+
+    /// How banners look: the first dock's popup style, `[banners]`.
+    fn banner_style(&self) -> Option<BannerStyle> {
+        let style = self.docks.first()?.style();
+        Some(BannerStyle {
+            width: self.config.banners.width as f64,
+            background: style.menu.background,
+            radius: style.menu.metrics.radius,
+            shadow: style.menu.shadow,
+            theme: style.ui_theme.clone(),
+            animations: style.animations,
+            response: style.response(),
+        })
+    }
+
+    /// The outputs that show banners (`[banners] output`): None for the
+    /// focused one, which the compositor picks.
+    fn banner_outputs(&self, core: &Core<Self>) -> Option<Vec<WlOutput>> {
+        let mode = &self.config.banners.output;
+        if *mode == wl_shell_config::output::Mode::Focused {
+            return None;
+        }
+        let outputs = (core.outputs().into_iter())
+            .filter(|o| mode.matches(&crate::config::ident(&o.ident)))
+            .map(|o| o.wl)
+            .filter(|o| self.docks.iter().any(|d| d.output == *o))
+            .collect();
+        Some(outputs)
+    }
+
+    /// Show the banners the stack shows, on the outputs that show them;
+    /// those no longer shown go back into their docks.
+    fn show_banners(&mut self, core: &Core<Self>) {
+        let stack = self.widgets.banners();
+        let shown: Vec<(BannerId, Arc<wl_shell_lua::ui::Node>)> = (stack.shown().into_iter())
+            .filter_map(|h| Some((h.id(), h.tree.clone()?)))
+            .collect();
+        let waiting = stack.waiting();
+        let wanted = self.banner_outputs(core);
+        if !shown.is_empty()
+            && let (Some(style), Some(assets)) = (self.banner_style(), self.assets.clone())
+        {
+            let missing: Vec<Option<WlOutput>> = match &wanted {
+                None if self.banner_views.is_empty() => vec![None],
+                None => Vec::new(),
+                Some(outputs) => (outputs.iter())
+                    .filter(|o| {
+                        !self
+                            .banner_views
+                            .iter()
+                            .any(|v| v.output.as_ref() == Some(o))
+                    })
+                    .map(|o| Some(o.clone()))
+                    .collect(),
+            };
+            for output in missing {
+                let cache = self.cache.clone();
+                match BannerView::new(core, assets.clone(), cache, output.as_ref(), style.clone()) {
+                    Ok(view) => self.banner_views.push(view),
+                    Err(e) => warn!("cannot show banners: {e}"),
+                }
+            }
+        }
+        for view in &mut self.banner_views {
+            let on = match (&wanted, &view.output) {
+                (None, _) => true,
+                (Some(outputs), Some(o)) => outputs.contains(o),
+                (Some(_), None) => false,
+            };
+            match on {
+                true => view.sync(&shown, waiting),
+                false => view.sync(&[], 0),
+            }
+        }
+        self.banner_views.retain(|v| !v.gone());
+        self.place_banners();
+        self.schedule_banners(core);
+    }
+
+    /// Tell the banners where their docks are, and the area to stay out
+    /// of.
+    fn place_banners(&mut self) {
+        let area = (self.area.as_ref()).and_then(|a| Some((a.output()?.clone(), a.rect()?)));
+        for view in &mut self.banner_views {
+            let Some(output) = view.output.clone() else {
+                view.set_place(None, None);
+                continue;
+            };
+            let anchor = (self.docks.iter())
+                .find(|d| d.output == output)
+                .and_then(DockView::anchor);
+            let avoid = (area.as_ref())
+                .filter(|(o, _)| *o == output)
+                .map(|(_, r)| *r);
+            view.set_place(anchor, avoid);
+        }
+    }
+
+    /// Set the timer for the next banner whose time is up.
+    fn schedule_banners(&mut self, core: &Core<Self>) {
+        self.banner_epoch = self.banner_epoch.wrapping_add(1);
+        let Some(due) = self.widgets.banner_due() else {
+            return;
+        };
+        let epoch = self.banner_epoch;
+        let after = due + Duration::from_millis(1);
+        let _ = core.timer(after, move |s: &mut Self, core| {
+            if s.banner_epoch != epoch {
+                return;
+            }
+            match s.widgets.expire_banners() {
+                true => s.show_banners(core),
+                false => s.schedule_banners(core),
+            }
+        });
+    }
+
+    /// A pointer event on a banners' surface.
+    fn banner_pointer(&mut self, core: &Core<Self>, i: usize, event: &PointerEvent) {
+        let input = self.banner_views[i].pointer(event);
+        let hovered = self.banner_views[i].hovered().cloned();
+        self.widgets.hover_banner(hovered.as_ref());
+        match input {
+            BannerInput::Event((instance, key), node, ev) => {
+                (self.widgets).view_event(&instance, View::Banner(key), node, ev);
+            }
+            BannerInput::Dismiss(id) => {
+                self.widgets.dismiss_banner(&id);
+                self.show_banners(core);
+            }
+            BannerInput::None => {}
+        }
+        self.schedule_banners(core);
+    }
+
+    // -- areas ---------------------------------------------------------------
+
+    /// How areas look: the first dock's popup style and panel, `[area]`.
+    fn area_style(&self) -> Option<AreaStyle> {
+        let style = self.docks.first()?.style();
+        let area = &self.config.area;
+        Some(AreaStyle {
+            background: style.menu.background,
+            radius: style.menu.metrics.radius,
+            shadow: style.menu.shadow,
+            panel: style.panel_look(),
+            theme: style.ui_theme.clone(),
+            animations: style.animations,
+            response: style.response(),
+            max_width: area.max_width,
+            max_height: area.max_height,
+            arm: Duration::from_millis(area.arm as u64),
+        })
+    }
+
+    /// Show the area the queue shows: update the one open, or run it
+    /// back and open the next once it is gone. The launcher goes first.
+    fn show_area(&mut self, core: &Core<Self>) {
+        if self.launcher.is_some() {
+            return;
+        }
+        let queue = self.widgets.areas();
+        let position = queue.position();
+        let desired = (queue.current()).and_then(|h| Some((h.id(), h.area.kind, h.tree.clone()?)));
+        match (&mut self.area, desired) {
+            (Some(view), Some((id, _, tree))) if view.id == id && !view.closing() => {
+                view.set_tree(areaview::with_position(tree, position));
+            }
+            (Some(view), _) if !view.closing() => self.close_area_view(),
+            // Closing: the next one opens once it's gone.
+            (Some(_), _) => {}
+            (None, Some((id, kind, tree))) => {
+                let (Some(style), Some(assets)) = (self.area_style(), self.assets.clone()) else {
+                    return;
+                };
+                let tree = areaview::with_position(tree, position);
+                let cache = self.cache.clone();
+                match AreaView::new(core, assets, cache, id, kind, tree, style) {
+                    Ok(view) => {
+                        if kind == wl_shell_lua::AreaKind::Panel {
+                            self.close_popups(core);
+                        }
+                        let serial = view.serial;
+                        self.area = Some(view);
+                        // Should the compositor not say where it is, it
+                        // takes the first dock.
+                        let timer = core.timer(PLACE_TIMEOUT, move |app: &mut Self, core| {
+                            let unplaced = (app.area.as_ref())
+                                .is_some_and(|a| a.serial == serial && a.output().is_none());
+                            let first = app.docks.first().map(|d| d.output.clone());
+                            if let (true, Some(output)) = (unplaced, first) {
+                                app.attach_area(core, &output);
+                            }
+                        });
+                        if let Err(e) = timer {
+                            warn!("{e}");
+                        }
+                    }
+                    Err(e) => warn!("cannot show an area: {e}"),
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// The area's surface is on `output`: a bottom dock there hands over
+    /// its panel; a side dock holds itself shown while the area grows out
+    /// beside it.
+    fn attach_area(&mut self, core: &Core<Self>, output: &WlOutput) {
+        let Some(area) = &mut self.area else { return };
+        if area.output().is_some() || area.closing() {
+            return;
+        }
+        let scale = (core.output_state.info(output)).map_or(1, |i| i.scale_factor.max(1));
+        let items = self.widgets.items_of(&area.id.0);
+        match (self.docks.iter_mut()).find(|d| d.output == *output) {
+            Some(dock) if dock.takes_launcher() && !dock.taken_over() => {
+                area.attach(
+                    output.clone(),
+                    scale,
+                    Some(dock.handover()),
+                    dock.anchor(),
+                    None,
+                );
+                dock.begin_takeover(core);
+            }
+            Some(dock) => {
+                let item = items.iter().find_map(|k| dock.item_rect(k));
+                area.attach(output.clone(), scale, None, dock.anchor(), item);
+                dock.hold_shown(true);
+            }
+            None => area.attach(output.clone(), scale, None, None, None),
+        }
+        self.place_banners();
+    }
+
+    /// Run the area back into where it came from.
+    fn close_area_view(&mut self) {
+        let Some(area) = &mut self.area else { return };
+        if area.closing() {
+            return;
+        }
+        let output = area.output().cloned();
+        let dock = (self.docks.iter_mut()).find(|d| Some(&d.output) == output.as_ref());
+        match dock {
+            Some(dock) if area.handed_over() => {
+                area.close(Some(dock.handover()));
+                dock.end_takeover(None);
+            }
+            _ => area.close(None),
+        }
+    }
+
+    /// Drop the area at once; its dock gets its panel back.
+    fn drop_area(&mut self) {
+        let Some(area) = self.area.take() else { return };
+        if let Some(output) = area.output()
+            && let Some(dock) = self.docks.iter_mut().find(|d| d.output == *output)
+        {
+            match area.handed_over() {
+                true => dock.takeover_gone(),
+                false => dock.hold_shown(false),
+            }
+        }
+        // The dock shows its panel before the area's surface goes.
+        drop(area);
+        self.place_banners();
+    }
+
+    /// After a dispatch: drop the area once it's gone, and open the next
+    /// one (or the one the launcher held back).
+    fn area_after(&mut self, core: &Core<Self>) {
+        if self.area.as_ref().is_some_and(AreaView::gone) {
+            self.drop_area();
+        }
+        if self.area.is_none() && self.launcher.is_none() && !self.widgets.areas().is_empty() {
+            self.show_area(core);
+        }
+    }
+
+    /// The user closed the area (Escape, a click outside a panel, `wl-dock
+    /// area --dismiss`): its plugin hears it, and the next one shows.
+    fn dismiss_area(&mut self, core: &Core<Self>) {
+        let Some(id) = self
+            .area
+            .as_ref()
+            .filter(|a| !a.closing())
+            .map(|a| a.id.clone())
+        else {
+            return;
+        };
+        if self.widgets.close_area(&id, "dismissed") {
+            self.show_attentions();
+        }
+        self.show_area(core);
+    }
+
+    /// `wl-dock area --focus` or `--dismiss`.
+    fn area_request(&mut self, core: &Core<Self>, client: Client, command: AreaCommand) {
+        let open = self.area.as_ref().is_some_and(|a| !a.closing());
+        if !open {
+            return client.answer(Reply::Error("no area is open".into()));
+        }
+        match command {
+            AreaCommand::Focus => {
+                if let Some(area) = &mut self.area {
+                    area.focus();
+                }
+            }
+            AreaCommand::Dismiss => self.dismiss_area(core),
+        }
+        client.answer(Reply::Done);
     }
 
     /// Give the docks the widgets' icons.
@@ -1269,6 +1617,12 @@ impl WlDock {
             if let Some(launcher) = &mut self.launcher {
                 launcher.render();
             }
+            for view in &mut self.banner_views {
+                view.render();
+            }
+            if let Some(area) = &mut self.area {
+                area.render();
+            }
             self.cache.borrow_mut().trim();
         }
         // The dock may show another target for a drag from outside (its
@@ -1276,6 +1630,8 @@ impl WlDock {
         self.sync_accept(core);
         self.serve(core);
         self.launcher_after(core);
+        self.area_after(core);
+        self.place_banners();
         self.keys_after(core);
     }
 
@@ -1683,6 +2039,7 @@ impl WlDock {
                         self.activate_request(core, n.map(usize::from));
                     }
                     DockRequest::Message(req) => self.message_request(client, req),
+                    DockRequest::Area(command) => self.area_request(core, client, command),
                 },
                 SocketEvent::Gone(id) => {
                     // Closing the client cancels.
@@ -1747,6 +2104,9 @@ impl WlDock {
         match LauncherView::new(core, assets, self.cache.clone(), response) {
             Ok(launcher) => {
                 self.close_popups(core);
+                // The area goes first (it shows again once the launcher
+                // is gone).
+                self.drop_area();
                 self.cancel_drags();
                 self.launcher = Some(launcher);
                 self.launcher_client = Some(client);
@@ -1789,7 +2149,7 @@ impl WlDock {
         let style = LauncherStyle::new(&self.config, &dock.style().layout);
         let scale = (core.output_state.info(output)).map_or(1, |i| i.scale_factor.max(1));
         launcher.attach(output.clone(), scale, style, dock.handover());
-        dock.begin_launcher(core);
+        dock.begin_takeover(core);
         self.rank_launcher(core);
     }
 
@@ -3549,7 +3909,7 @@ impl WlDock {
             Some(dock) => {
                 let fly_to = opened.as_deref().map(|a| dock.landing_rect(a));
                 launcher.close(Some(dock.handover()), fly_to);
-                dock.end_launcher(opened);
+                dock.end_takeover(opened);
             }
             None => launcher.close(None, None),
         }
@@ -3570,7 +3930,7 @@ impl WlDock {
             && let Some(dock) = self.docks.iter_mut().find(|d| d.output == *output)
         {
             dock.hold_shown(false);
-            dock.launcher_gone();
+            dock.takeover_gone();
         }
         // The dock shows its panel before the launcher's surface goes.
         drop(launcher);
@@ -3691,7 +4051,7 @@ impl WlDock {
             && let Some(dock) = self.dock_mut(&output)
         {
             // The overlay is now transparent, but the drag still needs it.
-            dock.launcher_gone();
+            dock.takeover_gone();
         }
     }
 
@@ -3767,6 +4127,9 @@ impl WlDock {
         self.use_streams(core);
         self.watch_trash(core);
         self.configure_widgets(core);
+        // Banners take the new look (areas as they come).
+        self.banner_views.clear();
+        self.show_banners(core);
         self.outputs_dirty = true;
         self.reload = true;
         self.trim = true;
@@ -5216,19 +5579,31 @@ impl WlDock {
                 request,
                 rendered,
             } => {
-                // A widget's popup, or one of its live layers.
-                for d in &mut self.docks {
-                    if d.widget_ready(tag, &request, &rendered) {
-                        break;
+                // A widget's popup, a banner, an area, or one of their
+                // live layers.
+                let ours = (self.banner_views.iter_mut())
+                    .any(|v| v.ui_ready(tag, &request, &rendered))
+                    || (self.area.as_mut()).is_some_and(|a| a.ui_ready(tag, &request, &rendered));
+                if ours {
+                    self.place_banners();
+                } else {
+                    for d in &mut self.docks {
+                        if d.widget_ready(tag, &request, &rendered) {
+                            break;
+                        }
                     }
                 }
                 self.schedule_ticks(core);
             }
             // An animated canvas's frames: a popup's or a tile's.
             Done::Sheet { tag, sheet, .. } => {
-                for d in &mut self.docks {
-                    if d.sheet_ready(tag, &sheet) {
-                        break;
+                let ours = (self.banner_views.iter_mut()).any(|v| v.sheet_ready(tag, &sheet))
+                    || (self.area.as_mut()).is_some_and(|a| a.sheet_ready(tag, &sheet));
+                if !ours {
+                    for d in &mut self.docks {
+                        if d.sheet_ready(tag, &sheet) {
+                            break;
+                        }
                     }
                 }
                 self.schedule_ticks(core);
@@ -5248,6 +5623,12 @@ impl WlDock {
                 }
                 for d in &mut self.docks {
                     d.image_arrived(&src);
+                }
+                for v in &mut self.banner_views {
+                    v.image_arrived(&src);
+                }
+                if let Some(area) = &mut self.area {
+                    area.image_arrived(&src);
                 }
             }
             Done::Paper { .. } | Done::Doc { .. } | Done::Preview { .. } | Done::Dims { .. } => {}
@@ -5286,6 +5667,28 @@ impl WlDock {
                     s.schedule_ticks(core);
                 });
             }
+        }
+        for v in &mut self.banner_views {
+            if let Some(due) = v.tick_due() {
+                let id = v.id;
+                let _ = core.timer(due, move |s: &mut Self, core| {
+                    if let Some(v) = s.banner_views.iter_mut().find(|v| v.id == id) {
+                        v.tick();
+                    }
+                    s.schedule_ticks(core);
+                });
+            }
+        }
+        if let Some(area) = &mut self.area
+            && let Some(due) = area.tick_due()
+        {
+            let serial = area.serial;
+            let _ = core.timer(due, move |s: &mut Self, core| {
+                if let Some(a) = s.area.as_mut().filter(|a| a.serial == serial) {
+                    a.tick();
+                }
+                s.schedule_ticks(core);
+            });
         }
     }
 }
@@ -5468,6 +5871,10 @@ impl Program for WlDock {
             self.cancel_launcher(core);
             self.drop_launcher();
         }
+        (self.banner_views).retain(|v| v.output.as_ref() != Some(output));
+        if self.area.as_ref().and_then(AreaView::output) == Some(output) {
+            self.drop_area();
+        }
         self.docks.retain(|d| d.output != *output);
     }
 
@@ -5482,6 +5889,10 @@ impl Program for WlDock {
         if self.launcher.as_ref().is_some_and(|l| l.is(layer)) {
             self.cancel_launcher(core);
             self.drop_launcher();
+        }
+        self.banner_views.retain(|v| !v.is(layer));
+        if self.area.as_ref().is_some_and(|a| a.is(layer)) {
+            self.drop_area();
         }
         self.docks.retain(|d| d.surface() != layer.wl_surface());
     }
@@ -5502,6 +5913,12 @@ impl Program for WlDock {
         if let Some(dock) = self.dock_on(layer.wl_surface()) {
             dock.configure(width, height);
         }
+        if let Some(view) = self.banner_views.iter_mut().find(|v| v.is(layer)) {
+            view.configure(width, height);
+        }
+        if let Some(area) = (self.area.as_mut()).filter(|a| a.is(layer)) {
+            area.configure(width, height);
+        }
     }
 
     fn scale_factor_changed(&mut self, _: &mut Core<Self>, surface: &WlSurface, factor: i32) {
@@ -5510,6 +5927,16 @@ impl Program for WlDock {
         }
         if let Some(dock) = self.dock_on(surface) {
             dock.set_scale(factor);
+        }
+        if let Some(view) = self
+            .banner_views
+            .iter_mut()
+            .find(|v| v.surface() == surface)
+        {
+            view.set_scale(factor);
+        }
+        if let Some(area) = (self.area.as_mut()).filter(|a| a.surface() == surface) {
+            area.set_scale(factor);
         }
         self.sync_widget_tile();
     }
@@ -5531,6 +5958,18 @@ impl Program for WlDock {
         {
             self.attach_launcher(core, output);
         }
+        // Banners on the focused output learn which it is.
+        if let Some(view) =
+            (self.banner_views.iter_mut()).find(|v| v.surface() == surface && v.output.is_none())
+        {
+            view.output = Some(output.clone());
+            let scale = (core.output_state.info(output)).map_or(1, |i| i.scale_factor.max(1));
+            view.set_scale(scale);
+            self.place_banners();
+        }
+        if self.area.as_ref().is_some_and(|a| a.surface() == surface) {
+            self.attach_area(core, output);
+        }
     }
 
     fn frame(&mut self, core: &mut Core<Self>, surface: &WlSurface, time: u32) {
@@ -5548,6 +5987,20 @@ impl Program for WlDock {
         }
         for dock in &mut self.docks {
             shown |= dock.widget_frame(surface);
+        }
+        if let Some(view) = self
+            .banner_views
+            .iter_mut()
+            .find(|v| v.surface() == surface)
+        {
+            view.frame_done(time);
+            shown = true;
+        }
+        // Banners gone back into their docks go.
+        self.banner_views.retain(|v| !v.gone());
+        if let Some(area) = (self.area.as_mut()).filter(|a| a.surface() == surface) {
+            area.frame_done(time);
+            shown = true;
         }
         if shown {
             self.schedule_ticks(core);
@@ -5594,6 +6047,13 @@ impl Program for WlDock {
         let Some(key) = Key::from_sym(event.keysym) else {
             return;
         };
+        // A focused area: Escape closes it.
+        if (self.area.as_ref()).is_some_and(|a| !a.closing() && Some(a.surface()) == focus) {
+            if key == Key::Close && !repeat {
+                self.dismiss_area(core);
+            }
+            return;
+        }
         if repeat && !key.repeats() {
             return;
         }
@@ -5665,6 +6125,20 @@ impl Program for WlDock {
                 LauncherInput::None => {}
             }
             return;
+        }
+        if let Some(area) = (self.area.as_mut()).filter(|a| *a.surface() == event.surface) {
+            match area.pointer(event) {
+                AreaInput::Event(node, ev) => {
+                    let (instance, key) = area.id.clone();
+                    (self.widgets).view_event(&instance, View::Area(key), node, ev);
+                }
+                AreaInput::Dismiss => self.dismiss_area(core),
+                AreaInput::None => {}
+            }
+            return;
+        }
+        if let Some(i) = (self.banner_views.iter()).position(|v| *v.surface() == event.surface) {
+            return self.banner_pointer(core, i, event);
         }
         if let Some(d) = (self.docks.iter_mut()).find(|d| d.has_widget_surface(&event.surface)) {
             if let Some((app, key, event)) = d.widget_pointer(event) {

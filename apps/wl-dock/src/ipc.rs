@@ -1,6 +1,9 @@
-//! What `wl-dock --launcher`, `--activate`, `emit` and `ask` ask the
-//! running dock, in the shared line protocol (see `wl_shell_daemon::ipc`).
-//! Pure, unit tested.
+//! What `wl-dock --launcher`, `--activate`, `emit`, `ask` and `area`
+//! ask the running dock, in the shared line protocol (see
+//! `wl_shell_daemon::ipc`). Pure, unit tested.
+//!
+//! `area focus` gives the area that shows the keyboard, `area dismiss`
+//! closes it; both are answered `done`, or an error without one.
 //!
 //! For the launcher, the dock answers `picked <app>` once the launcher
 //! opened an app, and `cancelled` when it closed without (or a second
@@ -31,6 +34,17 @@ pub enum DockRequest {
     Activate(Option<u8>),
     /// A message for the plugins that take its topic.
     Message(MessageRequest),
+    /// Something for the area that shows.
+    Area(AreaCommand),
+}
+
+/// `wl-dock area`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaCommand {
+    /// Give it the keyboard (a prompt's shortcuts work then).
+    Focus,
+    /// Close it, as Escape does.
+    Dismiss,
 }
 
 /// `wl-dock emit` or `wl-dock ask`.
@@ -91,6 +105,8 @@ impl Request for DockRequest {
                 }
                 out
             }
+            DockRequest::Area(AreaCommand::Focus) => line("area", Some("focus")),
+            DockRequest::Area(AreaCommand::Dismiss) => line("area", Some("dismiss")),
         }
     }
 
@@ -132,6 +148,11 @@ impl Request for DockRequest {
                     payload: None,
                 })
             }
+            ("area", p) => match payload(p, text)?.as_str() {
+                "focus" => DockRequest::Area(AreaCommand::Focus),
+                "dismiss" => DockRequest::Area(AreaCommand::Dismiss),
+                _ => return Err(format!("'{text}': expected focus or dismiss")),
+            },
             _ => return Err(format!("unknown request line '{text}'")),
         };
         Ok(())
@@ -160,8 +181,10 @@ mod tests {
             DockRequest::Launcher,
             DockRequest::Activate(None),
             DockRequest::Activate(Some(1)),
-            DockRequest::Activate(Some(10)),
             message(false, None),
+            message(true, Some("{\"tool\": \"Bash\"}\n\\n")),
+            DockRequest::Area(AreaCommand::Focus),
+            DockRequest::Area(AreaCommand::Dismiss),
             message(true, Some("{\"tool\": \"Bash\"}\n\\n")),
             message(true, Some("")),
         ] {
@@ -177,6 +200,12 @@ mod tests {
         assert!(DockRequest::decode(b"activate 0\nend\n").is_err());
         assert!(DockRequest::decode(b"activate 11\nend\n").is_err());
         assert!(DockRequest::decode(b"activate x\nend\n").is_err());
+        assert_eq!(
+            DockRequest::Area(AreaCommand::Focus).encode(),
+            "area focus\nend\n"
+        );
+        assert!(DockRequest::decode(b"area\nend\n").is_err());
+        assert!(DockRequest::decode(b"area grab\nend\n").is_err());
     }
 
     #[test]

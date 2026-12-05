@@ -58,6 +58,13 @@
 //! - Attention: `attention{…}` and `attention.clear(key)` come to the
 //!   host as [`Event::Attention`], keyed per plugin; a state that goes
 //!   clears its own (see `attention.rs`).
+//! - Banners and areas: `banner.show{…}` and `area.open{…}` (and their
+//!   `close`) come to the host as [`Event::Banner`] and [`Event::Area`],
+//!   keyed per plugin; the host asks for their trees
+//!   ([`RequestKind::Tree`]), tells of their nodes' events
+//!   ([`RequestKind::ViewInteraction`]) and of their closing by
+//!   themselves ([`RequestKind::Closed`]). A state that goes closes its
+//!   own (see `views.rs`).
 //! - A `[plugin.<name>]` table ([`Role::Plugin`]) is set up and kept if
 //!   it has launcher actions or sources, takes messages, or declares bus
 //!   names (`services`); a shared widget placement
@@ -77,6 +84,7 @@ mod state;
 mod subject;
 mod tz;
 pub mod ui;
+mod views;
 mod watch;
 mod windows_zones;
 
@@ -94,3 +102,4 @@ pub use subject::{
     Choice, Item, ItemKind, MAX_CHOICES, MAX_ITEMS, MAX_RESULTS, Subject, SubjectKind,
     SubjectWindow, When, glob,
 };
+pub use views::{Area, AreaKind, Banner, BannerPriority, MAX_AREAS, MAX_BANNERS, View};

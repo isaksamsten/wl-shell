@@ -1,0 +1,330 @@
+//! Banners: short-lived cards plugins show (`dock.banner.show{…}`), as
+//! the docks stack them. Pure but for the clock it is given; unit tested.
+//!
+//! The stack shows at most `max` banners that have a tree: critical ones
+//! first, then normal, then low, the newest first within each (nearest
+//! the dock). The others wait, and show as the stack shrinks. A banner's
+//! timeout runs only while it shows, and stops while the pointer is on
+//! it; a critical banner never times out. A banner shown again with its
+//! key is updated in place: it is the newest, and its time starts over.
+//! At most `MAX_WAITING` wait: past that the oldest waiting one goes
+//! (`replaced`).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use wl_shell_lua::ui::Node;
+use wl_shell_lua::{Banner, BannerPriority};
+
+/// The most banners kept that don't show.
+pub const MAX_WAITING: usize = 64;
+
+/// A banner's identity: its plugin instance and key.
+pub type BannerId = (String, String);
+
+/// A banner as the stack keeps it.
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub instance: String,
+    pub banner: Banner,
+    pub tree: Option<Arc<Node>>,
+    /// How long it has left to show; None: until it is closed.
+    left: Option<Duration>,
+    /// Since when its time runs (it shows, and isn't hovered).
+    running: Option<Instant>,
+    hovered: bool,
+}
+
+impl Held {
+    pub fn id(&self) -> BannerId {
+        (self.instance.clone(), self.banner.key.clone())
+    }
+
+    fn rank(&self) -> (std::cmp::Reverse<BannerPriority>, std::cmp::Reverse<u64>) {
+        (
+            std::cmp::Reverse(self.banner.priority),
+            std::cmp::Reverse(self.banner.serial),
+        )
+    }
+
+    /// Its time left at `now`.
+    fn left_at(&self, now: Instant) -> Option<Duration> {
+        let left = self.left?;
+        Some(match self.running {
+            Some(since) => left.saturating_sub(now.saturating_duration_since(since)),
+            None => left,
+        })
+    }
+}
+
+/// Why a banner went without its plugin closing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Timeout,
+    Dismissed,
+    Replaced,
+}
+
+impl Why {
+    pub fn name(self) -> &'static str {
+        match self {
+            Why::Timeout => "timeout",
+            Why::Dismissed => "dismissed",
+            Why::Replaced => "replaced",
+        }
+    }
+}
+
+/// The banners plugins show.
+#[derive(Debug)]
+pub struct Stack {
+    held: Vec<Held>,
+    max: usize,
+}
+
+impl Default for Stack {
+    fn default() -> Self {
+        Stack::new(3)
+    }
+}
+
+impl Stack {
+    pub fn new(max: usize) -> Self {
+        Stack {
+            held: Vec::new(),
+            max: max.max(1),
+        }
+    }
+
+    pub fn set_max(&mut self, max: usize, now: Instant) {
+        self.max = max.max(1);
+        self.sync(now);
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    fn find(&self, instance: &str, key: &str) -> Option<usize> {
+        (self.held.iter()).position(|h| h.instance == instance && h.banner.key == key)
+    }
+
+    /// Show `banner` of `instance` (or update it, keeping its tree until
+    /// a new one comes). The banners that go to make room for it.
+    pub fn show(&mut self, instance: &str, banner: Banner, now: Instant) -> Vec<BannerId> {
+        let tree = (self.find(instance, &banner.key))
+            .map(|i| self.held.remove(i))
+            .and_then(|h| h.tree);
+        let critical = banner.priority == BannerPriority::Critical;
+        self.held.push(Held {
+            instance: instance.to_string(),
+            left: banner.timeout.filter(|_| !critical),
+            banner,
+            tree,
+            running: None,
+            hovered: false,
+        });
+        self.sync(now);
+        // Too many waiting: the oldest of the least that wait go.
+        let mut gone = Vec::new();
+        while self.held.len() > self.max + MAX_WAITING {
+            let Some(i) = (0..self.held.len()).max_by_key(|&i| self.held[i].rank()) else {
+                break;
+            };
+            gone.push(self.held.remove(i).id());
+        }
+        gone
+    }
+
+    /// Its tree came (or went).
+    pub fn set_tree(&mut self, instance: &str, key: &str, tree: Option<Arc<Node>>, now: Instant) {
+        if let Some(i) = self.find(instance, key) {
+            self.held[i].tree = tree;
+            self.sync(now);
+        }
+    }
+
+    /// Close it; false if there is no such banner.
+    pub fn close(&mut self, instance: &str, key: &str, now: Instant) -> bool {
+        let Some(i) = self.find(instance, key) else {
+            return false;
+        };
+        self.held.remove(i);
+        self.sync(now);
+        true
+    }
+
+    /// The banners that show, nearest the dock first.
+    pub fn shown(&self) -> Vec<&Held> {
+        let mut with: Vec<&Held> = self.held.iter().filter(|h| h.tree.is_some()).collect();
+        with.sort_by_key(|h| h.rank());
+        with.truncate(self.max);
+        with
+    }
+
+    /// How many wait to show.
+    pub fn waiting(&self) -> usize {
+        let trees = self.held.iter().filter(|h| h.tree.is_some()).count();
+        trees.saturating_sub(self.max)
+    }
+
+    /// Start the clocks of the banners that show (unless hovered), stop
+    /// the others'.
+    fn sync(&mut self, now: Instant) {
+        let shown: Vec<BannerId> = self.shown().iter().map(|h| h.id()).collect();
+        for h in &mut self.held {
+            let runs = !h.hovered
+                && shown
+                    .iter()
+                    .any(|(i, k)| *i == h.instance && *k == h.banner.key);
+            match (runs, h.running) {
+                (true, None) => h.running = Some(now),
+                (false, Some(_)) => {
+                    h.left = h.left_at(now);
+                    h.running = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The pointer is on banner `id` (or none): its time stops meanwhile.
+    pub fn hover(&mut self, id: Option<&BannerId>, now: Instant) {
+        for h in &mut self.held {
+            h.hovered = id.is_some_and(|(i, k)| *i == h.instance && *k == h.banner.key);
+        }
+        self.sync(now);
+    }
+
+    /// Take out the banners whose time is up at `now`.
+    pub fn expire(&mut self, now: Instant) -> Vec<BannerId> {
+        let mut gone = Vec::new();
+        self.held.retain(|h| {
+            let up = h.running.is_some() && h.left_at(now) == Some(Duration::ZERO);
+            if up {
+                gone.push(h.id());
+            }
+            !up
+        });
+        if !gone.is_empty() {
+            self.sync(now);
+        }
+        gone
+    }
+
+    /// When the next banner's time is up, from `now`.
+    pub fn next_due(&self, now: Instant) -> Option<Duration> {
+        (self.held.iter())
+            .filter(|h| h.running.is_some())
+            .filter_map(|h| h.left_at(now))
+            .min()
+    }
+
+    /// The banners by instance, for asking their trees again.
+    pub fn keys_of(&self, instance: &str) -> Vec<String> {
+        (self.held.iter())
+            .filter(|h| h.instance == instance)
+            .map(|h| h.banner.key.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn banner(key: &str, ms: u64, priority: BannerPriority, serial: u64) -> Banner {
+        Banner {
+            key: key.into(),
+            timeout: (ms > 0).then(|| Duration::from_millis(ms)),
+            priority,
+            serial,
+        }
+    }
+
+    fn tree() -> Option<Arc<Node>> {
+        Some(Arc::new(Node::text("x")))
+    }
+
+    fn keys(s: &Stack) -> Vec<String> {
+        s.shown().iter().map(|h| h.banner.key.clone()).collect()
+    }
+
+    #[test]
+    fn stacking() {
+        let t = Instant::now();
+        let mut s = Stack::new(2);
+        for (i, key) in ["a", "b", "c"].into_iter().enumerate() {
+            s.show("p", banner(key, 1000, BannerPriority::Normal, i as u64), t);
+        }
+        // Without trees, nothing shows.
+        assert!(s.shown().is_empty());
+        for key in ["a", "b", "c"] {
+            s.set_tree("p", key, tree(), t);
+        }
+        // The newest nearest the dock; the oldest waits.
+        assert_eq!(keys(&s), ["c", "b"]);
+        assert_eq!(s.waiting(), 1);
+        // Critical goes first, low last.
+        s.show("p", banner("crit", 1000, BannerPriority::Critical, 10), t);
+        s.show("p", banner("low", 1000, BannerPriority::Low, 11), t);
+        s.set_tree("p", "crit", tree(), t);
+        s.set_tree("p", "low", tree(), t);
+        assert_eq!(keys(&s), ["crit", "c"]);
+        assert_eq!(s.waiting(), 3);
+        // Closing one lets the next show.
+        assert!(s.close("p", "crit", t));
+        assert!(!s.close("p", "crit", t));
+        assert_eq!(keys(&s), ["c", "b"]);
+        // Shown again: the newest, its tree kept.
+        s.show("p", banner("a", 1000, BannerPriority::Normal, 20), t);
+        assert_eq!(keys(&s), ["a", "c"]);
+    }
+
+    #[test]
+    fn time_runs_while_shown_and_not_hovered() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = Stack::new(1);
+        s.show("p", banner("a", 1000, BannerPriority::Normal, 1), t);
+        s.set_tree("p", "a", tree(), t);
+        s.show("p", banner("crit", 1000, BannerPriority::Critical, 2), t);
+        s.show("p", banner("sticky", 0, BannerPriority::Normal, 3), t);
+        // Only the shown one runs (`sticky` has no tree yet).
+        assert_eq!(s.next_due(t), Some(ms(1000)));
+        assert!(s.expire(t + ms(500)).is_empty());
+        // Hovered, it stops.
+        s.hover(Some(&("p".into(), "a".into())), t + ms(500));
+        assert_eq!(s.next_due(t + ms(5000)), None);
+        s.hover(None, t + ms(5000));
+        assert_eq!(s.next_due(t + ms(5000)), Some(ms(500)));
+        // A critical one shows instead: `a` waits, its time kept.
+        s.set_tree("p", "crit", tree(), t + ms(5100));
+        assert_eq!(keys(&s), ["crit"]);
+        assert_eq!(s.next_due(t + ms(9000)), None);
+        s.close("p", "crit", t + ms(9000));
+        assert_eq!(s.next_due(t + ms(9000)), Some(ms(400)));
+        assert_eq!(s.expire(t + ms(9400)), [("p".into(), "a".into())]);
+        // One without a timeout stays.
+        s.set_tree("p", "sticky", tree(), t + ms(9400));
+        assert_eq!(keys(&s), ["sticky"]);
+        assert_eq!(s.next_due(t + ms(9400)), None);
+    }
+
+    #[test]
+    fn too_many_waiting() {
+        let t = Instant::now();
+        let mut s = Stack::new(1);
+        let mut gone = Vec::new();
+        for i in 0..(MAX_WAITING + 3) as u64 {
+            gone.extend(s.show("p", banner(&i.to_string(), 0, BannerPriority::Normal, i), t));
+        }
+        assert_eq!(gone.len(), 2);
+        assert_eq!(gone[0], ("p".to_string(), "0".to_string()));
+        for i in 0..(MAX_WAITING + 3) as u64 {
+            s.close("p", &i.to_string(), t);
+        }
+        assert!(s.is_empty());
+    }
+}

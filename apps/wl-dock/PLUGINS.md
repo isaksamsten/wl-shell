@@ -721,6 +721,107 @@ halo-strength = 0.6     # Its peak opacity; 0–1 (0: no glow)
 reduce-motion = false   # Nothing breathes or bounces: the glow and border just light up, bounces are dots
 ```
 
+### Banners
+
+Banners are short-lived cards that rise out of the dock and stack above
+its panel (beside a side dock), without taking the keyboard. A
+notification is one; so is a finished build.
+
+```lua
+dock.banner.show{
+  key = 'n-17',            -- One banner per key; shown again, it is updated in place
+  timeout = 5000,          -- ms; 0: until closed. Hovering pauses it
+  priority = 'normal',     -- 'low', 'normal' or 'critical' (goes first, never times out)
+}
+dock.banner.close('n-17')  -- Without a key: all of the plugin's
+
+function P.banner(key)     -- Its tree, asked for again after dock.redraw()
+  return ui.row{ gap = 8, ui.icon{ name = 'dialog-information' }, ui.text(key) }
+end
+
+function P.on_banner_closed(key, why)   -- 'timeout', 'dismissed' or 'replaced'
+end
+```
+
+- **Where.** Above the dock's panel, the newest nearest it; at most
+  `max` show, the others wait (a `+3` badge says how many) and show as
+  the stack shrinks. Critical ones go first, low ones last. A hidden dock
+  stays hidden: they rise from the screen edge. While an area is open,
+  they move out of its way.
+- **Motion.** A banner slides out of the dock and fades in; the others
+  move up. Closing slides it back into the dock.
+- **Closing.** Hovering a banner shows a `×` at its corner; a click on it
+  or a swipe away from the dock (or along a bottom dock) dismisses it.
+  `on_banner_closed` hears a timeout, a dismissal, or that it was
+  `replaced` (more than 64 waited). Closing it yourself says nothing.
+- Its tree's buttons, sliders and handlers work as in popups; a banner's
+  are its own (two banners can both have a `close` key). A click on the
+  card outside any node does nothing: wrap the tree in a plain
+  `ui.button` for that (a notification's default action).
+- Banners end with the state that showed them. At most 32 per plugin.
+
+```toml
+[banners]
+max = 3                 # Shown at once; 1–10
+width = 360             # px; 160–1200
+output = "focused"      # "focused" (the focused output's dock), "all", or an output pattern
+```
+
+### Areas
+
+An area is the dock's panel grown into a surface that shows a plugin's
+tree: a notification history, a permission prompt. It opens out of a
+bottom dock (the icons shrink into it, as for the launcher) and runs back
+into it when it closes; beside a side dock it grows out of the plugin's
+item as a bubble.
+
+```lua
+local a = dock.area.open{
+  key = 'perm-42',
+  kind = 'prompt',                    -- 'prompt' or 'panel'
+  priority = 'high',                  -- Prompts: 'high' go before 'normal' ones
+  attention = { color = '#e5a50a' },  -- Shown while it waits in the queue (dock.attention{}'s keys)
+}
+a:close()                             -- Or dock.area.close('perm-42')
+
+function P.area(key)   -- Its tree, as popup(); asked for again after dock.redraw()
+end
+function P.on_area_closed(key, why)   -- 'dismissed' or 'replaced'
+end
+```
+
+| Kind     | Opened by                                  | Keyboard                    | Closes                                                 |
+| -------- | ------------------------------------------ | --------------------------- | ------------------------------------------------------ |
+| `prompt` | Something outside (an agent waiting)       | On a click, or `area --focus` | Only by the plugin, or Escape once it has the keyboard |
+| `panel`  | The user (a click, a key binding, a topic) | Its own while open          | A click outside, Escape, or the plugin                 |
+
+- **One at a time.** Prompts queue (high first, then oldest), and the one
+  that shows says `1 of 3`; the waiting ones' attentions stay on. A panel
+  opened while a prompt shows waits behind it; a prompt that comes while
+  a panel shows replaces it (`on_area_closed(key, 'replaced')`; open it
+  again later). The launcher goes first: an area waits while it is open.
+- **It holds the dock.** A hidden dock comes back while the area shows.
+- **Prompts are safe.** They never take the keyboard by themselves, so a
+  stray Enter typed in a terminal does nothing; bind `wl-dock area
+  --focus` to a key to answer from the keyboard. For `arm` ms after it
+  opens, a prompt's buttons are dimmed and take no clicks, so a click
+  meant for the dock doesn't land on Allow.
+- **Answering an ask.** The dock doesn't know which ask a prompt is for:
+  in `on_area_closed`, call `reply.cancel()` (or reply) yourself.
+- An area ends with the state that opened it. At most 16 per plugin.
+
+```toml
+[area]
+max-width = 0.5         # Of the output's width; 0.1–1
+max-height = 0.6        # Of its height
+arm = 400               # ms a prompt's buttons wait; 0–5000
+```
+
+```sh
+wl-dock area --focus     # Give the area the keyboard (Escape then closes it)
+wl-dock area --dismiss   # Close it, as Escape does
+```
+
 ## How a plugin runs
 
 - **One state per placement.** Each `[app.*]` widget and each pinned
@@ -789,6 +890,10 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | `on_app()`      | `dock.app` gained names (see above)                             |                                                                         |
 | `on_message(msg, reply)` | A message on one of its `topics` (see [Messages](#messages)) | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
 | `on_cancel(id)` | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                              |
+| `banner(key)`   | When a banner shows, and after `dock.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet          |
+| `area(key)`     | When an area opens, and after `dock.redraw()`                   | Its tree (see [Areas](#areas))                                          |
+| `on_banner_closed(key, why)` | A banner went by itself                            | `why`: `'timeout'`, `'dismissed'` or `'replaced'`                       |
+| `on_area_closed(key, why)`   | An area went by itself                             | `why`: `'dismissed'` or `'replaced'`                                    |
 
 The plugin table also takes these keys:
 
@@ -943,6 +1048,10 @@ error in `items()`, or in the `emit` call.
 | `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                      |
 | `dock.attention{…}`                | Draw the eye to the plugin: a pulsing panel, a bouncing or badged item, a glow over a hidden dock's edge. See [Attention](#attention)                                |
 | `dock.attention.clear(key)`        | Clear the attention `key`; without one, all of the plugin's                                                                                                         |
+| `dock.banner.show{…}`              | Show (or update) a banner; its tree comes from `banner(key)`. See [Banners](#banners)                                                                               |
+| `dock.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |
+| `dock.area.open{…}`                | Open (or update) an area; returns a handle with `key` and `close()`. See [Areas](#areas)                                                                            |
+| `dock.area.close(key)`             | Close the area `key`; without one, all of the plugin's                                                                                                              |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.
@@ -1107,7 +1216,7 @@ specific color, and a theme change won't need a new tree.
 
 #### Interaction
 
-Interactive nodes only respond in popups.
+Interactive nodes respond in popups, banners and areas.
 
 | Node     | Handler            | Called                                    |
 | -------- | ------------------ | ----------------------------------------- |

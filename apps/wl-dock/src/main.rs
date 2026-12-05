@@ -5,8 +5,12 @@ mod activate;
 mod activateview;
 mod anim;
 mod app;
+mod areas;
+mod areaview;
 mod attention;
 mod autohide;
+mod banners;
+mod bannerview;
 mod config;
 mod dock;
 mod drag;
@@ -33,6 +37,7 @@ mod stack;
 mod strip;
 mod stripview;
 mod trash;
+mod treeview;
 mod view;
 mod websuggest;
 mod widgets;
@@ -60,6 +65,14 @@ fn main() -> ExitCode {
             Cmd::Emit(message) => messages::client(message, false, messages::EMIT_TIMEOUT),
             Cmd::Ask { message, timeout } => {
                 messages::client(message, true, std::time::Duration::from_secs(*timeout))
+            }
+            Cmd::Area { focus, .. } => {
+                let command = match focus {
+                    true => ipc::AreaCommand::Focus,
+                    false => ipc::AreaCommand::Dismiss,
+                };
+                let missing = "wl-dock isn't running (start it with the compositor)";
+                wl_shell_daemon::client_to(&DockRequest::Area(command), missing)
             }
             cmd => pins_command(cmd),
         };
@@ -94,7 +107,7 @@ fn pins_command(cmd: &Cmd) -> ExitCode {
             print!("{list}");
             None
         }),
-        Cmd::Emit(_) | Cmd::Ask { .. } => Ok(None),
+        Cmd::Emit(_) | Cmd::Ask { .. } | Cmd::Area { .. } => Ok(None),
     };
     match result {
         Ok(note) => {

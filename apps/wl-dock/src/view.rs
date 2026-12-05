@@ -372,6 +372,17 @@ impl Style {
         self.layout.position != other.layout.position || self.layer != other.layer
     }
 
+    /// The panel's color, corner radius and shadow, for what grows out
+    /// of it.
+    pub fn panel_look(&self) -> (u32, u32, Option<shadow::Settings>) {
+        (self.panel_color, self.panel_radius, self.shadow)
+    }
+
+    /// The springs' response, ms.
+    pub fn response(&self) -> f64 {
+        self.response
+    }
+
     fn icon(&self) -> f64 {
         self.layout.icon_size as f64
     }
@@ -593,25 +604,53 @@ impl Laid {
     }
 }
 
-/// The dock while the launcher is open on its output.
-struct Launcher {
-    /// 0 (the dock) to 1 (the launcher's bar): the icons shrink and fade
-    /// into the bar's center. The launcher draws the panel meanwhile.
+/// The dock while the launcher or an area has its panel.
+struct Takeover {
+    /// 0 (the dock) to 1 (the launcher's bar, the area): the icons shrink
+    /// and fade into its center. The launcher or the area draws the panel
+    /// meanwhile.
     morph: Spring,
     /// The app the launcher opened: its icon flies here, so the slot
     /// shows none until the launcher is gone.
     landing: Option<String>,
 }
 
-/// What the launcher takes over from the dock, on the dock's surface.
+/// What the launcher or an area takes over from the dock, on the dock's
+/// surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Handover {
     /// The panel as it is now.
     pub panel: Rect,
+    /// The panel at rest (shown, nothing magnified).
+    pub rest: Rect,
     /// The resting panel's length.
     pub rest_length: f64,
     /// The surface's height.
     pub height: f64,
+}
+
+/// Where a dock is, for what rises out of it, on its own surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockPlace {
+    pub position: Position,
+    /// The panel at rest (shown, nothing magnified).
+    pub panel: Rect,
+    /// The dock surface's size.
+    pub size: (f64, f64),
+    /// Shown (or coming back); else it is hidden past its edge.
+    pub shown: bool,
+}
+
+impl DockPlace {
+    /// `r` on the dock's surface, on a surface covering its whole output
+    /// `output` big: the dock's surface lies along its edge.
+    pub fn on_output(self, r: Rect, output: (f64, f64)) -> Rect {
+        match self.position {
+            Position::Bottom => Rect::new(r.x, r.y + output.1 - self.size.1, r.w, r.h),
+            Position::Left => r,
+            Position::Right => Rect::new(r.x + output.0 - self.size.0, r.y, r.w, r.h),
+        }
+    }
 }
 
 pub struct DockView {
@@ -761,7 +800,7 @@ pub struct DockView {
     /// The open menu is a folder's popup.
     popup: bool,
     /// The launcher is open on this dock's output.
-    launcher: Option<Launcher>,
+    takeover: Option<Takeover>,
     /// Keyboard activation is on, from this dock: the badges show.
     keys: bool,
     /// The badges' fade, 0 to 1.
@@ -916,7 +955,7 @@ impl DockView {
             grow_key: None,
             incoming: None,
             popup: false,
-            launcher: None,
+            takeover: None,
             keys: false,
             badge_alpha: Spring::new(0.0, LABEL_RESPONSE),
             lit: Vec::new(),
@@ -1865,7 +1904,7 @@ impl DockView {
 
     /// Magnify the item `key` as if the pointer were on it.
     pub fn point_at(&mut self, core: &Core<WlDock>, key: &str) {
-        if !self.configured || self.drag.is_some() || self.launcher.is_some() {
+        if !self.configured || self.drag.is_some() || self.takeover.is_some() {
             return;
         }
         let Some(center) = self.resting_center(key) else {
@@ -1940,7 +1979,7 @@ impl DockView {
         // dock back, after the delay.
         self.sync_autohide();
         // The launcher covers the output; nothing magnifies meanwhile.
-        if !self.showing() || self.launcher.is_some() {
+        if !self.showing() || self.takeover.is_some() {
             return;
         }
         if self.drag.is_some() {
@@ -1962,7 +2001,7 @@ impl DockView {
     /// The icon at a button event's position. The row can move during a
     /// zoom transfer even when no motion event updates the hovered item.
     pub fn click_item(&self, x: f64, y: f64) -> Option<&Item> {
-        if !self.configured || !self.showing() || self.launcher.is_some() {
+        if !self.configured || !self.showing() || self.takeover.is_some() {
             return None;
         }
         let (u, _) = self.frame().dock_point(x, y);
@@ -2634,7 +2673,7 @@ impl DockView {
             || self.menu_open()
             || self.widget_open()
             || self.drag.is_some()
-            || self.launcher.is_some()
+            || self.takeover.is_some()
             || self.drag_out_held
             || self.keys
             || self.attention_held();
@@ -2781,7 +2820,7 @@ impl DockView {
     /// passed (unless its popup opens on hover, or one is open), or
     /// while dragging, what a drop does.
     fn wanted_label(&self) -> Option<LabelKey> {
-        if self.launcher.is_some() {
+        if self.takeover.is_some() {
             return None;
         }
         if let Some(drag) = &self.drag {
@@ -2880,7 +2919,7 @@ impl DockView {
             || self.gaps.iter().any(|g| !g.presence.settled())
             || self.fly.is_some()
             || !self.grow.settled()
-            || (self.launcher.as_ref()).is_some_and(|l| !l.morph.settled())
+            || (self.takeover.as_ref()).is_some_and(|l| !l.morph.settled())
             || !self.badge_alpha.settled()
     }
 
@@ -2902,7 +2941,7 @@ impl DockView {
         moving |= row::advance(&mut self.slots, dt);
         moving |= self.grow.advance(dt);
         moving |= self.badge_alpha.advance(dt);
-        if let Some(l) = &mut self.launcher {
+        if let Some(l) = &mut self.takeover {
             moving |= l.morph.advance(dt);
         }
         for g in &mut self.gaps {
@@ -2998,7 +3037,7 @@ impl DockView {
         // The panel; the launcher draws it while it is open.
         let (panel, panel_u, length) = self.panel_at(row, slide);
         let mid = panel_u + length / 2.0;
-        let panel_alpha = match self.launcher {
+        let panel_alpha = match self.takeover {
             Some(_) => 0.0,
             None => self.gate(present.min(1.0)) * seen,
         };
@@ -3027,7 +3066,7 @@ impl DockView {
                 panel,
                 panel_alpha,
                 strip: frame.rect(rest_u, 0.0, rest_length, reach),
-                halo_alpha: match self.launcher {
+                halo_alpha: match self.takeover {
                     Some(_) => 0.0,
                     None => hidden * present.min(1.0),
                 },
@@ -3035,8 +3074,8 @@ impl DockView {
         });
         self.light_at = light_at;
         // Into the launcher's bar: the icons shrink into its center.
-        let morph = (self.launcher.as_ref()).map_or(0.0, |l| l.morph.value.clamp(0.0, 1.0));
-        let landing_app = (self.launcher.as_ref()).and_then(|l| l.landing.clone());
+        let morph = (self.takeover.as_ref()).map_or(0.0, |l| l.morph.value.clamp(0.0, 1.0));
+        let landing_app = (self.takeover.as_ref()).and_then(|l| l.landing.clone());
         let into = |u: f64| lerp(u, mid, morph);
 
         // Icons rise from the panel's inner edge; indicators sit between
@@ -3263,7 +3302,7 @@ impl DockView {
         // is open.
         let mut input = Vec::new();
         let autohide = self.style.autohide;
-        let present = if self.launcher.is_some() && !self.drag_out_held {
+        let present = if self.takeover.is_some() && !self.drag_out_held {
             0.0
         } else {
             present
@@ -3315,36 +3354,38 @@ impl DockView {
         (panel, panel_u, length)
     }
 
-    // -- the launcher --------------------------------------------------------
+    // -- the launcher and areas: taking over the panel ------------------------
 
-    /// Whether the launcher can open on this dock: it is at the bottom and
-    /// on screen.
+    /// Whether the launcher (or an area's morph) can open on this dock:
+    /// it is at the bottom and on screen.
     pub fn takes_launcher(&self) -> bool {
         self.style.layout.position == Position::Bottom && self.configured && self.height > 0
     }
 
-    /// What the launcher takes over: where the panel is now, and how long
-    /// it is at rest.
+    /// What the launcher or an area takes over: where the panel is now,
+    /// where and how long it is at rest.
     pub fn handover(&self) -> Handover {
         let laid = self.lay(self.pointer.value, self.hover.value.clamp(0.0, 1.0), false);
         let slide = autohide::slide(self.shown.value, self.style.reach());
         let (panel, ..) = self.panel_at(&laid.row, slide);
         let rest = self.lay(self.pointer.target, 0.0, true);
-        let (_, _, rest_length) = self.panel_at(&rest.row, 0.0);
+        let (rest, _, rest_length) = self.panel_at(&rest.row, 0.0);
         Handover {
             panel,
+            rest,
             rest_length,
             height: self.height as f64,
         }
     }
 
-    /// The launcher opened over this dock (its first frame is drawn): the
-    /// panel is the launcher's now, and the icons shrink into it. Nothing
-    /// magnifies, no label shows, and a hidden dock comes back.
-    pub fn begin_launcher(&mut self, core: &Core<WlDock>) {
+    /// The launcher or an area opened over this dock (its first frame is
+    /// drawn): the panel is theirs now, and the icons shrink into it.
+    /// Nothing magnifies, no label shows, and a hidden dock comes back
+    /// (and stays while it is taken over).
+    pub fn begin_takeover(&mut self, core: &Core<WlDock>) {
         let mut morph = Spring::new(0.0, self.style.response);
         morph.retarget(1.0);
-        self.launcher = Some(Launcher {
+        self.takeover = Some(Takeover {
             morph,
             landing: None,
         });
@@ -3357,23 +3398,50 @@ impl DockView {
         self.render();
     }
 
-    /// The launcher is closing: the icons come back, and if it opened an
-    /// app, that app's icon is the one flying in.
-    pub fn end_launcher(&mut self, landing: Option<String>) {
-        if let Some(l) = &mut self.launcher {
+    /// The launcher or the area is closing: the icons come back, and if
+    /// the launcher opened an app, that app's icon is the one flying in.
+    pub fn end_takeover(&mut self, landing: Option<String>) {
+        if let Some(l) = &mut self.takeover {
             l.morph.retarget(0.0);
             l.landing = landing;
         }
         self.kick();
     }
 
-    /// The launcher is gone: the dock has its panel back.
-    pub fn launcher_gone(&mut self) {
-        if self.launcher.take().is_some() {
+    /// The launcher or the area is gone: the dock has its panel back.
+    pub fn takeover_gone(&mut self) {
+        if self.takeover.take().is_some() {
             self.sync_autohide();
             self.update_label();
             self.render();
         }
+    }
+
+    /// Whether the launcher or an area has the panel.
+    pub fn taken_over(&self) -> bool {
+        self.takeover.is_some()
+    }
+
+    /// Where the dock is, for what rises out of it (banners, a side
+    /// dock's areas); None until it is configured.
+    pub fn anchor(&self) -> Option<DockPlace> {
+        if !self.configured || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let rest = self.lay(self.pointer.target, 0.0, true);
+        let (panel, ..) = self.panel_at(&rest.row, 0.0);
+        Some(DockPlace {
+            position: self.style.layout.position,
+            panel,
+            size: (self.width as f64, self.height as f64),
+            shown: self.showing() || self.takeover.is_some(),
+        })
+    }
+
+    /// The icon of the item `key` at rest, on the dock's surface.
+    pub fn item_rect(&self, key: &str) -> Option<Rect> {
+        let (r, _) = self.icon_place(key)?;
+        Some(Rect::new(r.x as f64, r.y as f64, r.w as f64, r.h as f64))
     }
 
     /// Keep the dock visible and let it take drops during the handoff.

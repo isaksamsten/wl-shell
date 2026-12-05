@@ -78,6 +78,17 @@ pub enum Cmd {
         )]
         timeout: u64,
     },
+    /// Act on the area a plugin opened out of the dock (a prompt or a
+    /// panel); bind `--focus` to a key to answer prompts from the
+    /// keyboard
+    Area {
+        /// Give it the keyboard: its shortcuts work, and Escape closes it
+        #[arg(long, required_unless_present = "dismiss", conflicts_with = "dismiss")]
+        focus: bool,
+        /// Close it, as Escape does
+        #[arg(long)]
+        dismiss: bool,
+    },
 }
 
 /// What `emit` and `ask` send.
@@ -238,5 +249,26 @@ mod tests {
         assert!(cmd(&["emit"]).is_err());
         assert!(cmd(&["emit", "--topic", "a b"]).is_err());
         assert!(cmd(&["emit", "--topic", "t", "--timeout", "5"]).is_err());
+    }
+
+    #[test]
+    fn area_command() {
+        let cmd = |args: &[&str]| parse(args).map(|o| o.command.unwrap());
+        assert_eq!(
+            cmd(&["area", "--focus"]).unwrap(),
+            Cmd::Area {
+                focus: true,
+                dismiss: false
+            }
+        );
+        assert_eq!(
+            cmd(&["area", "--dismiss"]).unwrap(),
+            Cmd::Area {
+                focus: false,
+                dismiss: true
+            }
+        );
+        assert!(cmd(&["area"]).is_err());
+        assert!(cmd(&["area", "--focus", "--dismiss"]).is_err());
     }
 }

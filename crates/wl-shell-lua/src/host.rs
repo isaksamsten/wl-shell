@@ -18,6 +18,8 @@
 //! | `tz.find`, `tz.system`, `tz.time`, `tz.date`, `tz.vtimezone` | Time zones: `os.time` and `os.date` in any zone (`tz.rs`). |
 //! | `emit(topic, payload)`, `ask(topic, payload, fn)` | Messages to the plugins that take `topic` (`messages.rs`). |
 //! | `attention{…}`, `attention.clear(key)` | Draws the user's eye to the plugin, or stops (`attention.rs`). |
+//! | `banner.show{…}`, `banner.close(key)` | Shows a banner (its tree from `banner(key)`), or closes it (`views.rs`). |
+//! | `area.open{…}`, `area.close(key)` | Opens an area (its tree from `area(key)`), or closes it (`views.rs`). |
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
 //!
 //! `argv` is a list of strings, or one string run with `sh -c`.
@@ -190,6 +192,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     crate::tz::install(lua, &ns)?;
     crate::messages::install(lua, &ns)?;
     crate::attention::install(lua, &ns)?;
+    crate::views::install(lua, &ns)?;
     crate::ui::install(lua, &ns)?;
     g.set(namespace, ns)?;
     Ok(())

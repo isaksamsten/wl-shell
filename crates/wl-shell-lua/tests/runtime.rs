@@ -391,6 +391,128 @@ fn attentions_are_set_and_cleared() {
     assert!(cleared.contains(&"agent".to_string()));
 }
 
+/// Banners and areas: shown and opened from hooks, their trees asked for
+/// by key with their own handlers, closed by the plugin or by the host
+/// (which the plugin hears), and closed when the state goes.
+#[test]
+fn banners_and_areas() {
+    use wl_shell_lua::channel::PopupEvent;
+    use wl_shell_lua::{AreaKind, BannerPriority, View};
+    let (rt, recv) = runtime();
+    let source = "local log = {}
+        local area
+        return {
+          label = function() return table.concat(log, ',') end,
+          on_click = function(what)
+            if what == 'left' then
+              dock.banner.show{ key = 'n-1', timeout = 0, priority = 'critical' }
+              dock.banner.show{ key = 'n-2' }
+              area = dock.area.open{ key = 'perm', kind = 'prompt', priority = 'high',
+                                     attention = { color = '#e5a50a' } }
+            elseif what == 'middle' then
+              area:close()
+              dock.banner.close('n-2')
+            end
+          end,
+          banner = function(key)
+            return dock.ui.button{ key = 'x', label = key,
+                                   on_click = function() log[#log + 1] = 'click ' .. key end }
+          end,
+          area = function(key) return dock.ui.text(key) end,
+          on_banner_closed = function(key, why) log[#log + 1] = key .. ' ' .. why end,
+        }";
+    rt.configure(vec![code("v", source)]);
+    loaded(&recv, "v");
+    let request = |kind| {
+        let ticket = rt.request("v", kind, WAIT).unwrap();
+        let mut events = Vec::new();
+        let reply = next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result.unwrap()),
+            e => {
+                events.push(e);
+                None
+            }
+        });
+        (reply, events)
+    };
+    let (_, events) = request(RequestKind::Click("left".into()));
+    let banners: Vec<_> = (events.iter())
+        .filter_map(|e| match e {
+            Event::Banner { key, banner, .. } => Some((key.clone(), banner.clone().unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(banners.len(), 2);
+    assert_eq!(
+        (banners[0].1.timeout, banners[0].1.priority),
+        (None, BannerPriority::Critical)
+    );
+    assert_eq!(banners[1].1.timeout, Some(Duration::from_secs(5)));
+    let area = (events.iter())
+        .find_map(|e| match e {
+            Event::Area { area, .. } => area.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((area.kind, area.high), (AreaKind::Prompt, true));
+    assert!(area.attention.is_some());
+    // Their trees, by key, with their own handlers.
+    let tree = |view| match request(RequestKind::Tree(view)).0 {
+        Reply::Popup(tree) => tree,
+        r => panic!("{r:?}"),
+    };
+    assert!(tree(View::Banner("n-1".into())).is_some());
+    assert!(tree(View::Banner("n-2".into())).is_some());
+    assert!(tree(View::Area("perm".into())).is_some());
+    assert!(tree(View::Banner("never".into())).is_none());
+    let click = |key: &str| {
+        request(RequestKind::ViewInteraction {
+            view: View::Banner(key.into()),
+            key: "x".into(),
+            event: PopupEvent::Click,
+        })
+    };
+    click("n-1");
+    click("n-2");
+    // The host closes one: the plugin hears it, once.
+    let closed = |key: &str, why: &str| {
+        request(RequestKind::Closed {
+            view: View::Banner(key.into()),
+            why: why.into(),
+        })
+    };
+    closed("n-2", "timeout");
+    closed("n-2", "timeout");
+    assert_eq!(
+        label(&rt, &recv, "v").unwrap().as_deref(),
+        Some("click n-1,click n-2,n-2 timeout")
+    );
+    assert!(tree(View::Banner("n-2".into())).is_none());
+    // The plugin closes its area; closing a closed banner says nothing.
+    let (_, events) = request(RequestKind::Click("middle".into()));
+    let gone: Vec<_> = (events.iter())
+        .filter_map(|e| match e {
+            Event::Area {
+                key, area: None, ..
+            } => Some(format!("area {key}")),
+            Event::Banner {
+                key, banner: None, ..
+            } => Some(format!("banner {key}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gone, ["area perm"]);
+    // Restarted: what is left of it closes.
+    rt.configure(vec![code("v", &format!("{source} -- again"))]);
+    let key = next(&recv, |e| match e {
+        Event::Banner {
+            key, banner: None, ..
+        } => Some(key),
+        _ => None,
+    });
+    assert_eq!(key, "n-1");
+}
+
 #[test]
 fn an_endless_loop_hits_the_budget_and_restarts() {
     let (rt, recv) = runtime();

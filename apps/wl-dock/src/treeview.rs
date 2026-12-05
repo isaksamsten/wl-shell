@@ -1,0 +1,848 @@
+//! A plugin's tree on screen: painting it, its live layers and animated
+//! canvases, and its interaction state. The widget popup (widgetview.rs),
+//! banners (bannerview.rs) and areas (areaview.rs) all show their trees
+//! with one.
+//!
+//! The tree is painted by the worker `apart`: without its live and
+//! animated nodes, which are shown on subsurfaces of their own at their
+//! rects. Live sliders and progress bars (`live = {rate, at}`),
+//! indeterminate ones and values easing in (`transition`) are painted
+//! alone again and again as they move (as often as that moves them a
+//! pixel, at most 30 times a second), so a playing track's seek bar
+//! advances without repainting the tree. Animated canvases (`frames`)
+//! are painted once into a frame sheet and played from it (anim.rs), at
+//! most 60 frames a second. One timer paces them all, set again once the
+//! compositor shows the last frame. Live nodes inside a scroll area are
+//! painted with the tree instead, as they are at the time.
+//!
+//! Interaction state (hover, pressed, slider drags, scroll offsets) is
+//! kept here and painted without asking the plugin; what it changes is
+//! repainted: only the live layers if nothing else is touched.
+//!
+//! The subsurfaces go on a parent the owner gives (`attach`), and are
+//! placed where it says (`present`); the owner commits the parent, then
+//! lets the replaced buffers go (`flush`).
+//!
+//! Disarmed (`set_armed(false)`, a prompt's buttons right after it
+//! opens), its buttons are painted disabled and take no clicks.
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
+use smithay_client_toolkit::seat::pointer::PointerEventKind;
+use wayland_client::QueueHandle;
+use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
+
+use wl_shell_core::Shell;
+use wl_shell_core::globals::Globals;
+use wl_shell_log::warn;
+use wl_shell_lua::channel::PopupEvent;
+use wl_shell_render::ui::{self, Kind};
+use wl_shell_render::worker::Assets;
+use wl_shell_ui::cache;
+use wl_shell_ui::{Rect, Sub};
+
+use crate::anim::{self, Pacer, Sheets};
+use crate::app::WlDock;
+
+type Qh = QueueHandle<Shell<WlDock>>;
+
+/// A dragged slider's `on_change` at most this often.
+const CHANGE_EVERY: Duration = Duration::from_millis(33);
+/// A live layer is repainted at most and at least this often, seconds.
+const LIVE_FASTEST: f64 = 1.0 / 30.0;
+const LIVE_SLOWEST: f64 = 1.0;
+/// Scrolling by a wheel's click, logical pixels.
+const WHEEL_STEP: f32 = 32.0;
+const BTN_LEFT: u32 = 0x110;
+
+/// Tags of tree requests, unique in the process.
+pub fn next_tag() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 52);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The painted tree.
+struct Painted {
+    request: ui::Request,
+    hits: Vec<ui::Hit>,
+    live: Vec<ui::LivePart>,
+    /// Logical size, whole pixels.
+    size: (f64, f64),
+    buffer: WlBuffer,
+}
+
+/// A live node on its own subsurface.
+struct LiveLayer {
+    sub: Sub,
+    part: ui::LivePart,
+    /// The paint in flight.
+    wanted: Option<u64>,
+    /// Another paint is due once it's in.
+    again: bool,
+    buffer: Option<WlBuffer>,
+}
+
+impl LiveLayer {
+    fn key(&self) -> Option<&str> {
+        self.part.node.key.as_deref()
+    }
+
+    fn interval(&self, scale: i32) -> Option<f64> {
+        interval(&self.part, scale)
+    }
+}
+
+/// How long a live `part`'s value takes to move a pixel at `scale`, kept
+/// between `LIVE_FASTEST` and `LIVE_SLOWEST`; None if it doesn't move.
+fn interval(part: &ui::LivePart, scale: i32) -> Option<f64> {
+    let (lo, hi, live) = match part.node.kind {
+        Kind::Slider { min, max, live, .. } => (min, max, live?),
+        Kind::Progress { max, live, .. } => (0.0, max, live?),
+        _ => return None,
+    };
+    if live.rate == 0.0 || !live.rate.is_finite() {
+        return None;
+    }
+    let px = (part.rect.w as f64 * scale as f64).max(1.0);
+    let per_px = (hi - lo).abs() / px;
+    Some((per_px / live.rate.abs()).clamp(LIVE_FASTEST, LIVE_SLOWEST))
+}
+
+/// The subsurfaces, once attached to a parent.
+struct Layers {
+    // Field order is drop order.
+    lives: Vec<LiveLayer>,
+    /// Per animated canvas (`TreeView::sheets`).
+    sheet_subs: Vec<Sub>,
+    content: Sub,
+    parent: WlSurface,
+}
+
+/// What to paint a tree with, besides the tree.
+#[derive(Clone)]
+pub struct TreeStyle {
+    pub theme: Arc<ui::Theme>,
+    /// The widget's app, for `ui.app_icon{}`.
+    pub app: Option<String>,
+    /// The image's corners are cut round to this.
+    pub radius: f32,
+    /// The largest it is laid out, logical pixels.
+    pub max: (f32, f32),
+    /// Animations play.
+    pub animations: bool,
+}
+
+pub struct TreeView {
+    layers: Option<Layers>,
+    content: Option<Painted>,
+    /// The tree's paint in flight, and whether another is due after it.
+    wanted: Option<u64>,
+    again: bool,
+    /// Replaced buffers, destroyed once the parent no longer shows them.
+    stale: Vec<WlBuffer>,
+    no_input: Region,
+    g: Rc<Globals>,
+    assets: Rc<Assets>,
+    qh: Qh,
+
+    style: TreeStyle,
+    scale: i32,
+    tree: Arc<ui::Node>,
+    state: ui::State,
+    /// Its buttons take clicks.
+    armed: bool,
+    /// Closing: it paints nothing more and takes no input.
+    frozen: bool,
+    /// When a dragged slider last told the plugin.
+    last_change: Option<Instant>,
+    /// The timer for what moves.
+    pacer: Pacer,
+    /// Plays the animated nodes.
+    player: ui::Player,
+    /// The animated canvases, and their frame sheets.
+    sheets: Sheets<WlBuffer>,
+}
+
+impl TreeView {
+    /// A view of `tree`, painted at once; it shows once it is attached
+    /// and presented.
+    pub fn new(
+        g: Rc<Globals>,
+        assets: Rc<Assets>,
+        qh: &Qh,
+        tree: Arc<ui::Node>,
+        style: TreeStyle,
+        scale: i32,
+    ) -> Result<Self, String> {
+        let no_input = Region::new(&g.compositor).map_err(|e| e.to_string())?;
+        let mut t = Self {
+            layers: None,
+            content: None,
+            wanted: None,
+            again: false,
+            stale: Vec::new(),
+            no_input,
+            g,
+            assets,
+            qh: qh.clone(),
+            player: ui::Player::new(style.animations),
+            style,
+            scale: scale.max(1),
+            tree,
+            state: ui::State::default(),
+            armed: true,
+            frozen: false,
+            last_change: None,
+            pacer: Pacer::default(),
+            sheets: Sheets::default(),
+        };
+        t.paint();
+        Ok(t)
+    }
+
+    /// Its logical size, once painted.
+    pub fn size(&self) -> Option<(f64, f64)> {
+        self.content.as_ref().map(|c| c.size)
+    }
+
+    /// The plugin drew a new tree.
+    pub fn set_tree(&mut self, tree: Arc<ui::Node>) {
+        if self.tree != tree {
+            self.tree = tree;
+            self.paint();
+        }
+    }
+
+    /// The remote image `src` arrived: paint again if the tree shows it.
+    pub fn image_arrived(&mut self, src: &str) {
+        if self.tree.shows_image(src) {
+            self.paint();
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: i32) {
+        let scale = scale.max(1);
+        if scale != self.scale {
+            self.scale = scale;
+            self.paint();
+        }
+    }
+
+    /// Lay it out at most `max` big.
+    pub fn set_max(&mut self, max: (f32, f32)) {
+        if max != self.style.max {
+            self.style.max = max;
+            self.paint();
+        }
+    }
+
+    /// Let its buttons take clicks, or not (they are painted disabled).
+    pub fn set_armed(&mut self, armed: bool) {
+        if armed != self.armed {
+            self.armed = armed;
+            self.paint();
+        }
+    }
+
+    /// Closing: no more paints, and no input.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// Put its subsurfaces on `parent` (above what is there), if they
+    /// aren't.
+    pub fn attach(&mut self, parent: &WlSurface) {
+        if self.layers.as_ref().is_some_and(|l| l.parent == *parent) {
+            return;
+        }
+        self.detach();
+        let content = Sub::new(&self.g, parent, &self.no_input, &self.qh);
+        self.layers = Some(Layers {
+            lives: Vec::new(),
+            sheet_subs: Vec::new(),
+            content,
+            parent: parent.clone(),
+        });
+        self.sync_lives();
+    }
+
+    /// Take its subsurfaces off their parent (which is going).
+    pub fn detach(&mut self) {
+        if let Some(mut l) = self.layers.take() {
+            for live in &mut l.lives {
+                self.stale.extend(live.buffer.take());
+            }
+        }
+    }
+
+    // -- the worker ----------------------------------------------------------
+
+    /// The pointer state, at this time.
+    fn state_now(&self) -> ui::State {
+        ui::State {
+            now: anim::now(),
+            ..self.state.clone()
+        }
+    }
+
+    /// The tree as painted: disarmed, without working buttons.
+    fn painted_tree(&self) -> Arc<ui::Node> {
+        match self.armed {
+            true => self.tree.clone(),
+            false => Arc::new(disarm(&self.tree)),
+        }
+    }
+
+    /// Paint the tree with the current state (after the paint in flight).
+    fn paint(&mut self) {
+        if self.frozen {
+            return;
+        }
+        if self.wanted.is_some() {
+            self.again = true;
+            return;
+        }
+        let request = ui::Request {
+            app: self.style.app.clone(),
+            state: self.state_now(),
+            radius: self.style.radius,
+            apart: true,
+            ..ui::Request::new(
+                self.painted_tree(),
+                ui::Bounds::Content {
+                    max_w: self.style.max.0,
+                    max_h: self.style.max.1,
+                },
+                self.scale,
+                self.style.theme.clone(),
+            )
+        };
+        let tag = next_tag();
+        self.assets.ui(tag, request);
+        self.wanted = Some(tag);
+    }
+
+    /// Paint live layer `i` with the current state (after its paint in
+    /// flight).
+    fn paint_live(&mut self, i: usize) {
+        let mut state = self.state_now();
+        let (Some(layers), Some(c)) = (&mut self.layers, &self.content) else {
+            return;
+        };
+        let Some(l) = layers.lives.get_mut(i) else {
+            return;
+        };
+        if l.wanted.is_some() {
+            l.again = true;
+            return;
+        }
+        // Where an easing value or a sweeping bar is now.
+        state.values = self.player.values([&l.part.node], state.now);
+        let request = ui::Request {
+            state,
+            ..c.request.part(&l.part)
+        };
+        let tag = next_tag();
+        self.assets.ui(tag, request);
+        l.wanted = Some(tag);
+    }
+
+    /// A painted tree or live layer arrived: None if it isn't this
+    /// view's, Some(true) if it is the whole tree (whose size may have
+    /// changed), Some(false) for a live layer.
+    pub fn ui_ready(&mut self, tag: u64, request: &ui::Request, r: &ui::Rendered) -> Option<bool> {
+        if self.wanted == Some(tag) {
+            self.wanted = None;
+            self.content_ready(request, r);
+            if std::mem::take(&mut self.again) {
+                self.paint();
+            }
+            return Some(true);
+        }
+        let layers = self.layers.as_mut()?;
+        let i = layers.lives.iter().position(|l| l.wanted == Some(tag))?;
+        let l = &mut layers.lives[i];
+        l.wanted = None;
+        match cache::shm_buffer(&self.g, &r.image, &self.qh) {
+            Ok(buffer) => {
+                if let Some(old) = l.buffer.replace(buffer) {
+                    self.stale.push(old);
+                }
+            }
+            Err(e) => warn!("tree buffer: {e}"),
+        }
+        if std::mem::take(&mut l.again) {
+            self.paint_live(i);
+        }
+        Some(false)
+    }
+
+    fn content_ready(&mut self, request: &ui::Request, r: &ui::Rendered) {
+        let buffer = match cache::shm_buffer(&self.g, &r.image, &self.qh) {
+            Ok(buffer) => buffer,
+            Err(e) => return warn!("tree buffer: {e}"),
+        };
+        let painted = Painted {
+            request: request.clone(),
+            hits: r.hits.clone(),
+            live: r.live.clone(),
+            size: (
+                r.width.ceil().max(1.0) as f64,
+                r.height.ceil().max(1.0) as f64,
+            ),
+            buffer,
+        };
+        if let Some(old) = self.content.replace(painted) {
+            self.stale.push(old.buffer);
+        }
+        // Keep what revealing scrolled to, unless the wheel moved the area
+        // since; and which nodes asked, so they scroll only once.
+        for (key, offset) in &r.scroll {
+            let at = |s: &ui::State| s.scroll.iter().position(|(k, _)| k == key);
+            let sent = at(&request.state).map(|i| request.state.scroll[i].1);
+            match at(&self.state) {
+                Some(i) if Some(self.state.scroll[i].1) == sent => self.state.scroll[i].1 = *offset,
+                Some(_) => {}
+                None => self.state.scroll.push((key.clone(), *offset)),
+            }
+        }
+        self.state.revealed = r.revealed.clone();
+        if !self.frozen {
+            self.sync_lives();
+        }
+    }
+
+    /// Give each live part of the tree a layer, and paint them all; and
+    /// each animated canvas one, playing its frame sheet.
+    fn sync_lives(&mut self) {
+        let (canvases, parts): (Vec<ui::LivePart>, Vec<ui::LivePart>) =
+            (self.content.as_ref().map_or(Vec::new(), |c| c.live.clone()))
+                .into_iter()
+                .partition(|p| matches!(p.node.kind, Kind::Canvas { anim: Some(_), .. }));
+        let Some(layers) = &mut self.layers else {
+            return;
+        };
+        let now = anim::now();
+        (self.player).sync(parts.iter().chain(&canvases).map(|p| &p.node), now);
+        // Layers go on top, in tree order.
+        while layers.lives.len() > parts.len() {
+            if let Some(mut l) = layers.lives.pop() {
+                l.sub.hide();
+                self.stale.extend(l.buffer.take());
+            }
+        }
+        for (i, part) in parts.into_iter().enumerate() {
+            match layers.lives.get_mut(i) {
+                Some(l) => l.part = part,
+                None => {
+                    let sub = Sub::new(&self.g, &layers.parent, &self.no_input, &self.qh);
+                    layers.lives.push(LiveLayer {
+                        sub,
+                        part,
+                        wanted: None,
+                        again: false,
+                        buffer: None,
+                    });
+                }
+            }
+        }
+        // The canvases' sheets: painted only if they paint differently.
+        if let Some(c) = &self.content {
+            let (paint, stale) = self.sheets.sync(canvases, &c.request);
+            self.stale.extend(stale);
+            for (i, request) in paint {
+                let tag = next_tag();
+                self.assets.sheet(tag, request);
+                self.sheets.asked(i, tag);
+            }
+        }
+        while layers.sheet_subs.len() > self.sheets.layers.len() {
+            if let Some(mut sub) = layers.sheet_subs.pop() {
+                sub.hide();
+            }
+        }
+        while layers.sheet_subs.len() < self.sheets.layers.len() {
+            let sub = Sub::new(&self.g, &layers.parent, &self.no_input, &self.qh);
+            layers.sheet_subs.push(sub);
+        }
+        for i in 0..layers.lives.len() {
+            self.paint_live(i);
+        }
+    }
+
+    /// A frame sheet arrived; true if it is this view's.
+    pub fn sheet_ready(&mut self, tag: u64, sheet: &ui::Sheet) -> bool {
+        if !self.sheets.wants(tag) {
+            return false;
+        }
+        let buffers = (sheet.images.iter())
+            .filter_map(|image| match cache::shm_buffer(&self.g, image, &self.qh) {
+                Ok(buffer) => Some(buffer),
+                Err(e) => {
+                    warn!("tree frame buffer: {e}");
+                    None
+                }
+            })
+            .collect();
+        let old = self.sheets.arrived(tag, buffers, sheet.step);
+        self.stale.extend(old);
+        true
+    }
+
+    /// How soon live layer `l` moves, if it does.
+    fn live_due(&self, l: &LiveLayer, now: f64) -> Option<f64> {
+        let dragged = (self.state.sliders.iter()).any(|(k, _)| Some(k.as_str()) == l.key());
+        if dragged {
+            return None;
+        }
+        let live = l.interval(self.scale);
+        let anim = self.player.due(&l.part.node, now, LIVE_FASTEST);
+        live.into_iter().chain(anim).reduce(f64::min)
+    }
+
+    /// Whether anything on it moves.
+    fn moves(&self, now: f64) -> bool {
+        let lives = (self.layers.iter()).flat_map(|l| &l.lives);
+        (lives.into_iter()).any(|l| self.live_due(l, now).is_some())
+            || self
+                .sheets
+                .due(&self.player, now, anim::POPUP_FPS)
+                .is_some()
+    }
+
+    /// If the live layers or animated canvases move and none is being
+    /// painted, when they are due again. Once per tick, and only once the
+    /// last one is on screen.
+    pub fn tick_due(&mut self) -> Option<Duration> {
+        if self.frozen {
+            return None;
+        }
+        let layers = self.layers.as_ref()?;
+        if layers.lives.iter().any(|l| l.wanted.is_some()) {
+            return None;
+        }
+        let now = anim::now();
+        let lives = layers.lives.iter().filter_map(|l| self.live_due(l, now));
+        let sheets = self.sheets.due(&self.player, now, anim::POPUP_FPS);
+        let due = lives.chain(sheets).reduce(f64::min);
+        self.pacer.arm(due)
+    }
+
+    /// The timer: paint the moving live layers at this time (the owner
+    /// presents the canvases' frames for it).
+    pub fn tick(&mut self) {
+        self.pacer.fired();
+        let now = anim::now();
+        let n = self.layers.as_ref().map_or(0, |l| l.lives.len());
+        for i in 0..n {
+            let moves = (self.layers.as_ref())
+                .and_then(|l| l.lives.get(i))
+                .is_some_and(|l| self.live_due(l, now).is_some());
+            if moves {
+                self.paint_live(i);
+            }
+        }
+    }
+
+    /// The parent's frame callback: what it drew is on screen.
+    pub fn frame_done(&mut self) {
+        self.pacer.shown();
+    }
+
+    // -- input ---------------------------------------------------------------
+
+    /// Whether (`x`, `y`) in the tree is on something it tracks.
+    pub fn hits(&self, x: f32, y: f32) -> bool {
+        (self.content.as_ref()).is_some_and(|c| c.hits.iter().any(|h| h.rect.contains(x, y)))
+    }
+
+    /// A pointer event at (`x`, `y`) in the tree. Repaints what it
+    /// changes; returns what to tell the plugin: a node's key and what
+    /// happened to it.
+    pub fn pointer(
+        &mut self,
+        kind: &PointerEventKind,
+        x: f32,
+        y: f32,
+    ) -> Option<(String, PopupEvent)> {
+        if self.frozen {
+            return None;
+        }
+        let before = self.state.clone();
+        let action = self.input(kind, x, y);
+        if before != self.state {
+            self.repaint(&before);
+        }
+        action
+    }
+
+    fn input(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> Option<(String, PopupEvent)> {
+        let c = self.content.as_ref()?;
+        let hit = c.hits.iter().rev().find(|h| h.rect.contains(x, y));
+        let state = &mut self.state;
+        state.hovered = hit.filter(|h| h.enabled).map(|h| h.key.clone());
+        match kind {
+            PointerEventKind::Leave { .. } => {
+                state.hovered = None;
+                return None;
+            }
+            PointerEventKind::Axis { vertical, .. } => {
+                let area =
+                    (c.hits.iter().rev()).find(|h| h.kind == "scroll" && h.rect.contains(x, y));
+                if let Some(h) = area {
+                    let i = (state.scroll.iter())
+                        .position(|(k, _)| k == &h.key)
+                        .unwrap_or_else(|| {
+                            state.scroll.push((h.key.clone(), 0.0));
+                            state.scroll.len() - 1
+                        });
+                    let dy = if vertical.absolute != 0.0 {
+                        vertical.absolute as f32
+                    } else {
+                        vertical.discrete as f32 * WHEEL_STEP
+                    };
+                    let max = (h.content - h.rect.h).max(0.0);
+                    state.scroll[i].1 = (state.scroll[i].1 + dy).clamp(0.0, max);
+                }
+                return None;
+            }
+            PointerEventKind::Press {
+                button: BTN_LEFT, ..
+            } => {
+                state.pressed = state.hovered.clone();
+                self.last_change = None;
+            }
+            PointerEventKind::Release {
+                button: BTN_LEFT, ..
+            }
+            | PointerEventKind::Enter { .. }
+            | PointerEventKind::Motion { .. } => {}
+            _ => return None,
+        }
+        let release = matches!(kind, PointerEventKind::Release { .. });
+        let key = match release {
+            true => state.pressed.take(),
+            false => state.pressed.clone(),
+        }?;
+        let h = c.hits.iter().find(|h| h.key == key && h.enabled)?;
+        let nodes = c.request.tree.walk();
+        let n = nodes.into_iter().find(|n| n.key.as_ref() == Some(&key))?;
+        let over = state.hovered.as_ref() == Some(&key);
+        let event = match n.kind {
+            Kind::Slider { min, max, .. } => {
+                let f = ((x - h.rect.x) / h.rect.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                let v = min + (max - min) * f;
+                state.sliders.retain(|(k, _)| *k != key);
+                if release {
+                    PopupEvent::Commit(v)
+                } else {
+                    state.sliders.push((key.clone(), v));
+                    let now = Instant::now();
+                    if self.last_change.is_some_and(|t| now - t < CHANGE_EVERY) {
+                        return None;
+                    }
+                    self.last_change = Some(now);
+                    PopupEvent::Change(v)
+                }
+            }
+            Kind::Toggle { value, .. } if release && over => PopupEvent::Toggle(!value),
+            _ if release && over => PopupEvent::Click,
+            _ => return None,
+        };
+        Some((key, event))
+    }
+
+    /// The state changed from `before`: repaint the tree if that shows
+    /// in it, else only the live layers it touches.
+    fn repaint(&mut self, before: &ui::State) {
+        let after = &self.state;
+        let mut touched: Vec<Option<String>> = Vec::new();
+        if before.hovered != after.hovered {
+            touched.extend([before.hovered.clone(), after.hovered.clone()]);
+        }
+        if before.pressed != after.pressed {
+            touched.extend([before.pressed.clone(), after.pressed.clone()]);
+        }
+        if before.sliders != after.sliders {
+            let keys = before.sliders.iter().chain(&after.sliders);
+            touched.extend(keys.map(|(k, _)| Some(k.clone())));
+        }
+        let lives: Vec<Option<String>> = (self.layers.iter())
+            .flat_map(|l| &l.lives)
+            .map(|l| l.key().map(str::to_owned))
+            .collect();
+        let whole = before.scroll != after.scroll
+            || (touched.iter()).any(|k| k.is_some() && !lives.contains(k));
+        if whole {
+            // The live layers follow once it's in.
+            return self.paint();
+        }
+        for (i, key) in lives.iter().enumerate() {
+            if key.is_some() && touched.contains(key) {
+                self.paint_live(i);
+            }
+        }
+    }
+
+    // -- drawing -------------------------------------------------------------
+
+    /// Show it with its top left corner at `origin` on the parent, every
+    /// rect passed through `xf` (a scale while it opens), with `alpha`.
+    /// While anything moves, asks for the parent's frame callback (the
+    /// next tick waits for it). The owner commits the parent, then calls
+    /// `flush`.
+    pub fn present(&mut self, origin: (f64, f64), xf: &dyn Fn(Rect) -> Rect, alpha: f64) {
+        let (Some(layers), Some(c)) = (&mut self.layers, &self.content) else {
+            return;
+        };
+        let (cx, cy) = origin;
+        let tree = Rect::new(cx, cy, c.size.0, c.size.1);
+        layers.content.present(Some(&c.buffer), xf(tree), alpha);
+        let at = |r: ui::Rect| {
+            Rect::new(
+                (cx + r.x as f64).round(),
+                (cy + r.y as f64).round(),
+                (r.w as f64).round().max(1.0),
+                (r.h as f64).round().max(1.0),
+            )
+        };
+        for l in &mut layers.lives {
+            l.sub.present(l.buffer.as_ref(), xf(at(l.part.rect)), alpha);
+        }
+        // The canvases' frames for now.
+        let now = anim::now();
+        for (i, sub) in layers.sheet_subs.iter_mut().enumerate() {
+            let Some(l) = self.sheets.layers.get(i) else {
+                sub.clear();
+                continue;
+            };
+            let buffer = self.sheets.shown(i, &self.player, now);
+            sub.present(buffer, xf(at(l.part.rect)), alpha);
+        }
+        let parent = layers.parent.clone();
+        if !self.frozen && !self.pacer.waiting() && self.moves(now) {
+            parent.frame(&self.qh, FrameCallbackData(parent.clone()));
+            self.pacer.drew();
+        }
+    }
+
+    /// Hide its subsurfaces (the owner commits the parent).
+    pub fn hide(&mut self) {
+        if let Some(layers) = &mut self.layers {
+            layers.content.clear();
+            for l in &mut layers.lives {
+                l.sub.clear();
+            }
+            for sub in &mut layers.sheet_subs {
+                sub.clear();
+            }
+        }
+    }
+
+    /// The parent was committed: the buffers it no longer shows go.
+    pub fn flush(&mut self) {
+        for buffer in self.stale.drain(..) {
+            buffer.destroy();
+        }
+    }
+}
+
+impl Drop for TreeView {
+    fn drop(&mut self) {
+        // The subsurfaces go first.
+        self.detach();
+        self.stale.extend(self.sheets.drain());
+        if let Some(c) = self.content.take() {
+            c.buffer.destroy();
+        }
+        self.flush();
+    }
+}
+
+/// `n` with its buttons disabled.
+pub fn disarm(n: &ui::Node) -> ui::Node {
+    let mut n = n.clone();
+    fn go(n: &mut ui::Node) {
+        if let Kind::Button { enabled, .. } = &mut n.kind {
+            *enabled = false;
+        }
+        n.children.iter_mut().for_each(go);
+    }
+    go(&mut n);
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seek(w: f32, rate: f64) -> ui::LivePart {
+        ui::LivePart {
+            index: 0,
+            rect: ui::Rect {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h: 10.0,
+            },
+            alpha: 1.0,
+            node: ui::Node::new(Kind::Slider {
+                value: 0.0,
+                min: 0.0,
+                max: 200.0,
+                enabled: true,
+                live: Some(ui::Live { rate, at: 0.0 }),
+                transition: 0.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn live_layers_repaint_as_often_as_they_move_a_pixel() {
+        // A 200 s track over 200 px: once a second, twice at scale 2.
+        assert_eq!(interval(&seek(200.0, 1.0), 1), Some(1.0));
+        assert_eq!(interval(&seek(200.0, 1.0), 2), Some(0.5));
+        // Never faster than 30 times a second, and paused is still.
+        assert_eq!(interval(&seek(200.0, 1000.0), 1), Some(LIVE_FASTEST));
+        assert_eq!(interval(&seek(200.0, 0.0), 1), None);
+        // Not live: not a layer that moves.
+        let mut still = seek(200.0, 1.0);
+        still.node.kind = Kind::Progress {
+            value: 0.0,
+            max: 1.0,
+            live: None,
+            indeterminate: false,
+            transition: 0.0,
+        };
+        assert_eq!(interval(&still, 1), None);
+    }
+
+    #[test]
+    fn disarming_disables_every_button() {
+        let button = || {
+            ui::Node::new(Kind::Button {
+                variant: ui::ButtonVariant::Filled,
+                enabled: true,
+                selected: false,
+                tooltip: None,
+            })
+        };
+        let tree = ui::Node::new(Kind::Col).with_children(vec![
+            button(),
+            ui::Node::new(Kind::Row).with_children(vec![button(), ui::Node::text("x")]),
+        ]);
+        let off = disarm(&tree);
+        let enabled: Vec<bool> = (off.walk().into_iter())
+            .filter_map(|n| match n.kind {
+                Kind::Button { enabled, .. } => Some(enabled),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(enabled, [false, false]);
+        assert_eq!(off.count(), tree.count());
+    }
+}
