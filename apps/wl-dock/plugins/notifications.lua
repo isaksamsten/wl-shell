@@ -1166,9 +1166,18 @@ local function card(n, k, banner)
 		content,
 	})
 	local clickable = has_default(n) or n.desktop ~= nil
+	-- Action buttons give their own hover; a lit card around them flickers
+	-- as the pointer crosses between the two, so the card stays still.
+	local lit = clickable and #buttons == 0
 	if banner then
 		if not clickable then
 			return inner
+		end
+		local function open()
+			clicked(n)
+		end
+		if not lit then
+			return ui.box({ key = "open", padding = 4, width = "100%", on_click = open, inner })
 		end
 		-- The card pads the tree already.
 		return ui.button({
@@ -1177,9 +1186,7 @@ local function card(n, k, banner)
 			padding = 4,
 			width = "100%",
 			justify = "start",
-			on_click = function()
-				clicked(n)
-			end,
+			on_click = open,
 			inner,
 		})
 	end
@@ -1188,7 +1195,7 @@ local function card(n, k, banner)
 		variant = "card",
 		padding = 10,
 		radius = 10,
-		hover = clickable and { background = theme.hover } or nil,
+		hover = lit and { background = theme.hover } or nil,
 		on_click = clickable and function()
 			clicked(n)
 		end or nil,

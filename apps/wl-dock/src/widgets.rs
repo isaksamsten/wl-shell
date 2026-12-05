@@ -107,7 +107,6 @@ pub const BUNDLED: &[(&str, &str)] = &[
         "notifications",
         include_str!("../plugins/notifications.lua"),
     ),
-    ("agent", include_str!("../plugins/agent.lua")),
 ];
 
 /// Modules built into the dock that plugins `require`, by name.
@@ -1343,6 +1342,64 @@ mod tests {
 
     fn parse(s: &str) -> Config {
         <Config as ConfigFile>::parse(s).unwrap()
+    }
+
+    #[test]
+    fn optional_plugins_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        // A plugin can be a single file or have its own folder. In a
+        // folder, only the matching entry point is loaded, not helpers.
+        let mut plugins: Vec<_> = std::fs::read_dir(&root)
+            .unwrap_or_else(|err| panic!("{}: {err}", root.display()))
+            .map(|entry| entry.unwrap().path())
+            .map(|path| {
+                if path.is_dir() {
+                    path.join(path.file_name().unwrap()).with_extension("lua")
+                } else {
+                    path
+                }
+            })
+            .filter(|path| path.extension().is_some_and(|ext| ext == "lua") && path.is_file())
+            .collect();
+        assert!(
+            !plugins.is_empty(),
+            "no plugins found in {}",
+            root.display()
+        );
+        plugins.sort();
+
+        for path in plugins {
+            let (send, recv) = std::sync::mpsc::channel();
+            let settings = Settings {
+                modules: MODULES,
+                ..Settings::default()
+            };
+            let rt = Runtime::new(settings, move |event| {
+                let _ = send.send(event);
+            })
+            .unwrap();
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            rt.configure(vec![InstanceSpec {
+                id: plugin_instance(name),
+                plugin: name.into(),
+                source: Source::File(path.clone()),
+                role: Role::Plugin,
+                app: None,
+                options: serde_json::json!({}),
+                budget: 1_000_000,
+                shared: false,
+            }]);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(Event::Loaded { .. }) => break,
+                    Ok(Event::Failed { error, .. }) => panic!("{}: {error}", path.display()),
+                    Ok(_) => continue,
+                    Err(err) => panic!("{}: no load result: {err}", path.display()),
+                }
+            }
+        }
     }
 
     #[test]

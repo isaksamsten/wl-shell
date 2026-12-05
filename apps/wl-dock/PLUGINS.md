@@ -12,6 +12,7 @@ This document covers [using widgets](#using-widgets), the
 
 - [Using widgets](#using-widgets)
 - [Bundled plugins](#bundled-plugins)
+- [Optional plugins](#optional-plugins)
 - [Writing a plugin](#writing-a-plugin)
 - [How a plugin runs](#how-a-plugin-runs)
 - [Reference](#reference)
@@ -461,16 +462,16 @@ the name. The plugin implements the
 New notifications draw the eye until the history opens (the `attention`
 option), and over a hidden dock, glow at the screen edge.
 
-| Option      | Default     | Meaning                                                                                                                    |
-| ----------- | ----------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                     |
-| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                            |
-| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)             |
-| `color`     | `"accent"`  | Attention color                                                                                                            |
-| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                              |
-| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                      |
+| Option      | Default     | Meaning                                                                                                                                                                                                                                 |
+| ----------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                                                                                                                                  |
+| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                                                                                                                                         |
+| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)                                                                                                                          |
+| `color`     | `"accent"`  | Attention color                                                                                                                                                                                                                         |
+| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                                                                                                                                           |
+| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                                                                                                                                   |
 | `attention` | `"drop"`    | `"drop"` (the new card drops onto the stack, and a hidden dock glows at its edge; `"bounce"` means it too), `"pulse"` (the drop, and the panel pulses, then stays lit), `"badge"` (the drop, and a dot on the tile), `"none"` (neither) |
-| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three        |
+| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three                                                                                                                     |
 
 Other plugins post through [messages](#messages) rather than D-Bus:
 
@@ -499,54 +500,6 @@ dock.ask('notifications.post', {
 - **`notifications.dnd`:** turns do not disturb on or off (`true`,
   `'on'`, `false`, `'off'`, or nothing to switch it); an ask's reply is
   `on` or `off`.
-
-### `agent`
-
-Approves or denies the tool calls of Claude Code and Codex from a prompt
-that opens out of the dock, with a preview of what the tool would do: a
-command and its description, a diff of an edit, a patch, the first lines
-of a file to write, a URL or a query, or another tool's input as JSON.
-**Allow** (Return) and **Deny** (Escape) answer the agent; **Terminal**
-answers nothing and raises the agent's terminal, where the agent then
-asks as it does without the hook. Each decision goes into the
-notification history (`Allowed Bash in ~/src/x`). The agents' other
-notifications (it waits for input, it is done) become notifications
-whose click raises the terminal, or light up the dock without the
-[`notifications`](#notifications) plugin.
-
-```toml
-[plugin.agent]
-terminal = "foot"              # The terminal the agents run in
-
-[messages]
-ask-topics = ["agent.permission"]
-```
-
-The hooks to add to the agents are in the
-[README](README.md#notifications-and-agents). A prompt doesn't take the
-keyboard by itself, so a key typed in a terminal can't approve anything:
-click it, or bind `wl-dock area --focus`, before Return or Escape work.
-Its buttons wait for `[area] arm` after it opens.
-
-**Without an answer, the agent asks in its terminal.** That is what
-happens when the dock isn't running, the agent isn't one the plugin
-knows (`--set agent=…`), the prompt is dismissed (`wl-dock area
---dismiss`), or the hook times out (`wl-dock ask --timeout`, 300 s by
-default). The plugin never approves anything by itself. The hook formats
-live in the plugin's `AGENTS` table, so another agent, or a new version
-of a hook's output, is an edit to the plugin.
-
-| Option          | Default     | Meaning                                                    |
-| --------------- | ----------- | ---------------------------------------------------------- |
-| `terminal`      | —           | App ID of the terminal the agents run in, for **Terminal** |
-| `color`         | `"#e5a50a"` | Attention color while a prompt waits                       |
-| `notify`        | `"accent"`  | Attention color for notifications without `notifications`  |
-| `preview_lines` | `40`        | Lines of a preview before it is cut                        |
-| `log`           | `true`      | Decisions go into the notification history                 |
-
-**Terminal** and a click on a notification bring forward the terminal's
-window whose title contains the project's folder name, else its most
-recent one (with `[integration] activate-command`).
 
 The sources in [`plugins/`](plugins) are good starting points for your own
 plugins.
@@ -1458,17 +1411,17 @@ give it a `width` and `height`. Coordinates are in viewbox units with y
 pointing down. Angles are in radians, clockwise. A canvas can hold at most
 20,000 commands.
 
-| Method                                                | Draws                                                                                                                                                      |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `c:line{x1, y1, x2, y2}`                              | A line                                                                                                                                                     |
-| `c:rect{x, y, w, h, radius}`                          | A rectangle, optionally rounded                                                                                                                            |
-| `c:circle{x, y, r}`                                   | A circle                                                                                                                                                   |
-| `c:arc{x, y, r, from, to, pie}`                       | An arc from `from` to `to` (radians from 3 o'clock); with `pie = true`, closed through the center                                                          |
-| `c:path{d = 'M 0 0 L 10 10 Z'}`                       | SVG path data (relative commands and arcs too)                                                                                                             |
-| `c:text{'12', x, y, size, color, bold, align}`        | One line of text. Its `align` edge and vertical middle are at (`x`, `y`). `size` defaults to 12. It moves and scales with the transform but doesn't rotate |
+| Method                                                               | Draws                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `c:line{x1, y1, x2, y2}`                                             | A line                                                                                                                                                                                                                                                                       |
+| `c:rect{x, y, w, h, radius}`                                         | A rectangle, optionally rounded                                                                                                                                                                                                                                              |
+| `c:circle{x, y, r}`                                                  | A circle                                                                                                                                                                                                                                                                     |
+| `c:arc{x, y, r, from, to, pie}`                                      | An arc from `from` to `to` (radians from 3 o'clock); with `pie = true`, closed through the center                                                                                                                                                                            |
+| `c:path{d = 'M 0 0 L 10 10 Z'}`                                      | SVG path data (relative commands and arcs too)                                                                                                                                                                                                                               |
+| `c:text{'12', x, y, size, color, bold, align}`                       | One line of text. Its `align` edge and vertical middle are at (`x`, `y`). `size` defaults to 12. It moves and scales with the transform but doesn't rotate                                                                                                                   |
 | `c:image{app \| icon \| src \| pixels, x, y, w, h, radius, opacity}` | An image in the box, all of it showing and turned with the transform: `app`, a desktop entry's icon; `icon`, a theme icon (a `-symbolic` one in the text color); `src`, a local file (not a URL: a canvas is painted once); `pixels`, a D-Bus image. Exactly one of the four |
-| `c:save()`, `c:restore()`                             | Push and pop the transform                                                                                                                                 |
-| `c:translate(x, y)`, `c:rotate(a)`, `c:scale(x[, y])` | Transform what comes next                                                                                                                                  |
+| `c:save()`, `c:restore()`                                            | Push and pop the transform                                                                                                                                                                                                                                                   |
+| `c:translate(x, y)`, `c:rotate(a)`, `c:scale(x[, y])`                | Transform what comes next                                                                                                                                                                                                                                                    |
 
 Shapes take `fill` and `stroke` colors, a stroke `width` (default 1, in
 viewbox units so it scales with the canvas) and a `cap` (`butt`, `round`,

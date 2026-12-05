@@ -2,6 +2,9 @@
 -- from a prompt that opens out of the dock, with a preview of what the
 -- tool would do, and its notifications as the dock's.
 --
+-- Copy this file to plugins/agent.lua next to your wl-dock config.
+-- See plugins/agent/README.md in the wl-shell repository for setup.
+--
 --   [plugin.agent]
 --   terminal = "foot"           # The terminal the agents run in
 --
@@ -10,7 +13,7 @@
 --
 -- The agents' hooks run `wl-dock ask --topic agent.permission --set
 -- agent=claude` (or `agent=codex`) and `wl-dock emit --topic agent.notify
--- --set agent=claude`; see the README for the settings to add.
+-- --set agent=claude`.
 --
 -- A prompt never takes the keyboard by itself: click it, or bind
 -- `wl-dock area --focus`, then Return allows and Escape denies.

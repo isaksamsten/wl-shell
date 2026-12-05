@@ -391,8 +391,8 @@ The bundled plugins include `clock`, `player` for MPRIS playback,
 which adds Convert image… to the launcher's actions on images, and `calc`, a
 calculator behind `=` in the launcher with functions, bases and unit
 conversions (`=10 km in mi`). Enable those two with an empty
-`[plugin.convert]` or `[plugin.calc]` table. `notifications` and `agent`
-take over the dock's space; see [below](#notifications-and-agents).
+`[plugin.convert]` or `[plugin.calc]` table. For the `notifications` plugin
+, see [below](#notifications).
 
 ```toml
 [app.spotify]
@@ -418,7 +418,7 @@ Your own plugins go in `~/.config/wl-dock/plugins/<name>.lua` and reload when
 you save them. See [PLUGINS.md](PLUGINS.md) for the widget settings, the
 bundled plugins' options, and a guide and reference for writing plugins.
 
-### Notifications and agents
+### Notifications
 
 The bundled `notifications` plugin is a notification server, in place of
 mako, dunst or swaync (stop yours first: only one program can own the
@@ -440,88 +440,9 @@ wl-dock emit --topic notifications.toggle   # Open or close the history (bind it
 wl-dock emit --topic notifications.dnd      # Do not disturb on or off
 ```
 
-The bundled `agent` plugin approves or denies the tool calls of Claude
-Code and Codex from a prompt that opens out of the dock, with a preview of
-the command, the diff or the patch. The prompt never takes the keyboard
-by itself: click it, or bind `wl-dock area --focus`, then Return allows
-and Escape denies. **Terminal** raises the agent's terminal and lets it
-ask there instead. Whenever there is no answer (the dock isn't running,
-the prompt was dismissed, the hook timed out), the agent asks in its
-terminal as it would without the hook.
-
-```toml
-[plugin.agent]
-terminal = "foot"              # App ID of the terminal the agents run in
-
-[messages]
-ask-topics = ["agent.permission"]   # Lets `wl-dock ask` wait on the prompt
-```
-
-Claude Code, in `~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "PermissionRequest": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "wl-dock ask --topic agent.permission --set agent=claude",
-            "timeout": 600
-          }
-        ]
-      }
-    ],
-    "Notification": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "wl-dock emit --topic agent.notify --set agent=claude"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "wl-dock emit --topic agent.notify --set agent=claude"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-Codex, in `~/.codex/hooks.json` (then trust the hook in `/hooks`):
-
-```json
-{
-  "hooks": {
-    "PermissionRequest": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "wl-dock ask --topic agent.permission --set agent=codex",
-            "timeout": 600
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-`wl-dock ask` gives up after 300 s (`--timeout`), before the hooks'
-600 s, so the agent always gets to ask in its terminal. See
-[PLUGINS.md](PLUGINS.md#notifications) for both plugins' options, and the
-[messages](PLUGINS.md#messages), [banners](PLUGINS.md#banners) and
-[areas](PLUGINS.md#areas) your own plugins can use the same way.
+See [PLUGINS.md](PLUGINS.md#notifications) for notification options and
+the [messages](PLUGINS.md#messages), [banners](PLUGINS.md#banners) and
+[areas](PLUGINS.md#areas) that your own plugins can use.
 
 ### Per-folder settings
 
