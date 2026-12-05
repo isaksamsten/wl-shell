@@ -53,6 +53,12 @@
 //! out as `Effect::reply`) or a plugin (it gets it as `Replied`). A
 //! client that goes away cancels its ask (`cancel_ask`); a plugin that
 //! fails, reloads or stops answers its open asks "no answer".
+//!
+//! Attention (`dock.attention{…}`) is kept by instance and key, in the
+//! order it was set (`attentions`, which says which items each is on: a
+//! plugin table's are its shared standalone widgets'); a state that goes
+//! clears its own, and so does an instance that is no longer configured.
+//! `Effect::attention` says they changed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -62,13 +68,15 @@ use std::time::{Duration, Instant};
 use wl_shell_log::warn;
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
-    AppInfo, Axis, Choice, Event, InstanceSpec, Item, Message, MessageReply, Pending, PopupOn,
-    Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl, Span,
-    Spans, Tile, Topic,
+    AppInfo, Attention, Axis, Choice, Event, InstanceSpec, Item, Message, MessageReply, Pending,
+    PopupOn, Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl,
+    Span, Spans, Tile, Topic,
 };
 use wl_shell_render::icons::AppEntry;
 
 use crate::actions::{self, PluginAction, PluginRun};
+use crate::anim;
+use crate::attention;
 use crate::config::{Config, plugin_name_ok};
 use crate::dock;
 use crate::sources::{SourceEntry, SourceKey, Sources};
@@ -333,6 +341,8 @@ pub struct Effect {
     /// The reply to a socket client's ask (by the client's ID), or None
     /// if there is none.
     pub reply: Option<(u64, Option<MessageReply>)>,
+    /// The attentions plugins set changed.
+    pub attention: bool,
 }
 
 /// Who waits for an ask's reply.
@@ -383,6 +393,15 @@ pub struct WidgetIcon {
     pub tree: Arc<Node>,
 }
 
+/// An attention a plugin instance set, as kept.
+#[derive(Debug)]
+struct Held {
+    instance: String,
+    attention: Attention,
+    /// When it was set (`anim::now`).
+    since: f64,
+}
+
 /// The dock's side of the plugin runtime.
 #[derive(Default)]
 pub struct Widgets {
@@ -408,6 +427,11 @@ pub struct Widgets {
     sources: Sources,
     /// The open asks, by the requests that took them to their plugins.
     asks: HashMap<RequestId, OpenAsk>,
+    /// The attentions set, oldest first.
+    attentions: Vec<Held>,
+    /// The standalone widgets that share a plugin table's state, by
+    /// plugin: (instance, plugin).
+    shared: Vec<(String, String)>,
 }
 
 impl Widgets {
@@ -422,12 +446,17 @@ impl Widgets {
     }
 
     /// Run `specs`; true if labels, icons or spans went (their widgets
-    /// did).
+    /// did). The attentions of the instances that go are cleared as
+    /// their states go; which items the others' are on may change.
     pub fn configure(&mut self, specs: Vec<InstanceSpec>) -> bool {
         let Some(runtime) = &self.runtime else {
             return false;
         };
         let ids: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
+        self.shared = (specs.iter())
+            .filter(|s| s.shared && s.role == Role::Widget)
+            .map(|s| (s.id.clone(), s.plugin.clone()))
+            .collect();
         runtime.configure(specs);
         let kept = |i: &str| ids.iter().any(|id| id == i);
         self.registry.retain(kept);
@@ -1012,8 +1041,60 @@ impl Widgets {
                     }
                 }
             }
+            Event::Attention {
+                instance,
+                key,
+                attention,
+            } => fx.attention = self.set_attention(&instance, &key, attention),
         }
         fx
+    }
+
+    /// Set (or with None, clear) `instance`'s attention `key`; true if
+    /// it changed. A new one is the latest.
+    fn set_attention(&mut self, instance: &str, key: &str, attention: Option<Attention>) -> bool {
+        let before = self.attentions.len();
+        (self.attentions).retain(|h| !(h.instance == instance && h.attention.key == key));
+        let Some(attention) = attention else {
+            return self.attentions.len() != before;
+        };
+        self.attentions.push(Held {
+            instance: instance.to_string(),
+            attention,
+            since: anim::now(),
+        });
+        true
+    }
+
+    /// The keys of the items `instance` is behind: its own (an app's, or
+    /// a standalone widget's), or for a plugin table's, those of the
+    /// standalone widgets that share it.
+    fn items_of(&self, instance: &str) -> Vec<String> {
+        if let Some(key) = instance_key(instance) {
+            return vec![key];
+        }
+        let Some(plugin) = instance.strip_prefix("plugin:") else {
+            return Vec::new();
+        };
+        (self.shared.iter())
+            .filter(|(_, p)| p == plugin)
+            .filter_map(|(i, _)| instance_key(i))
+            .collect()
+    }
+
+    /// The attentions set, oldest first, as the docks show them.
+    pub fn attentions(&self) -> Vec<attention::Attention> {
+        (self.attentions.iter())
+            .map(|h| attention::Attention {
+                id: h.attention.serial,
+                style: h.attention.style,
+                color: h.attention.color,
+                pulses: h.attention.pulses,
+                reveal: h.attention.reveal,
+                items: self.items_of(&h.instance),
+                since: h.since,
+            })
+            .collect()
     }
 }
 
@@ -1383,6 +1464,95 @@ mod tests {
         // Nobody takes it.
         let none = Message::new("nobody.here", serde_json::Value::Null, "socket");
         assert!(!w.ask(none, Asker::Socket(99), None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Attention from a plugin table's state is on its shared standalone
+    /// widget's item, from an app's widget on the app; set again by key
+    /// it is a new one, the latest last; and it goes when cleared, or
+    /// when its state goes.
+    #[test]
+    fn attentions_on_the_plugins_items() {
+        use wl_shell_lua::AttentionStyle;
+        let dir = std::env::temp_dir().join(format!("wl-dock-attention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("bell.lua"),
+            "return {
+               topics = { 'bell.ring', 'bell.quiet' },
+               label = function() return 'Bell' end,
+               on_message = function(msg)
+                 if msg.topic == 'bell.quiet' then dock.attention.clear('ring') return end
+                 dock.attention{ key = 'ring', style = msg.payload, color = '#e5a50a', pulses = 2 }
+               end,
+             }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("app.lua"),
+            "return { setup = function() dock.attention{ style = 'bounce', pulses = 0 } end,
+                      label = function() return 'x' end }",
+        )
+        .unwrap();
+        let c = parse(&format!(
+            "[plugin.bell]\npath = '{0}/bell.lua'\n[widget.bell]\n\
+             [plugin.app]\npath = '{0}/app.lua'\n[app.foot]\nwidget = 'app'",
+            dir.display()
+        ));
+        let (send, recv) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let mut w = Widgets::default();
+        w.start(move |e| {
+            let _ = send.lock().unwrap().send(e);
+        })
+        .unwrap();
+        let specs = specs(&c, None, &["bell".to_string()]);
+        w.configure(specs.clone());
+        let end = Instant::now() + Duration::from_secs(10);
+        let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
+            while !done(w) {
+                let e = recv.recv_timeout(end - Instant::now()).expect("in time");
+                if let Event::Failed { instance, error } = &e {
+                    panic!("{instance}: {error}");
+                }
+                w.event(e);
+            }
+        };
+        until(&mut w, &|w| {
+            w.registry.get("plugin:bell").is_some() && w.attentions().len() == 1
+        });
+        // The app's widget (and the plugin table of the same plugin,
+        // which isn't kept, so its setup's attention went with it).
+        let app = w.attentions().remove(0);
+        assert_eq!((app.style, app.pulses), (AttentionStyle::Bounce, 0));
+        assert_eq!(app.items, ["foot"]);
+        let ring = |w: &mut Widgets, style: &str| {
+            let m = Message::new("bell.ring", serde_json::json!(style), "socket");
+            assert_eq!(w.emit(m, None), 1);
+        };
+        ring(&mut w, "badge");
+        until(&mut w, &|w| w.attentions().len() == 2);
+        let bell = w.attentions().pop().unwrap();
+        assert_eq!(bell.items, [dock::widget_key("bell")]);
+        assert_eq!(bell.color, wl_shell_lua::ui::Color::Rgba(0xe5a50aff));
+        // Again by key: a new one, the latest.
+        ring(&mut w, "pulse");
+        until(&mut w, &|w| {
+            w.attentions()
+                .last()
+                .is_some_and(|a| a.style == AttentionStyle::Pulse)
+        });
+        assert_eq!(w.attentions().len(), 2);
+        assert_ne!(w.attentions()[1].id, bell.id);
+        let quiet = Message::new("bell.quiet", serde_json::Value::Null, "socket");
+        w.emit(quiet, None);
+        until(&mut w, &|w| w.attentions().len() == 1);
+        // Its state goes: so does its attention.
+        ring(&mut w, "badge");
+        until(&mut w, &|w| w.attentions().len() == 2);
+        w.configure(specs.into_iter().filter(|s| s.plugin != "bell").collect());
+        until(&mut w, &|w| w.attentions().len() == 1);
+        assert_eq!(w.attentions()[0].items, ["foot"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

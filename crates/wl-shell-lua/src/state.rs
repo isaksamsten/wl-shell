@@ -1,7 +1,7 @@
 //! One plugin's Lua state: loading it into the sandbox, the instruction
 //! budget, and calling its hooks and callbacks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -134,6 +134,9 @@ pub(crate) struct Host {
     pub held: Mutex<Vec<crate::service::Held>>,
     /// Dropped for a reload: what it holds on the bus lingers.
     pub linger: AtomicBool,
+    /// The keys of the attentions it set (`attention.rs`): cleared with
+    /// the state.
+    pub attention: Mutex<BTreeSet<String>>,
 }
 
 impl Host {
@@ -208,6 +211,15 @@ impl Drop for State {
         }
         let held: Vec<_> = lock(&self.host.held).drain(..).collect();
         crate::service::detach(held, self.host.linger.load(Ordering::Relaxed));
+        // What it drew the eye to goes with it.
+        let keys = std::mem::take(&mut *lock(&self.host.attention));
+        for key in keys {
+            self.host.link.emit(Event::Attention {
+                instance: self.host.instance.clone(),
+                key,
+                attention: None,
+            });
+        }
     }
 }
 
@@ -258,6 +270,7 @@ impl State {
             hops: AtomicU8::new(0),
             held: Mutex::default(),
             linger: AtomicBool::new(false),
+            attention: Mutex::default(),
         });
         lua.set_app_data(host.clone());
         host::install(&lua, settings).map_err(LoadError::fixed)?;

@@ -346,6 +346,14 @@
 #enabled = true
 #ask-topics = []                 # Topics a client may wait on (example: ["agent.permission"])
 
+# How plugins draw the eye (`dock.attention{…}`): a pulsing panel, a
+# bouncing or badged item, and over a hidden dock a glow rising from the
+# screen edge.
+#[attention]
+#halo-size = 32                  # How far the glow reaches over the edge, px; 4–128
+#halo-strength = 0.6             # Its peak opacity; 0–1 (0: no glow)
+#reduce-motion = false           # No pulses or bounces: the glow and border just light up
+
 # --- Per-folder settings (example) ----------------------------------------
 # Customizes a pinned folder (`wl-dock pin ~/Downloads`); it does not pin it.
 

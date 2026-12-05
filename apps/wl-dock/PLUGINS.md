@@ -682,6 +682,45 @@ widget runs once: its pinned `@name` uses the `[plugin.<name>]` table's
 state (and options) instead of starting another, so the widget shows what
 the messages did.
 
+### Attention
+
+A plugin draws the eye to itself with `dock.attention{…}`, and stops with
+`dock.attention.clear(key)`:
+
+```lua
+dock.attention{
+  style = 'pulse',     -- 'pulse', 'bounce' or 'badge'
+  color = 'accent',    -- A theme color or a CSS color ('#e5a50a')
+  pulses = 3,          -- Pulses (or hops) before it stays lit; 0: for ever
+  reveal = false,      -- Also bring a hidden dock back, and hold it
+  key = 'build',       -- One attention per key; a new one replaces it
+}
+dock.attention.clear('build')   -- Without a key: all of the plugin's
+```
+
+- **`pulse`**: the panel's border and shadow take the color and breathe,
+  about 1.2 s a pulse, then stay lit until cleared.
+- **`bounce`**: the plugin's item hops like a launching app: its
+  standalone widget's (`@name`), or on an app, the app's. With
+  `pulses = 0` it hops until cleared.
+- **`badge`**: a dot in the color at the item's corner, until cleared.
+- **A hidden dock** (autohide) glows, whatever the style: light in the
+  color rises over the screen edge from where the panel hides, breathing
+  as a pulse does, then stays dimly lit until the attention is cleared or
+  the dock is shown. The dock rises through it, and a pulse's glow
+  becomes the panel's colored border. The glow takes no clicks; resting
+  the pointer on the edge reveals the dock as before.
+- With several, the latest one's color shows. Clearing fades the light
+  out. Every attention ends with the state that set it: when the plugin
+  fails, reloads or stops. At most 16 are set at once per plugin.
+
+```toml
+[attention]
+halo-size = 32          # How far the glow reaches over the edge, px; 4–128
+halo-strength = 0.6     # Its peak opacity; 0–1 (0: no glow)
+reduce-motion = false   # Nothing breathes or bounces: the glow and border just light up, bounces are dots
+```
+
 ## How a plugin runs
 
 - **One state per placement.** Each `[app.*]` widget and each pinned
@@ -902,6 +941,8 @@ error in `items()`, or in the `emit` call.
 | `dock.tz.*`                        | `os.time` and `os.date` in any time zone. See [Time zones](#time-zones)                                                                                             |
 | `dock.emit(topic, payload)`        | Send a message to the other plugins that take `topic`. See [Messages](#messages)                                                                                    |
 | `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                      |
+| `dock.attention{…}`                | Draw the eye to the plugin: a pulsing panel, a bouncing or badged item, a glow over a hidden dock's edge. See [Attention](#attention)                                |
+| `dock.attention.clear(key)`        | Clear the attention `key`; without one, all of the plugin's                                                                                                         |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.

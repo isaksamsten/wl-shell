@@ -317,6 +317,80 @@ fn a_hook_error_keeps_the_state() {
     assert_eq!(label(&rt, &recv, "a"), Ok(Some("x2".into())));
 }
 
+/// Attentions: set in setup and in hooks, replaced and cleared by key,
+/// limited per state, and cleared when the state goes.
+#[test]
+fn attentions_are_set_and_cleared() {
+    use wl_shell_lua::{AttentionStyle, MAX_ATTENTIONS};
+    let (rt, recv) = runtime();
+    let source = "return {
+          setup = function(opts) dock.attention{ key = 'setup', color = '#ff0000', pulses = opts.n } end,
+          label = function()
+            dock.attention{ key = 'agent', style = 'bounce', reveal = true }
+            dock.attention.clear('setup')
+            dock.attention.clear('never set')
+            local ok, e = pcall(function()
+              for i = 1, 20 do dock.attention{ key = 'k' .. i } end
+            end)
+            return tostring(e)
+          end,
+        }";
+    let mut spec = code("a", source);
+    spec.options = serde_json::json!({ "n": 1 });
+    rt.configure(vec![spec.clone()]);
+    type Got = (String, Option<wl_shell_lua::Attention>);
+    let attention = |e: Event| match e {
+        Event::Attention {
+            instance,
+            key,
+            attention,
+        } if instance == "a" => Some((key, attention)),
+        _ => None,
+    };
+    // Set up before it says it loaded.
+    let (key, a) = next(&recv, attention);
+    let a = a.unwrap();
+    assert_eq!((key.as_str(), a.pulses), ("setup", 1));
+    assert_eq!(a.color, wl_shell_lua::ui::Color::Rgba(0xff0000ff));
+    loaded(&recv, "a");
+    let ticket = rt.request("a", RequestKind::Label, WAIT).unwrap();
+    let mut got: Vec<Got> = Vec::new();
+    let label = next(&recv, |e| match e {
+        Event::Answer(a) if a.id == ticket.id => Some(a.result),
+        e => {
+            got.extend(attention(e));
+            None
+        }
+    });
+    let Ok(Reply::Label(Some(label))) = label else {
+        panic!("{label:?}");
+    };
+    assert!(label.contains("more than 16"), "{label}");
+    let agent = got[0].1.as_ref().unwrap();
+    assert_eq!(
+        (got[0].0.as_str(), agent.style, agent.reveal),
+        ("agent", AttentionStyle::Bounce, true)
+    );
+    assert_eq!(got[1], ("setup".to_string(), None));
+    // Then as many as fit.
+    assert_eq!(got.len(), 2 + MAX_ATTENTIONS - 1);
+    assert!(got[2..].iter().all(|(_, a)| a.is_some()));
+    // Restarted: the old state's go, the new one sets its own.
+    spec.options = serde_json::json!({ "n": 2 });
+    rt.configure(vec![spec]);
+    let mut cleared = Vec::new();
+    let setup = next(&recv, |e| match attention(e)? {
+        (key, None) => {
+            cleared.push(key);
+            None
+        }
+        (_, Some(a)) => Some(a),
+    });
+    assert_eq!(setup.pulses, 2);
+    assert_eq!(cleared.len(), MAX_ATTENTIONS);
+    assert!(cleared.contains(&"agent".to_string()));
+}
+
 #[test]
 fn an_endless_loop_hits_the_budget_and_restarts() {
     let (rt, recv) = runtime();

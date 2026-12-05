@@ -17,6 +17,7 @@
 //! | `dbus.session()`, `dbus.system()` | A D-Bus client (`dbus.rs`), and services: `own`, `export` (`service.rs`). |
 //! | `tz.find`, `tz.system`, `tz.time`, `tz.date`, `tz.vtimezone` | Time zones: `os.time` and `os.date` in any zone (`tz.rs`). |
 //! | `emit(topic, payload)`, `ask(topic, payload, fn)` | Messages to the plugins that take `topic` (`messages.rs`). |
+//! | `attention{…}`, `attention.clear(key)` | Draws the user's eye to the plugin, or stops (`attention.rs`). |
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
 //!
 //! `argv` is a list of strings, or one string run with `sh -c`.
@@ -188,6 +189,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     crate::watch::install(lua, &ns)?;
     crate::tz::install(lua, &ns)?;
     crate::messages::install(lua, &ns)?;
+    crate::attention::install(lua, &ns)?;
     crate::ui::install(lua, &ns)?;
     g.set(namespace, ns)?;
     Ok(())

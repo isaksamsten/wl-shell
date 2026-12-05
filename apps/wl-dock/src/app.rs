@@ -1042,6 +1042,8 @@ impl WlDock {
             self.show_widget_names();
             self.show_widget_icons();
         }
+        // The items the attentions are on may have changed.
+        self.show_attentions();
         // Their apps' names, as far as they are known.
         let apps: Vec<String> = (self.config.app.iter())
             .filter(|(_, a)| a.widget.is_some())
@@ -1108,7 +1110,11 @@ impl WlDock {
             results,
             sources,
             reply,
+            attention,
         } = self.widgets.event(event);
+        if attention {
+            self.show_attentions();
+        }
         if let Some((client, reply)) = reply
             && let Some(client) = self.ask_clients.remove(&client)
         {
@@ -1163,6 +1169,14 @@ impl WlDock {
             if let Err(e) = core.set_selection(data.into()) {
                 warn!("a widget's copy: {e}");
             }
+        }
+    }
+
+    /// Give the docks the attentions plugins set.
+    fn show_attentions(&mut self) {
+        let set = self.widgets.attentions();
+        for dock in &mut self.docks {
+            dock.set_attentions(&set);
         }
     }
 
@@ -3861,6 +3875,7 @@ impl WlDock {
                         dock.set_launching(&apps);
                         dock.set_widget_names(self.widgets.labels());
                         dock.set_widget_icons(self.widgets.icons());
+                        dock.set_attentions(&self.widgets.attentions());
                         self.docks.push(dock);
                     }
                     Err(e) => warn!("failed to create a dock: {e}"),
@@ -5255,9 +5270,18 @@ impl WlDock {
                 });
             }
             if let Some(due) = d.anim_tick_due() {
+                let output = output.clone();
                 let _ = core.timer(due, move |s: &mut Self, core| {
                     if let Some(d) = s.dock_mut(&output) {
                         d.anim_tick();
+                    }
+                    s.schedule_ticks(core);
+                });
+            }
+            if let Some(due) = d.light_tick_due() {
+                let _ = core.timer(due, move |s: &mut Self, core| {
+                    if let Some(d) = s.dock_mut(&output) {
+                        d.light_tick();
                     }
                     s.schedule_ticks(core);
                 });

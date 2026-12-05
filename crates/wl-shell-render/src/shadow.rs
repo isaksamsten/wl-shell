@@ -17,6 +17,10 @@
 //! Icons get a shadow of their own shape, like CSS `drop-shadow`: their
 //! alpha, moved and blurred (three box blurs approximating the Gaussian),
 //! under the icon in one padded image (`icon`).
+//!
+//! Lights are colored shadows: a panel's border and glow, to lay over it
+//! (`glow`), and the halo a box past a screen edge casts over that edge
+//! (`halo`).
 
 use crate::image::Image;
 
@@ -354,6 +358,139 @@ pub fn panel(
     }
 }
 
+/// The edge a halo rises from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Edge {
+    Bottom,
+    Left,
+    Right,
+}
+
+/// The light of a rounded box `len` long and `depth` deep (corner
+/// `radius`) lying just past an `edge`, as it reaches `reach` over that
+/// edge in `color` (0xRRGGBBAA, not premultiplied), at buffer `scale`:
+/// the box blurred (sigma = reach / 3), at full strength along the
+/// edge's middle and fading out up to `reach`, and off the box's ends.
+/// `rect` is relative to the strip over the edge the box's length
+/// along it and `reach` across it, the edge at its bottom (or its left
+/// or right).
+pub fn halo(
+    len: i32,
+    depth: i32,
+    radius: f64,
+    color: u32,
+    reach: i32,
+    edge: Edge,
+    scale: i32,
+) -> Panel {
+    let (len, depth, reach) = (len.max(1), depth.max(1), reach.max(1));
+    let scale = scale.max(1);
+    let sigma = reach as f64 / 3.0;
+    let e = (3.0 * sigma).ceil() as i32;
+    let corner = radius.clamp(0.0, len.min(depth) as f64 / 2.0);
+    // Laid out for a bottom edge: the box below y = reach.
+    let b = [0.0, reach as f64, len as f64, (reach + depth) as f64];
+    let peak = rounded_box_shadow(b, len as f64 / 2.0, reach as f64, sigma, corner).max(1e-6);
+    let rect = match edge {
+        Edge::Bottom => Rect {
+            x: -e,
+            y: 0,
+            w: len + 2 * e,
+            h: reach,
+        },
+        Edge::Left | Edge::Right => Rect {
+            x: 0,
+            y: -e,
+            w: reach,
+            h: len + 2 * e,
+        },
+    };
+    let (bw, bh) = ((rect.w * scale) as u32, (rect.h * scale) as u32);
+    let color = premultiplied(color);
+    let s = scale as f64;
+    let mut data = Vec::with_capacity(bw as usize * bh as usize * 4);
+    for j in 0..bh {
+        let py = rect.y as f64 + (j as f64 + 0.5) / s;
+        for i in 0..bw {
+            let px = rect.x as f64 + (i as f64 + 0.5) / s;
+            // Along the edge, and how far over it.
+            let (along, over) = match edge {
+                Edge::Bottom => (px, reach as f64 - py),
+                Edge::Left => (py, px),
+                Edge::Right => (py, reach as f64 - px),
+            };
+            let a = rounded_box_shadow(b, along, reach as f64 - over, sigma, corner);
+            let a = (a / peak).clamp(0.0, 1.0);
+            let c = |v: f64| (v * a * 255.0).round().clamp(0.0, 255.0) as u8;
+            data.extend_from_slice(&[c(color[0]), c(color[1]), c(color[2]), c(color[3])]);
+        }
+    }
+    Panel {
+        rect,
+        image: Image {
+            width: bw,
+            height: bh,
+            data,
+        },
+    }
+}
+
+/// A `w`x`h` panel's colored light, to lay over it: a `border` thick
+/// line just inside its edge (corner `radius`) and a glow around it
+/// (blurred by `softness`), in `color` (0xRRGGBBAA, not premultiplied),
+/// at buffer `scale`. Clear inside the border, so the panel shows.
+pub fn glow(
+    w: i32,
+    h: i32,
+    radius: f64,
+    color: u32,
+    border: f64,
+    softness: f64,
+    scale: i32,
+) -> Panel {
+    let (w, h) = (w.max(1), h.max(1));
+    let scale = scale.max(1);
+    let radius = radius.clamp(0.0, w.min(h) as f64 / 2.0);
+    let sigma = softness.max(0.0) / 2.0;
+    let e = (3.0 * sigma).ceil() as i32;
+    let rect = Rect {
+        x: -e,
+        y: -e,
+        w: w + 2 * e,
+        h: h + 2 * e,
+    };
+    let (bw, bh) = ((rect.w * scale) as u32, (rect.h * scale) as u32);
+    let color = premultiplied(color);
+    let s = scale as f64;
+    let outer = [0.0, 0.0, w as f64, h as f64];
+    let b = border.max(0.0);
+    let inner = [b, b, w as f64 - b, h as f64 - b];
+    let mut data = Vec::with_capacity(bw as usize * bh as usize * 4);
+    for j in 0..bh {
+        let y = rect.y as f64 + (j as f64 + 0.5) / s;
+        for i in 0..bw {
+            let x = rect.x as f64 + (i as f64 + 0.5) / s;
+            let cover = coverage(x, y, outer, radius, s);
+            let line = (cover - coverage(x, y, inner, (radius - b).max(0.0), s)).max(0.0);
+            let light = match sigma > 0.0 {
+                true => rounded_box_shadow(outer, x, y, sigma, radius),
+                false => 0.0,
+            };
+            let a = line + light * (1.0 - cover) * (1.0 - line);
+            let c = |v: f64| (v * a * 255.0).round().clamp(0.0, 255.0) as u8;
+            data.extend_from_slice(&[c(color[0]), c(color[1]), c(color[2]), c(color[3])]);
+        }
+    }
+    Panel {
+        rect,
+        image: Image {
+            width: bw,
+            height: bh,
+            data,
+        },
+    }
+}
+
 /// 0xRRGGBBAA as premultiplied B, G, R, A in 0 to 1.
 pub(crate) fn premultiplied(rgba: u32) -> [f64; 4] {
     let [r, g, b, a] = rgba.to_be_bytes().map(|c| c as f64 / 255.0);
@@ -619,6 +756,61 @@ mod tests {
         );
         assert_eq!(pixel(&p, -2, 10, 1)[3], 255);
         assert_eq!(pixel(&p, 10, 10, 1)[3], 0);
+    }
+
+    #[test]
+    fn halo_rises_from_its_edge() {
+        let p = halo(200, 60, 16.0, 0xff0000ff, 30, Edge::Bottom, 1);
+        assert_eq!(
+            p.rect,
+            Rect {
+                x: -30,
+                y: 0,
+                w: 260,
+                h: 30
+            }
+        );
+        let a = |p: &Panel, x: i32, y: i32| pixel(p, x, y, 1)[3];
+        // Brightest at the edge over the middle, fading upward and off
+        // the ends.
+        let edge = a(&p, 100, 29);
+        assert!(edge > 240, "{edge}");
+        assert!(a(&p, 100, 15) < edge && a(&p, 100, 15) > a(&p, 100, 0));
+        assert!(a(&p, 100, 0) < 20);
+        assert!(a(&p, 0, 29) < edge && a(&p, -29, 29) < 10);
+        // Red, premultiplied.
+        let px = pixel(&p, 100, 29, 1);
+        assert_eq!((px[0], px[1], px[2]), (0, 0, px[3]));
+        // From a side edge: the same light, turned.
+        let l = halo(200, 60, 16.0, 0xff0000ff, 30, Edge::Left, 1);
+        let r = halo(200, 60, 16.0, 0xff0000ff, 30, Edge::Right, 1);
+        assert_eq!((l.rect.w, l.rect.h, l.rect.y), (30, 260, -30));
+        assert_eq!(l.rect, r.rect);
+        for (along, over) in [(100, 0), (100, 14), (-20, 3), (180, 7)] {
+            let bottom = a(&p, along, 29 - over);
+            assert_eq!(a(&l, over, along), bottom);
+            assert_eq!(a(&r, 29 - over, along), bottom);
+        }
+    }
+
+    #[test]
+    fn glow_lines_the_panel_and_leaves_it_clear() {
+        let p = glow(100, 40, 10.0, 0x00ff00ff, 2.0, 16.0, 1);
+        let e = 24;
+        assert_eq!(
+            p.rect,
+            Rect {
+                x: -e,
+                y: -e,
+                w: 100 + 2 * e,
+                h: 40 + 2 * e
+            }
+        );
+        let a = |x: i32, y: i32| pixel(&p, x, y, 1)[3];
+        assert_eq!(a(50, 20), 0);
+        assert!(a(50, 0) > 240);
+        assert!(a(50, -3) > 0 && a(50, -3) < a(50, 0));
+        assert!(a(50, -e) <= 2);
     }
 
     /// A `size`x`size` opaque white disc.

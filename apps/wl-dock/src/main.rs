@@ -5,6 +5,7 @@ mod activate;
 mod activateview;
 mod anim;
 mod app;
+mod attention;
 mod autohide;
 mod config;
 mod dock;

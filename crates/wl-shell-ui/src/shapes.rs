@@ -1,11 +1,14 @@
 //! Shapes rendered in software and shown on subsurfaces: a panel with its
-//! shadow, rounded rects, rows of dots, and the shadows of cards (window
-//! previews). `ShapeKey` says what to render; the cache (cache.rs) keeps
-//! the buffers. Placing them is here too:
+//! shadow, rounded rects, rows of dots, the shadows of cards (window
+//! previews), and colored lights (a panel's glow, a halo over an edge).
+//! `ShapeKey` says what to render; the cache (cache.rs) keeps the
+//! buffers. Placing them is here too:
 //!
 //! - A panel is shown in three slices, so it can grow along its axis
 //!   without stretching its corners: the two ends as rendered, the middle
-//!   stretched between them (`panel_slices`, `place_panel`).
+//!   stretched between them (`panel_slices`, `place_panel`). So are a
+//!   panel's glow and a halo (`place_halo`, which also squeezes it
+//!   toward its edge).
 //! - A card's shadow is four strips around it (top, bottom, left, right),
 //!   so the card itself can be a separate surface; they scale with the
 //!   card as it zooms or morphs (`shadow_side`, `place_card_shadow`).
@@ -68,6 +71,27 @@ pub enum ShapeKey {
         side: u8,
         scale: i32,
     },
+    /// A `w`x`h` panel's colored border and glow (`shadow::glow`), to
+    /// lay over the panel.
+    Glow {
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: u32,
+        scale: i32,
+    },
+    /// The halo a `len` x `depth` panel just past an `edge` casts
+    /// `reach` over it (`shadow::halo`); its rect is relative to the
+    /// strip over the edge, `len` along it and `reach` across.
+    Halo {
+        len: i32,
+        depth: i32,
+        radius: i32,
+        color: u32,
+        reach: i32,
+        edge: shadow::Edge,
+        scale: i32,
+    },
 }
 
 impl ShapeKey {
@@ -127,9 +151,43 @@ impl ShapeKey {
                     strip.rect,
                 ))
             }
+            ShapeKey::Glow {
+                w,
+                h,
+                radius,
+                color,
+                scale,
+            } => {
+                let p = shadow::glow(
+                    w,
+                    h,
+                    radius as f64,
+                    color,
+                    GLOW_BORDER,
+                    GLOW_SOFTNESS,
+                    scale,
+                );
+                Some((p.image, p.rect))
+            }
+            ShapeKey::Halo {
+                len,
+                depth,
+                radius,
+                color,
+                reach,
+                edge,
+                scale,
+            } => {
+                let p = shadow::halo(len, depth, radius as f64, color, reach, edge, scale);
+                Some((p.image, p.rect))
+            }
         }
     }
 }
+
+/// A panel's colored border, and its glow's softness.
+pub const GLOW_BORDER: f64 = 1.5;
+pub const GLOW_SOFTNESS: f64 = 16.0;
 
 /// A rendered shadow strip's pixels as an image.
 pub(crate) fn strip_image(width: u32, height: u32, data: Vec<u8>) -> Image {
@@ -261,6 +319,67 @@ pub fn place_panel(
                 sub.show(&shape.buffer);
                 sub.crop(Some(src));
                 sub.place(xf(rect));
+                sub.set_alpha(alpha);
+                sub.commit();
+            }
+        }
+        _ => subs.iter_mut().for_each(Sub::clear),
+    }
+}
+
+/// The slices of a halo `shape` (rendered for a strip `rendered` in size)
+/// for the strip now at `strip` over `edge`, reaching `k` (0 to 1) of the
+/// way over it: as a panel's slices (`panel_slices`), squeezed toward the
+/// edge.
+pub fn halo_slices(
+    shape: shadow::Rect,
+    strip: Rect,
+    rendered: (f64, f64),
+    edge: shadow::Edge,
+    k: f64,
+    scale: f64,
+) -> [(Rect, [f64; 4]); 3] {
+    let axis = match edge {
+        shadow::Edge::Bottom => Axis::Horizontal,
+        shadow::Edge::Left | shadow::Edge::Right => Axis::Vertical,
+    };
+    let k = k.clamp(0.0, 1.0);
+    panel_slices(shape, strip, rendered, axis, scale).map(|(r, src)| {
+        let r = match edge {
+            shadow::Edge::Bottom => {
+                let at = strip.bottom();
+                Rect::new(r.x, at - (at - r.y) * k, r.w, r.h * k)
+            }
+            shadow::Edge::Left => Rect::new(strip.x + (r.x - strip.x) * k, r.y, r.w * k, r.h),
+            shadow::Edge::Right => {
+                let at = strip.right();
+                Rect::new(at - (at - r.x) * k, r.y, r.w * k, r.h)
+            }
+        };
+        (r, src)
+    })
+}
+
+/// Show a halo `shape` on the three `subs` (see `halo_slices`), with
+/// `alpha`, or hide them. Commits the subs.
+#[allow(clippy::too_many_arguments)]
+pub fn place_halo(
+    subs: &mut [Sub; 3],
+    shape: Option<&Shape>,
+    strip: Rect,
+    rendered: (f64, f64),
+    edge: shadow::Edge,
+    k: f64,
+    scale: f64,
+    alpha: f64,
+) {
+    match shape {
+        Some(shape) if alpha > 0.0 && k > 0.0 => {
+            let slices = halo_slices(shape.rect, strip, rendered, edge, k, scale);
+            for (sub, (rect, src)) in subs.iter_mut().zip(slices) {
+                sub.show(&shape.buffer);
+                sub.crop(Some(src));
+                sub.place(IRect::round(rect));
                 sub.set_alpha(alpha);
                 sub.commit();
             }
@@ -436,6 +555,46 @@ mod tests {
         assert_eq!(s[0].0.y, -10.0);
         assert_eq!(s[2].0.bottom(), 170.0);
         assert!(s.iter().all(|(r, _)| (r.x, r.w) == (90.0, 220.0)));
+    }
+
+    #[test]
+    fn halos_squeeze_toward_their_edge() {
+        // A halo 20 px past each end of a 100 px strip, 30 over the edge.
+        let bottom = shadow::Rect {
+            x: -20,
+            y: 0,
+            w: 140,
+            h: 30,
+        };
+        let strip = Rect::new(50.0, 70.0, 300.0, 30.0);
+        let full = halo_slices(bottom, strip, (100.0, 30.0), shadow::Edge::Bottom, 1.0, 1.0);
+        let half = halo_slices(bottom, strip, (100.0, 30.0), shadow::Edge::Bottom, 0.5, 1.0);
+        assert_eq!(full[0].0.x, 30.0);
+        assert_eq!(full[2].0.right(), 370.0);
+        for i in 0..3 {
+            // On the edge, half as high; the same along it and in the buffer.
+            assert_eq!((full[i].0.y, full[i].0.bottom()), (70.0, 100.0));
+            assert_eq!((half[i].0.y, half[i].0.bottom()), (85.0, 100.0));
+            assert_eq!((half[i].0.x, half[i].0.w), (full[i].0.x, full[i].0.w));
+            assert_eq!(half[i].1, full[i].1);
+        }
+        let side = shadow::Rect {
+            x: 0,
+            y: -20,
+            w: 30,
+            h: 140,
+        };
+        let strip = Rect::new(0.0, 50.0, 30.0, 300.0);
+        let left = halo_slices(side, strip, (30.0, 100.0), shadow::Edge::Left, 0.5, 1.0);
+        assert!(left.iter().all(|(r, _)| (r.x, r.w) == (0.0, 15.0)));
+        assert_eq!((left[0].0.y, left[2].0.bottom()), (30.0, 370.0));
+        let strip = Rect::new(170.0, 50.0, 30.0, 300.0);
+        let right = halo_slices(side, strip, (30.0, 100.0), shadow::Edge::Right, 0.5, 1.0);
+        assert!(
+            right
+                .iter()
+                .all(|(r, _)| (r.x, r.right()) == (185.0, 200.0))
+        );
     }
 
     #[test]

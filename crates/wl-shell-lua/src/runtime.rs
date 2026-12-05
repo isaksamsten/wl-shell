@@ -97,6 +97,14 @@ pub enum Event {
         ask: RequestId,
         reply: Option<MessageReply>,
     },
+    /// `attention{…}` set the attention `key` (Some), or
+    /// `attention.clear` cleared it (None); a state that goes clears
+    /// its own.
+    Attention {
+        instance: InstanceId,
+        key: String,
+        attention: Option<crate::attention::Attention>,
+    },
 }
 
 /// How the runtime runs.

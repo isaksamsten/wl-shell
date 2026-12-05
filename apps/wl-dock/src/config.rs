@@ -17,7 +17,8 @@
 //! the pins file), `[plugin.<name>]` tables load plugins with their
 //! default options, and `[widgets]` holds what every widget shares (see
 //! widgets.rs). `[messages]` says what `wl-dock emit` and `ask` may send
-//! the plugins (see messages.rs).
+//! the plugins (see messages.rs), and `[attention]` how plugins' calls
+//! for attention look (see attention.rs).
 //!
 //! Colors live in `[appearance]`; `[appearance.dark]` and
 //! `[appearance.light]` override its keys in the desktop's dark or light
@@ -82,6 +83,8 @@ pub struct Config {
     pub widget: BTreeMap<String, StandaloneConfig>,
     /// `[messages]`: `wl-dock emit` and `ask`.
     pub messages: MessagesConfig,
+    /// `[attention]`: plugins drawing the eye.
+    pub attention: AttentionConfig,
 }
 
 impl Default for Config {
@@ -117,6 +120,7 @@ impl Default for Config {
             widgets: WidgetsConfig::default(),
             widget: BTreeMap::new(),
             messages: MessagesConfig::default(),
+            attention: AttentionConfig::default(),
         }
     }
 }
@@ -772,6 +776,40 @@ fn topics<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
         ))),
         None => Ok(topics),
     }
+}
+
+/// `[attention]`.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AttentionConfig {
+    /// How far a hidden dock's halo reaches over the edge, px.
+    #[serde(deserialize_with = "halo_size")]
+    pub halo_size: u32,
+    /// The halo's peak opacity; 0: no halo.
+    #[serde(deserialize_with = "unit")]
+    pub halo_strength: f64,
+    /// No pulses or bounces: the halo and border just light up.
+    pub reduce_motion: bool,
+}
+
+impl Default for AttentionConfig {
+    fn default() -> Self {
+        Self {
+            halo_size: 32,
+            halo_strength: 0.6,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// The halo's reach, 4 to 128 px.
+fn halo_size<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 4, 128)
+}
+
+/// A number from 0 to 1.
+fn unit<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    ranged(d, 0.0, 1.0)
 }
 
 /// Whether `name` can name a plugin (and its file).
@@ -1462,6 +1500,37 @@ mod tests {
                 .contains("bad topic")
         );
         assert!(parse("[messages]\nask = []").is_err());
+    }
+
+    #[test]
+    fn attention() {
+        let c = parse("").unwrap();
+        assert_eq!(c.attention, AttentionConfig::default());
+        let c =
+            parse("[attention]\nhalo-size = 64\nhalo-strength = 1\nreduce-motion = true").unwrap();
+        assert_eq!(
+            (
+                c.attention.halo_size,
+                c.attention.halo_strength,
+                c.attention.reduce_motion
+            ),
+            (64, 1.0, true)
+        );
+        assert_eq!(
+            parse("[attention]\nhalo-strength = 0")
+                .unwrap()
+                .attention
+                .halo_strength,
+            0.0
+        );
+        for bad in [
+            "halo-size = 2",
+            "halo-size = 200",
+            "halo-strength = 1.5",
+            "pulse = 1",
+        ] {
+            assert!(parse(&format!("[attention]\n{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -55,12 +55,16 @@
 //!   objects (`bus:export`); the bus thread serves them and hands each
 //!   call to the plugin's thread. Over a reload its names and objects
 //!   wait a few seconds for the new state, holding the calls to them.
+//! - Attention: `attention{…}` and `attention.clear(key)` come to the
+//!   host as [`Event::Attention`], keyed per plugin; a state that goes
+//!   clears its own (see `attention.rs`).
 //! - A `[plugin.<name>]` table ([`Role::Plugin`]) is set up and kept if
 //!   it has launcher actions or sources, takes messages, or declares bus
 //!   names (`services`); a shared widget placement
 //!   ([`InstanceSpec::shared`]) of a plugin that takes messages or owns
 //!   names uses that state instead of starting its own.
 
+mod attention;
 mod caps;
 pub mod channel;
 mod dbus;
@@ -76,6 +80,7 @@ pub mod ui;
 mod watch;
 mod windows_zones;
 
+pub use attention::{Attention, AttentionStyle, MAX_ATTENTIONS};
 pub use caps::{
     API, ActionDecl, Capabilities, PopupOn, Registry, SourceDecl, Span, Spans, WidgetCaps,
 };

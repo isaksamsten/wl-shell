@@ -85,9 +85,18 @@
 //! comes out if it is hidden, and the item acted on magnifies as if
 //! hovered. Its strip and its folders' popups open without a grab; the
 //! highlight steps through the strip's windows in MRU order.
+//!
+//! Attention (attention.rs, from plugins): a pulse lights the panel with
+//! a colored border and glow (three slices over it), a bounce hops the
+//! plugin's items, a badge puts a dot at their corners. A hidden dock
+//! stays mapped and shows a halo: three slices along the edge where the
+//! resting panel hides, breathing by their opacity and by how far they
+//! reach over the edge (a viewport, not a repaint). The light is paced
+//! on its own timer (`light_tick`, at most 60 a second, none once it is
+//! steady), and `reveal` holds the dock out.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -135,6 +144,7 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub, lerp};
 use crate::activate;
 use crate::anim::{self, Pacer, Sheets};
 use crate::app::WlDock;
+use crate::attention::{self, Lit};
 use crate::autohide;
 use crate::config::{
     AutohideMode, Config, DockLayer, DockLayout, FolderView, Indicator, Position, Previews,
@@ -180,6 +190,8 @@ const STACK_ROOM: f64 = 32.0;
 const BADGE_INSET: f64 = 0.3;
 /// The icon a standalone widget shows until its plugin draws one.
 const WIDGET_ICON: &str = "application-x-addon";
+/// An attention's dot on an item, in icon sizes.
+const MARK: f64 = 0.22;
 
 /// Tags of badge requests, unique in the process.
 fn next_tag() -> u64 {
@@ -255,6 +267,8 @@ pub struct Style {
     pub ui_theme: Arc<ui::Theme>,
     /// Widgets' animations play (`[widgets] animations`).
     pub animations: bool,
+    /// How plugins' attention looks (`[attention]`).
+    attention: attention::Settings,
 }
 
 impl Style {
@@ -348,6 +362,7 @@ impl Style {
             }),
             ui_theme: Arc::new(config.ui_theme()),
             animations: config.widgets.animations,
+            attention: attention::Settings::new(&config.attention),
         }
     }
 
@@ -420,6 +435,21 @@ struct SlotSubs {
     /// Over the icon, per animated canvas of a widget's tile; made when
     /// first needed.
     anims: Vec<Sub>,
+    /// An attention's dot at the icon's corner; made when first needed.
+    mark: Option<Sub>,
+}
+
+/// Where the attention's light goes, as `place_all` last put things.
+#[derive(Clone, Copy, Debug)]
+struct LightAt {
+    /// The panel as drawn, and how much of it shows.
+    panel: Rect,
+    panel_alpha: f64,
+    /// The strip over the edge the halo lights: as long as the resting
+    /// panel, `halo-size` across (at most the surface's thickness).
+    strip: Rect,
+    /// How much of the halo shows: none of it once the dock is out.
+    halo_alpha: f64,
 }
 
 /// A widget tile's animated canvases, played over its icon (anim.rs).
@@ -593,6 +623,11 @@ pub struct DockView {
     /// The strip, while open (or closing).
     strip: Option<StripView>,
     panel: [Sub; 3],
+    /// The panel's colored border and glow, over it, while an attention
+    /// lights it.
+    glow: [Sub; 3],
+    /// The halo rising over the edge from a hidden dock.
+    halo: [Sub; 3],
     /// Per slot, at least; extra ones stay hidden.
     slot_subs: Vec<SlotSubs>,
     /// Per number, a badge's dot and digit, above the icons; made the
@@ -731,6 +766,23 @@ pub struct DockView {
     keys: bool,
     /// The badges' fade, 0 to 1.
     badge_alpha: Spring,
+
+    /// Plugins' attentions as this dock shows them, those fading out
+    /// too (attention.rs).
+    lit: Vec<Lit>,
+    /// The attentions this dock has been shown with: no halo for them.
+    seen: BTreeSet<u64>,
+    /// The attentions whose hops started here.
+    bounced: BTreeSet<u64>,
+    /// Where their light goes; None until it is placed.
+    light_at: Option<LightAt>,
+    /// Per slot, its icon as last placed (and how much of it shows), for
+    /// the attentions' dots.
+    mark_at: Vec<Option<(Rect, f64)>>,
+    /// Paces the light while it breathes or fades.
+    light_pacer: Pacer,
+    /// Some light may show: it is cleared once there is none.
+    light_on: bool,
 }
 
 impl DockView {
@@ -776,7 +828,10 @@ impl DockView {
         (layer.wl_surface()).set_input_region(Some(no_input.wl_region()));
 
         let sub = || Sub::new(&g, layer.wl_surface(), &no_input, &qh);
+        // The panel rises through its halo; its glow lies over it.
+        let halo = [sub(), sub(), sub()];
         let panel = [sub(), sub(), sub()];
+        let glow = [sub(), sub(), sub()];
         let label_sub = sub();
         let drag_sub = sub();
 
@@ -791,6 +846,8 @@ impl DockView {
             widget: None,
             strip: None,
             panel,
+            glow,
+            halo,
             slot_subs: Vec::new(),
             badge_subs: Vec::new(),
             label_sub,
@@ -862,6 +919,13 @@ impl DockView {
             launcher: None,
             keys: false,
             badge_alpha: Spring::new(0.0, LABEL_RESPONSE),
+            lit: Vec::new(),
+            seen: BTreeSet::new(),
+            bounced: BTreeSet::new(),
+            light_at: None,
+            mark_at: Vec::new(),
+            light_pacer: Pacer::default(),
+            light_on: false,
         };
         dock.apply_size();
         dock.relayout();
@@ -971,7 +1035,7 @@ impl DockView {
     /// Show `items`; changes animate once the dock is on screen.
     pub fn set_items(&mut self, core: &Core<WlDock>, items: &[Item]) {
         row::merge(&mut self.slots, items, self.style.response, self.configured);
-        row::set_launching(&mut self.slots, &self.launching);
+        self.sync_bounces();
         self.sync_drag();
         if let Some((x, y)) = self.incoming.as_ref().map(|i| i.at) {
             self.dnd_motion(x, y);
@@ -995,6 +1059,7 @@ impl DockView {
                 indicator,
                 icon,
                 anims: Vec::new(),
+                mark: None,
             });
         }
         // The hovered app went: its label goes too.
@@ -1022,8 +1087,264 @@ impl DockView {
             return;
         }
         self.launching = apps.to_vec();
-        row::set_launching(&mut self.slots, &self.launching);
+        self.sync_bounces();
         self.kick();
+    }
+
+    // -- attention -----------------------------------------------------------
+
+    /// The attentions plugins set now (oldest first): what is new lights
+    /// up (and bounces), what went fades out.
+    pub fn set_attentions(&mut self, set: &[attention::Attention]) {
+        let now = anim::now();
+        attention::sync(&mut self.lit, set, now);
+        // Those faded out are forgotten.
+        let ids: Vec<u64> = self.lit.iter().map(|l| l.attention.id).collect();
+        self.seen.retain(|id| ids.contains(id));
+        self.bounced.retain(|id| ids.contains(id));
+        self.sync_bounces();
+        // One may hold the dock out, or have let it go.
+        self.sync_autohide();
+        self.kick();
+    }
+
+    /// Bounce the launching apps, and the items of attentions that
+    /// bounce: for ever (until cleared) as long as a launch, or their
+    /// hops once.
+    fn sync_bounces(&mut self) {
+        let s = self.style.attention;
+        let mut bouncing = self.launching.clone();
+        for l in self.lit.iter().filter(|l| l.gone.is_none()) {
+            let a = &l.attention;
+            if a.style(&s) != wl_shell_lua::AttentionStyle::Bounce {
+                continue;
+            }
+            if a.pulses == 0 {
+                bouncing.extend(a.items.iter().cloned());
+            } else if !self.bounced.contains(&a.id) {
+                let mut any = false;
+                for key in &a.items {
+                    any |= row::bounce(&mut self.slots, key, a.pulses);
+                }
+                // Not here yet: it bounces once it comes.
+                if any {
+                    self.bounced.insert(a.id);
+                }
+            }
+        }
+        row::set_launching(&mut self.slots, &bouncing);
+    }
+
+    /// Whether an attention holds the dock out.
+    fn attention_held(&self) -> bool {
+        (self.lit.iter()).any(|l| l.gone.is_none() && l.attention.reveal)
+    }
+
+    /// The latest attention that shows as a dot on the item `key`.
+    fn mark_of(&self, key: &str) -> Option<&Lit> {
+        let s = self.style.attention;
+        attention::latest(&self.lit, |l| {
+            l.attention.style(&s) == wl_shell_lua::AttentionStyle::Badge
+                && l.attention.items.iter().any(|k| k == key)
+        })
+    }
+
+    /// Show the attentions' light for now, where `place_all` last put
+    /// things: the panel's glow (the latest pulse), the halo over the
+    /// edge (the latest this dock hasn't been shown with) and the dots
+    /// on items. Commits the subsurfaces, not the dock.
+    fn place_light(&mut self) {
+        let now = anim::now();
+        attention::prune(&mut self.lit, now);
+        // Nothing lit, and cleared already.
+        if self.lit.is_empty() && !std::mem::replace(&mut self.light_on, false) {
+            return;
+        }
+        self.light_on |= !self.lit.is_empty();
+        let s = self.style.attention;
+        let theme = self.style.ui_theme.clone();
+        let frame = self.frame();
+        let m = self.style.metrics();
+        let scale = self.scale;
+        let radius = (self.style.panel_radius as f64)
+            .min(m.panel() / 2.0)
+            .floor();
+        let at = self.light_at;
+        // How long a light is rendered: long enough that its middle is
+        // as a long panel's (the middle slice is stretched), but never
+        // longer than the panel.
+        let rendered = |reach: f64, length: f64| {
+            let need = 2.0 * (reach.ceil() + radius) + 4.0;
+            match length >= need {
+                true => need,
+                false => length.floor().max(1.0),
+            }
+        };
+        let upright = |along: f64, across: f64| match frame.axis() {
+            shapes::Axis::Horizontal => (along, across),
+            shapes::Axis::Vertical => (across, along),
+        };
+        let along = |r: Rect| match frame.axis() {
+            shapes::Axis::Horizontal => r.w,
+            shapes::Axis::Vertical => r.h,
+        };
+
+        // The glow over the panel.
+        let pulse = wl_shell_lua::AttentionStyle::Pulse;
+        let glow = (at.filter(|a| a.panel_alpha > 0.0))
+            .zip(attention::latest(&self.lit, |l| {
+                l.attention.style(&s) == pulse
+            }))
+            .map(|(at, l)| (at, theme.rgba(l.attention.color), l.glow(now, &s)));
+        let glow = glow.and_then(|(at, color, alpha)| {
+            let reach = 1.5 * shapes::GLOW_SOFTNESS;
+            let len = rendered(reach, along(at.panel));
+            let (w, h) = upright(len, m.panel());
+            let key = ShapeKey::Glow {
+                w: w as i32,
+                h: h as i32,
+                radius: radius as i32,
+                color,
+                scale,
+            };
+            let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh)?;
+            Some((
+                at,
+                shape,
+                (w.floor(), h.floor()),
+                self.gate(alpha * at.panel_alpha),
+            ))
+        });
+        match glow {
+            Some((at, shape, rendered, alpha)) => shapes::place_panel(
+                &mut self.glow,
+                Some(&shape),
+                at.panel,
+                rendered,
+                frame.axis(),
+                scale as f64,
+                &IRect::round,
+                alpha,
+            ),
+            None => self.glow.iter_mut().for_each(Sub::clear),
+        }
+
+        // The halo over the edge.
+        let edge = match self.style.layout.position {
+            Position::Bottom => shadow::Edge::Bottom,
+            Position::Left => shadow::Edge::Left,
+            Position::Right => shadow::Edge::Right,
+        };
+        let halo = (at.filter(|a| a.halo_alpha > 0.0 && s.halo_strength > 0.0))
+            .zip(attention::latest(&self.lit, |l| {
+                !self.seen.contains(&l.attention.id)
+            }))
+            .map(|(at, l)| (at, theme.rgba(l.attention.color), l.halo(now, &s)));
+        let halo = halo.and_then(|(at, color, (alpha, k))| {
+            let reach = match frame.axis() {
+                shapes::Axis::Horizontal => at.strip.h,
+                shapes::Axis::Vertical => at.strip.w,
+            };
+            let len = rendered(reach, along(at.strip));
+            let key = ShapeKey::Halo {
+                len: len as i32,
+                depth: m.panel().round() as i32,
+                radius: radius as i32,
+                color,
+                reach: reach as i32,
+                edge,
+                scale,
+            };
+            let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh)?;
+            let rendered = upright(len, reach.floor());
+            Some((at, shape, rendered, self.gate(alpha * at.halo_alpha), k))
+        });
+        match halo {
+            Some((at, shape, rendered, alpha, k)) => shapes::place_halo(
+                &mut self.halo,
+                Some(&shape),
+                at.strip,
+                rendered,
+                edge,
+                k,
+                scale as f64,
+                alpha,
+            ),
+            None => self.halo.iter_mut().for_each(Sub::clear),
+        }
+
+        // The dots on items, at their icons' corners (toward the
+        // output's middle from a right dock).
+        let left = self.style.layout.position == Position::Right;
+        let marks: Vec<Option<(Rect, u32, f64)>> = (0..self.slot_subs.len())
+            .map(|i| {
+                let (r, shown) = self.mark_at.get(i).copied().flatten()?;
+                let slot = self.slots.get(i)?;
+                let l = self.mark_of(&slot.item.app_id)?;
+                let size = (m.icon * MARK).round().max(6.0) * r.h.min(r.w) / m.icon;
+                let inset = size * BADGE_INSET;
+                let cx = if left { r.x + inset } else { r.right() - inset };
+                let cy = r.y + inset;
+                let dot = Rect::new(cx - size / 2.0, cy - size / 2.0, size, size);
+                let alpha = self.gate(shown * l.envelope(now));
+                Some((dot, theme.rgba(l.attention.color), alpha))
+            })
+            .collect();
+        let base = (m.icon * MARK).round().max(6.0) as i32;
+        for (i, mark) in marks.into_iter().enumerate() {
+            let Some((dot, color, alpha)) = mark else {
+                if let Some(sub) = &mut self.slot_subs[i].mark {
+                    sub.clear();
+                }
+                continue;
+            };
+            let key = ShapeKey::Dots {
+                count: 1,
+                size: base,
+                color,
+                scale,
+            };
+            let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh);
+            if self.slot_subs[i].mark.is_none() {
+                let sub = Sub::new(&self.g, self.layer.wl_surface(), &self.no_input, &self.qh);
+                sub.place_below(self.label_sub.surface());
+                self.slot_subs[i].mark = Some(sub);
+            }
+            if let Some(sub) = &mut self.slot_subs[i].mark {
+                sub.present(shape.as_ref().map(|s| &s.buffer), dot, alpha);
+            }
+        }
+    }
+
+    /// When the attentions' light shows something else, if any shows
+    /// and the last frame is on screen. Once per tick.
+    pub fn light_tick_due(&mut self) -> Option<Duration> {
+        if !self.configured || self.light_at.is_none() {
+            return None;
+        }
+        let due = attention::due(&self.lit, anim::now(), &self.style.attention);
+        self.light_pacer.arm(due)
+    }
+
+    /// The light is due: show it for now. The next tick waits for this
+    /// frame to be shown.
+    pub fn light_tick(&mut self) {
+        self.light_pacer.fired();
+        if !self.configured {
+            return;
+        }
+        let had = self.lit.len();
+        self.place_light();
+        if !self.frame_pending {
+            self.request_frame();
+            self.anim_frame = true;
+        }
+        self.light_pacer.drew();
+        self.layer.commit();
+        // What faded out may have held the dock.
+        if self.lit.len() != had {
+            self.sync_autohide();
+        }
     }
 
     /// The item under the pointer.
@@ -2315,7 +2636,8 @@ impl DockView {
             || self.drag.is_some()
             || self.launcher.is_some()
             || self.drag_out_held
-            || self.keys;
+            || self.keys
+            || self.attention_held();
         // A drag from outside counts as the pointer.
         let pointer_in = self.pointer_in || self.incoming.is_some();
         let covered = !self.style.autohide.dodge || self.covered();
@@ -2568,6 +2890,7 @@ impl DockView {
     pub fn frame_done(&mut self, time: u32) {
         self.frame_pending = false;
         self.anim_pacer.shown();
+        self.light_pacer.shown();
         if std::mem::take(&mut self.anim_frame) {
             return;
         }
@@ -2689,6 +3012,28 @@ impl DockView {
             &IRect::round,
             panel_alpha,
         );
+        // The attentions' light: over the panel as it is, and over the
+        // edge where the resting panel hides. A dock out (or on its way
+        // out) has been shown with what is lit.
+        if self.shown.target >= 1.0 && self.shown.value >= 0.99 {
+            self.seen.extend(self.lit.iter().map(|l| l.attention.id));
+        }
+        let light_at = (!self.lit.is_empty()).then(|| {
+            let rest = self.lay(self.pointer.target, 0.0, true);
+            let (_, rest_u, rest_length) = self.panel_at(&rest.row, 0.0);
+            let reach = self.style.attention.halo_size.min(frame.across()).floor();
+            let hidden = (1.0 - self.shown.value).clamp(0.0, 1.0);
+            LightAt {
+                panel,
+                panel_alpha,
+                strip: frame.rect(rest_u, 0.0, rest_length, reach),
+                halo_alpha: match self.launcher {
+                    Some(_) => 0.0,
+                    None => hidden * present.min(1.0),
+                },
+            }
+        });
+        self.light_at = light_at;
         // Into the launcher's bar: the icons shrink into its center.
         let morph = (self.launcher.as_ref()).map_or(0.0, |l| l.morph.value.clamp(0.0, 1.0));
         let landing_app = (self.launcher.as_ref()).and_then(|l| l.landing.clone());
@@ -2710,6 +3055,7 @@ impl DockView {
         // Each slot's icon as drawn, for the badges.
         let mut icons: Vec<Option<Rect>> = vec![None; self.slots.len()];
         let mut anim_at: Vec<Option<(Rect, f64)>> = vec![None; self.slots.len()];
+        let mut mark_at: Vec<Option<(Rect, f64)>> = vec![None; self.slots.len()];
         let cache = self.cache.borrow();
         for (i, subs) in self.slot_subs.iter_mut().enumerate() {
             let (Some(slot), Some(cell)) = (self.slots.get(i), laid.cell(i)) else {
@@ -2780,6 +3126,9 @@ impl DockView {
                     // A tile's animated canvases go over it.
                     if key.tile.is_some() && alpha > 0.0 {
                         anim_at[i] = Some((r, alpha));
+                    }
+                    if alpha > 0.0 {
+                        mark_at[i] = Some((r, alpha));
                     }
                 }
                 _ => subs.icon.clear(),
@@ -2904,6 +3253,8 @@ impl DockView {
         drop(cache);
         self.anim_at = anim_at;
         self.place_anims(anim::now());
+        self.mark_at = mark_at;
+        self.place_light();
 
         // Input: the panel, and while magnified, the band the icons cover.
         // An autohiding dock reaches down to its edge, so the pointer
