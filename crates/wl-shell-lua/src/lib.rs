@@ -89,7 +89,7 @@ mod views;
 mod watch;
 mod windows_zones;
 
-pub use attention::{Attention, AttentionStyle, MAX_ATTENTIONS};
+pub use attention::{Attention, MAX_ATTENTIONS, MAX_TARGETS};
 pub use caps::{
     API, ActionDecl, Capabilities, PopupOn, Registry, SourceDecl, Span, Spans, WidgetCaps,
 };

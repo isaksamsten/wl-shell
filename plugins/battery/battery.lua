@@ -148,7 +148,7 @@ local function warn(lv)
 			value = pct,
 			sound = "battery-caution",
 		}, function()
-			dock.attention({ key = "battery", style = "pulse", color = RED, pulses = 0, reveal = true })
+			dock.attention({ key = "battery", color = RED, pulses = 0, reveal = true })
 		end)
 	else
 		post({
@@ -159,7 +159,7 @@ local function warn(lv)
 			value = pct,
 			sound = "battery-low",
 		}, function()
-			dock.attention({ key = "battery", style = "pulse", color = ORANGE, pulses = 3 })
+			dock.attention({ key = "battery", color = ORANGE, pulses = 3 })
 			pulses = pulses + 1
 			local mine = pulses
 			dock.timer(6000, function()

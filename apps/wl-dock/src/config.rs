@@ -789,29 +789,38 @@ fn topics<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AttentionConfig {
-    /// How far a hidden dock's halo reaches over the edge, px.
-    #[serde(deserialize_with = "halo_size")]
-    pub halo_size: u32,
-    /// The halo's peak opacity; 0: no halo.
+    /// How wide the light from one item is along the edge, px.
+    #[serde(deserialize_with = "light_width")]
+    pub width: u32,
+    /// How far it reaches out from the screen edge, px.
+    #[serde(deserialize_with = "light_height")]
+    pub height: u32,
+    /// Its peak opacity; 0: no light.
     #[serde(deserialize_with = "unit")]
-    pub halo_strength: f64,
-    /// No pulses or bounces: the halo and border just light up.
+    pub strength: f64,
+    /// No pulses: the light is just on.
     pub reduce_motion: bool,
 }
 
 impl Default for AttentionConfig {
     fn default() -> Self {
         Self {
-            halo_size: 32,
-            halo_strength: 0.6,
+            width: 120,
+            height: 120,
+            strength: 0.6,
             reduce_motion: false,
         }
     }
 }
 
-/// The halo's reach, 4 to 128 px.
-fn halo_size<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    de::bounded(d, 4, 128)
+/// The light's width, 16 to 512 px.
+fn light_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 16, 512)
+}
+
+/// The light's height, 16 to 256 px.
+fn light_height<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 16, 256)
 }
 
 /// A number from 0 to 1.
@@ -1592,27 +1601,28 @@ mod tests {
     fn attention() {
         let c = parse("").unwrap();
         assert_eq!(c.attention, AttentionConfig::default());
-        let c =
-            parse("[attention]\nhalo-size = 64\nhalo-strength = 1\nreduce-motion = true").unwrap();
+        let c = parse("[attention]\nwidth = 200\nheight = 64\nstrength = 1\nreduce-motion = true")
+            .unwrap();
+        let a = &c.attention;
         assert_eq!(
-            (
-                c.attention.halo_size,
-                c.attention.halo_strength,
-                c.attention.reduce_motion
-            ),
-            (64, 1.0, true)
+            (a.width, a.height, a.strength, a.reduce_motion),
+            (200, 64, 1.0, true)
         );
-        assert_eq!(
-            parse("[attention]\nhalo-strength = 0")
-                .unwrap()
-                .attention
-                .halo_strength,
-            0.0
-        );
+        let a = parse("[attention]\nstrength = 0").unwrap().attention;
+        assert_eq!(a.strength, 0.0);
+        let a = parse("[attention]\nwidth = 16\nheight = 256")
+            .unwrap()
+            .attention;
+        assert_eq!((a.width, a.height), (16, 256));
         for bad in [
-            "halo-size = 2",
-            "halo-size = 200",
-            "halo-strength = 1.5",
+            "width = 8",
+            "width = 600",
+            "height = 8",
+            "height = 300",
+            "strength = 1.5",
+            // Renamed, not kept.
+            "halo-size = 32",
+            "halo-strength = 0.6",
             "pulse = 1",
         ] {
             assert!(parse(&format!("[attention]\n{bad}")).is_err(), "{bad}");

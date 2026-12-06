@@ -1,20 +1,22 @@
-//! Attention: a plugin asks the host to draw the user's eye to it. The
-//! runtime only checks and carries what was asked for; how it shows (a
-//! pulsing panel, a bouncing or badged item, a glow over a hidden dock's
-//! edge) is the host's business.
+//! Attention: a plugin asks the host to draw the user's eye to some of
+//! its items, an app's or another plugin's. The runtime only checks and
+//! carries what was asked for; how it shows (a light rising from the
+//! screen edge where the items sit) is the host's business.
 //!
 //! | Function                 | Does                                                                     |
 //! | ------------------------ | ------------------------------------------------------------------------ |
 //! | `attention{…}`           | Sets the attention `key` (one per key: a new one replaces it).           |
 //! | `attention.clear(key)`   | Clears it; without a key, all of the plugin's.                           |
 //!
-//! `attention{ style = 'pulse', color = 'accent', pulses = 3, reveal =
-//! false, key = 'default' }`: `style` is `'pulse'`, `'bounce'`, `'badge'`
-//! or `'glow'` (only the glow over a hidden host surface's edge, nothing
-//! on a shown one); `color` a theme color's name or a CSS color; `pulses`
-//! how many times it pulses (or bounces) before it stays lit, 0 for ever;
-//! `reveal` also brings a hidden host surface back. A state's attentions
-//! are cleared when it goes (it fails, reloads or stops).
+//! `attention{ color = 'accent', app = 'foot', plugin = 'agent', pulses =
+//! 3, reveal = false, key = 'default' }`: `color` a theme color's name or
+//! a CSS color; `app` the app IDs whose items light up, and `plugin` the
+//! plugins' names whose items do (each a string or a list of up to
+//! `MAX_TARGETS`; with neither, the plugin's own items); `pulses` how
+//! many times it pulses before it stays lit, 0 for ever; `reveal` also
+//! brings a hidden host surface back. Unknown keys (`style`, from before)
+//! are ignored. A state's attentions are cleared when it goes (it fails,
+//! reloads or stops).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,55 +32,25 @@ pub const MAX_ATTENTIONS: usize = 16;
 pub const MAX_PULSES: u32 = 100;
 /// The longest key.
 const MAX_KEY: usize = 128;
+/// The most apps (or plugins) an attention names.
+pub const MAX_TARGETS: usize = 16;
+/// The longest app ID or plugin name it names.
+const MAX_TARGET: usize = 128;
 /// The key of an attention that names none.
 pub const DEFAULT_KEY: &str = "default";
-
-/// How an attention shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AttentionStyle {
-    /// The panel (or the glow over a hidden one's edge) breathes.
-    #[default]
-    Pulse,
-    /// The plugin's item bounces.
-    Bounce,
-    /// A dot on the plugin's item.
-    Badge,
-    /// Only the glow over a hidden host surface's edge; nothing while it
-    /// shows.
-    Glow,
-}
-
-impl AttentionStyle {
-    pub const ALL: [AttentionStyle; 4] = [
-        AttentionStyle::Pulse,
-        AttentionStyle::Bounce,
-        AttentionStyle::Badge,
-        AttentionStyle::Glow,
-    ];
-
-    /// Its name in Lua.
-    pub fn name(self) -> &'static str {
-        match self {
-            AttentionStyle::Pulse => "pulse",
-            AttentionStyle::Bounce => "bounce",
-            AttentionStyle::Badge => "badge",
-            AttentionStyle::Glow => "glow",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.name() == name)
-    }
-}
 
 /// An attention a plugin set (`attention{…}`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attention {
     /// One per key and plugin.
     pub key: String,
-    pub style: AttentionStyle,
+    /// The app IDs whose items light up.
+    pub apps: Vec<String>,
+    /// The plugins' names whose items light up. With no apps and no
+    /// plugins, the setting plugin's own items do.
+    pub plugins: Vec<String>,
     pub color: Color,
-    /// Pulses (or bounces) before it stays lit; 0: for ever.
+    /// Pulses before it stays lit; 0: for ever.
     pub pulses: u32,
     /// A hidden host surface comes back (and stays) while it is set.
     pub reveal: bool,
@@ -128,14 +100,43 @@ pub(crate) fn read(opts: Option<&Table>) -> mlua::Result<Attention> {
     if key.is_empty() || key.len() > MAX_KEY {
         return Err(err(format!("key: expected 1 to {MAX_KEY} bytes")));
     }
-    let style = match string("style")? {
-        None => AttentionStyle::default(),
-        Some(s) => AttentionStyle::from_name(&s).ok_or_else(|| {
-            err(format!(
-                "style: expected 'pulse', 'bounce', 'badge' or 'glow', got {s:?}"
-            ))
-        })?,
+    let targets = |k: &str| -> mlua::Result<Vec<String>> {
+        let one = |v: Value| -> mlua::Result<String> {
+            match v {
+                Value::String(s) => {
+                    let s = s.to_string_lossy();
+                    match (1..=MAX_TARGET).contains(&s.len()) {
+                        true => Ok(s),
+                        false => Err(err(format!("{k}: expected 1 to {MAX_TARGET} bytes"))),
+                    }
+                }
+                v => Err(err(format!(
+                    "{k}: expected a string or a list of strings, got {}",
+                    v.type_name()
+                ))),
+            }
+        };
+        match get(k)? {
+            Value::Nil => Ok(Vec::new()),
+            Value::Table(t) => {
+                let n = t.raw_len();
+                if n > MAX_TARGETS {
+                    return Err(err(format!("{k}: at most {MAX_TARGETS}")));
+                }
+                let mut out = Vec::with_capacity(n);
+                for v in t.sequence_values::<Value>() {
+                    let s = one(v?)?;
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                Ok(out)
+            }
+            v => Ok(vec![one(v)?]),
+        }
     };
+    let apps = targets("app")?;
+    let plugins = targets("plugin")?;
     let color = match string("color")? {
         None => Color::Theme(crate::ui::ThemeColor::Accent),
         Some(s) => Color::parse(&s).map_err(|e| err(format!("color: {e}")))?,
@@ -168,7 +169,8 @@ pub(crate) fn read(opts: Option<&Table>) -> mlua::Result<Attention> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     Ok(Attention {
         key,
-        style,
+        apps,
+        plugins,
         color,
         pulses,
         reveal,
@@ -227,7 +229,7 @@ mod tests {
     fn defaults() {
         let a = read_code("return nil").unwrap();
         assert_eq!(a.key, DEFAULT_KEY);
-        assert_eq!(a.style, AttentionStyle::Pulse);
+        assert!(a.apps.is_empty() && a.plugins.is_empty());
         assert_eq!(a.color, Color::Theme(crate::ui::ThemeColor::Accent));
         assert_eq!((a.pulses, a.reveal), (3, false));
         // Each one is another.
@@ -236,18 +238,23 @@ mod tests {
 
     #[test]
     fn reading() {
-        let a = read_code(
-            "return { style = 'badge', color = '#e5a50a', pulses = 0, reveal = true, key = 'agent' }",
-        )
-        .unwrap();
-        assert_eq!(a.style, AttentionStyle::Badge);
+        let a = read_code("return { color = '#e5a50a', pulses = 0, reveal = true, key = 'agent' }")
+            .unwrap();
         assert_eq!(a.color, Color::Rgba(0xe5a50aff));
         assert_eq!((a.pulses, a.reveal, a.key.as_str()), (0, true, "agent"));
         assert_eq!(read_code("return { pulses = 2.0 }").unwrap().pulses, 2);
-        let glow = read_code("return { style = 'glow' }").unwrap();
-        assert_eq!(glow.style, AttentionStyle::Glow);
+        let a = read_code("return { app = 'foot' }").unwrap();
+        assert_eq!((a.apps, a.plugins), (vec!["foot".to_string()], vec![]));
+        let a = read_code("return { app = { 'foot', 'kitty' } }").unwrap();
+        assert_eq!(a.apps, ["foot", "kitty"]);
+        let a = read_code("return { plugin = 'agent' }").unwrap();
+        assert_eq!((a.apps, a.plugins), (vec![], vec!["agent".to_string()]));
+        // `style` is from before: ignored, as other unknown keys are.
+        assert!(read_code("return { style = 'x' }").is_ok());
         let e = |code: &str| read_code(code).unwrap_err().to_string();
-        assert!(e("return { style = 'shake' }").contains("style"));
+        assert!(e("return { app = 3 }").contains("app"));
+        assert!(e("return { app = '' }").contains("app"));
+        assert!(e("return { plugin = { 'agent', 3 } }").contains("plugin"));
         assert!(e("return { color = 'nope' }").contains("color"));
         assert!(e("return { pulses = -1 }").contains("pulses"));
         assert!(e("return { pulses = 1.5 }").contains("pulses"));

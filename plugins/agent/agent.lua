@@ -409,7 +409,8 @@ local function ask(msg, reply)
 	dock.area.open({
 		key = p.key,
 		kind = "prompt",
-		attention = { color = opts.color, pulses = 3 },
+		-- From the terminal's item; without one, the agent's own (or the whole dock).
+		attention = { color = opts.color, pulses = 3, app = opts.terminal },
 	})
 end
 
@@ -450,7 +451,7 @@ local function notify(msg)
 			return
 		end
 		-- No notifications plugin: the dock lights up for a moment.
-		dock.attention({ key = "notify", style = "pulse", color = opts.notify, pulses = 3 })
+		dock.attention({ key = "notify", color = opts.notify, pulses = 3, app = opts.terminal })
 		dock.timer(6000, function()
 			dock.attention.clear("notify")
 		end)

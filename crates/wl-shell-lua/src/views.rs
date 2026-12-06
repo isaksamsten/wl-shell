@@ -462,7 +462,7 @@ mod tests {
         );
         let a = area(
             "return { key = 'perm-42', kind = 'prompt', priority = 'high',
-                      attention = { color = '#e5a50a', key = 'ignored' } }",
+                      attention = { color = '#e5a50a', key = 'ignored', app = 'foot' } }",
         )
         .unwrap();
         assert_eq!(
@@ -472,11 +472,12 @@ mod tests {
         let att = a.attention.unwrap();
         assert_eq!(att.key, "area:perm-42");
         assert_eq!(att.color, crate::ui::Color::Rgba(0xe5a50aff));
+        assert_eq!(att.apps, ["foot"]);
         let e = |code: &str| area(code).unwrap_err().to_string();
         assert!(e("return { kind = 'popup' }").contains("kind"));
         assert!(e("return { priority = 'low' }").contains("priority"));
         assert!(e("return { attention = 1 }").contains("attention"));
-        assert!(e("return { attention = { style = 'x' } }").contains("style"));
+        assert!(e("return { attention = { app = 3 } }").contains("app"));
     }
 
     #[test]

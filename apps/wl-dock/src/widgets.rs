@@ -55,10 +55,12 @@
 //! fails, reloads or stops answers its open asks "no answer".
 //!
 //! Attention (`dock.attention{…}`) is kept by instance and key, in the
-//! order it was set (`attentions`, which says which items each is on: a
-//! plugin table's are its shared standalone widgets'); a state that goes
-//! clears its own, and so does an instance that is no longer configured.
-//! `Effect::attention` says they changed.
+//! order it was set (`attentions`, which says which items each is on:
+//! its `app`s' and the items of each running instance of its `plugin`s;
+//! with neither, the setter's own, where a plugin table's are its shared
+//! standalone widgets'); a state that goes clears its own, and so does an
+//! instance that is no longer configured. `Effect::attention` says they
+//! changed, also when an instance starts or stops (its items may be lit).
 //!
 //! Banners (`dock.banner.show{…}`) are kept in a stack (banners.rs) and
 //! areas (`dock.area.open{…}`) in a queue (areas.rs), by instance and
@@ -454,6 +456,8 @@ pub struct Widgets {
     /// The standalone widgets that share a plugin table's state, by
     /// plugin: (instance, plugin).
     shared: Vec<(String, String)>,
+    /// Every instance configured, and its plugin: (instance, plugin).
+    plugins: Vec<(String, String)>,
     /// The banners plugins show.
     banners: banners::Stack,
     /// The areas plugins opened, and when each was (`anim::now`).
@@ -485,6 +489,9 @@ impl Widgets {
         let ids: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
         self.shared = (specs.iter())
             .filter(|s| s.shared && s.role == Role::Widget)
+            .map(|s| (s.id.clone(), s.plugin.clone()))
+            .collect();
+        self.plugins = (specs.iter())
             .map(|s| (s.id.clone(), s.plugin.clone()))
             .collect();
         runtime.configure(specs);
@@ -966,6 +973,8 @@ impl Widgets {
             Event::Loaded { instance, caps } => {
                 let widget = caps.widget.clone().unwrap_or_default();
                 self.registry.insert(&instance, caps);
+                // Attentions naming its plugin light its items now.
+                fx.attention = self.attending();
                 fx.spans = self.set_span(&instance, Some(widget.span));
                 self.ask_label(&instance);
                 self.ask_icon(&instance);
@@ -977,6 +986,7 @@ impl Widgets {
             }
             Event::Failed { instance, .. } => {
                 self.registry.remove(&instance);
+                fx.attention = self.attending();
                 if let Some(key) = instance_key(&instance) {
                     fx.popup = Some((key, None));
                 }
@@ -1187,16 +1197,42 @@ impl Widgets {
             .collect()
     }
 
+    /// Whether any attention is set (or waits with an area): which items
+    /// they light may change as instances come and go.
+    fn attending(&self) -> bool {
+        !self.attentions.is_empty() || self.areas.waiting().next().is_some()
+    }
+
+    /// The keys of the items an attention `instance` set lights: those
+    /// of `a`'s apps, and the items of every running instance of its
+    /// plugins; with neither, `instance`'s own.
+    fn lit_items(&self, instance: &str, a: &Attention) -> Vec<String> {
+        if a.apps.is_empty() && a.plugins.is_empty() {
+            return self.items_of(instance);
+        }
+        let mut items: Vec<String> = a.apps.clone();
+        for plugin in &a.plugins {
+            let running = (self.plugins.iter())
+                .filter(|(i, p)| p == plugin && self.registry.get(i).is_some())
+                .flat_map(|(i, _)| self.items_of(i));
+            for key in running {
+                if !items.contains(&key) {
+                    items.push(key);
+                }
+            }
+        }
+        items
+    }
+
     /// The attentions set, oldest first, as the docks show them: the
     /// plugins' own, and those of the areas waiting in the queue.
     pub fn attentions(&self) -> Vec<attention::Attention> {
         let shown = |instance: &str, a: &Attention, since: f64| attention::Attention {
             id: a.serial,
-            style: a.style,
             color: a.color,
             pulses: a.pulses,
             reveal: a.reveal,
-            items: self.items_of(instance),
+            items: self.lit_items(instance, a),
             since,
         };
         let own = (self.attentions.iter()).map(|h| shown(&h.instance, &h.attention, h.since));
@@ -1765,12 +1801,13 @@ mod tests {
     }
 
     /// Attention from a plugin table's state is on its shared standalone
-    /// widget's item, from an app's widget on the app; set again by key
-    /// it is a new one, the latest last; and it goes when cleared, or
-    /// when its state goes.
+    /// widget's item, from an app's widget on the app; `app` lights apps,
+    /// `plugin` the items of each of its running instances, both together;
+    /// a plugin that starts later is picked up. Set again by key it is a
+    /// new one, the latest last; and it goes when cleared, or when its
+    /// state goes.
     #[test]
     fn attentions_on_the_plugins_items() {
-        use wl_shell_lua::AttentionStyle;
         let dir = std::env::temp_dir().join(format!("wl-dock-attention-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1780,7 +1817,9 @@ mod tests {
                label = function() return 'Bell' end,
                on_message = function(msg)
                  if msg.topic == 'bell.quiet' then dock.attention.clear('ring') return end
-                 dock.attention{ key = 'ring', style = msg.payload, color = '#e5a50a', pulses = 2 }
+                 local t = msg.payload
+                 t.key, t.color, t.pulses = 'ring', '#e5a50a', 2
+                 dock.attention(t)
                end,
              }",
         )
@@ -1791,11 +1830,18 @@ mod tests {
                       label = function() return 'x' end }",
         )
         .unwrap();
-        let c = parse(&format!(
+        std::fs::write(
+            dir.join("late.lua"),
+            "return { label = function() return 'late' end }",
+        )
+        .unwrap();
+        let config = format!(
             "[plugin.bell]\npath = '{0}/bell.lua'\n[widget.bell]\n\
-             [plugin.app]\npath = '{0}/app.lua'\n[app.foot]\nwidget = 'app'",
+             [plugin.app]\npath = '{0}/app.lua'\n[app.foot]\nwidget = 'app'\n\
+             [plugin.late]\npath = '{0}/late.lua'\n",
             dir.display()
-        ));
+        );
+        let c = parse(&config);
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -1819,33 +1865,53 @@ mod tests {
             w.registry.get("plugin:bell").is_some() && w.attentions().len() == 1
         });
         // The app's widget (and the plugin table of the same plugin,
-        // which isn't kept, so its setup's attention went with it).
+        // which isn't kept, so its setup's attention went with it). Its
+        // `style` is from before: ignored.
         let app = w.attentions().remove(0);
-        assert_eq!((app.style, app.pulses), (AttentionStyle::Bounce, 0));
+        assert_eq!(app.pulses, 0);
         assert_eq!(app.items, ["foot"]);
-        let ring = |w: &mut Widgets, style: &str| {
-            let m = Message::new("bell.ring", serde_json::json!(style), "socket");
+        let ring = |w: &mut Widgets, payload: serde_json::Value| {
+            let m = Message::new("bell.ring", payload, "socket");
             assert_eq!(w.emit(m, None), 1);
         };
-        ring(&mut w, "badge");
+        let last = |w: &Widgets| w.attentions().pop().unwrap();
+        // Neither `app` nor `plugin`: its own.
+        ring(&mut w, serde_json::json!({}));
         until(&mut w, &|w| w.attentions().len() == 2);
-        let bell = w.attentions().pop().unwrap();
+        let bell = last(&w);
         assert_eq!(bell.items, [dock::widget_key("bell")]);
         assert_eq!(bell.color, wl_shell_lua::ui::Color::Rgba(0xe5a50aff));
-        // Again by key: a new one, the latest.
-        ring(&mut w, "pulse");
-        until(&mut w, &|w| {
-            w.attentions()
-                .last()
-                .is_some_and(|a| a.style == AttentionStyle::Pulse)
-        });
+        // Again by key: a new one, the latest; on an app.
+        ring(&mut w, serde_json::json!({ "app": "kitty" }));
+        until(&mut w, &|w| last(w).items == ["kitty"]);
         assert_eq!(w.attentions().len(), 2);
-        assert_ne!(w.attentions()[1].id, bell.id);
+        assert_ne!(last(&w).id, bell.id);
+        // On a plugin: the items of each of its instances (the plugin
+        // table's has none).
+        ring(&mut w, serde_json::json!({ "plugin": "app" }));
+        until(&mut w, &|w| last(w).items == ["foot"]);
+        // Both.
+        ring(
+            &mut w,
+            serde_json::json!({ "app": ["kitty"], "plugin": ["bell"] }),
+        );
+        let both = vec!["kitty".to_string(), dock::widget_key("bell")];
+        until(&mut w, &|w| last(w).items == both);
+        // A plugin not running yet: nothing (the whole dock), until it
+        // starts.
+        ring(&mut w, serde_json::json!({ "plugin": "late" }));
+        until(&mut w, &|w| last(w).items.is_empty());
+        let later = format!("{config}[app.kitty]\nwidget = 'late'\n");
+        let more = super::specs(&parse(&later), None, &["bell".to_string()]);
+        w.configure(more);
+        until(&mut w, &|w| last(w).items == ["kitty"]);
+        w.configure(specs.clone());
+        until(&mut w, &|w| last(w).items.is_empty());
         let quiet = Message::new("bell.quiet", serde_json::Value::Null, "socket");
         w.emit(quiet, None);
         until(&mut w, &|w| w.attentions().len() == 1);
         // Its state goes: so does its attention.
-        ring(&mut w, "badge");
+        ring(&mut w, serde_json::json!({}));
         until(&mut w, &|w| w.attentions().len() == 2);
         w.configure(specs.into_iter().filter(|s| s.plugin != "bell").collect());
         until(&mut w, &|w| w.attentions().len() == 1);

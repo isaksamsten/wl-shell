@@ -409,12 +409,12 @@ fn a_hook_error_keeps_the_state() {
 /// limited per state, and cleared when the state goes.
 #[test]
 fn attentions_are_set_and_cleared() {
-    use wl_shell_lua::{AttentionStyle, MAX_ATTENTIONS};
+    use wl_shell_lua::MAX_ATTENTIONS;
     let (rt, recv) = runtime();
     let source = "return {
           setup = function(opts) dock.attention{ key = 'setup', color = '#ff0000', pulses = opts.n } end,
           label = function()
-            dock.attention{ key = 'agent', style = 'bounce', reveal = true }
+            dock.attention{ key = 'agent', app = 'foot', reveal = true }
             dock.attention.clear('setup')
             dock.attention.clear('never set')
             local ok, e = pcall(function()
@@ -456,8 +456,8 @@ fn attentions_are_set_and_cleared() {
     assert!(label.contains("more than 16"), "{label}");
     let agent = got[0].1.as_ref().unwrap();
     assert_eq!(
-        (got[0].0.as_str(), agent.style, agent.reveal),
-        ("agent", AttentionStyle::Bounce, true)
+        (got[0].0.as_str(), agent.apps.as_slice(), agent.reveal),
+        ("agent", ["foot".to_string()].as_slice(), true)
     );
     assert_eq!(got[1], ("setup".to_string(), None));
     // Then as many as fit.

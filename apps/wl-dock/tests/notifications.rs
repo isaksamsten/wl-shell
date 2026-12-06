@@ -20,8 +20,8 @@ use serde_json::json;
 use wl_shell_lua::channel::PopupEvent;
 use wl_shell_lua::ui::{Cmd, Color, Drive, Easing, Kind, Node};
 use wl_shell_lua::{
-    AreaKind, AttentionStyle, Banner, BannerPriority, Event, InstanceSpec, Message, Reply,
-    RequestId, RequestKind, Role, Runtime, Settings, Source, View,
+    AreaKind, Attention, Banner, BannerPriority, Event, InstanceSpec, Message, Reply, RequestId,
+    RequestKind, Role, Runtime, Settings, Source, View,
 };
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream};
@@ -269,12 +269,10 @@ impl Plugin {
         })
     }
 
-    /// The `unread` attention changed: its style, if it is set.
-    fn unread_style(&self) -> Option<AttentionStyle> {
+    /// The `unread` attention changed: it, if it is set.
+    fn unread_set(&self) -> Option<Attention> {
         self.take("an attention", |e| match e {
-            Event::Attention { key, attention, .. } if key == "unread" => {
-                Some(attention.as_ref().map(|a| a.style))
-            }
+            Event::Attention { key, attention, .. } if key == "unread" => Some(attention.clone()),
             _ => None,
         })
     }
@@ -423,8 +421,8 @@ fn a_notification_server_in_the_dock() {
     assert!(empty.cards().is_empty(), "{:?}", empty.still);
     assert_eq!((empty.key.as_str(), empty.hover()), ("stack:0", None));
 
-    // A notification: a banner for the default time, and the dock glows
-    // (only over its edge while hidden: its card drops onto the stack).
+    // A notification: a banner for the default time, and the dock lights
+    // up from the plugin's own item (its card drops onto the stack too).
     let id = notify(&client, 0, "Hello", "<b>World</b>", &[], Hints::new(), -1);
     assert_eq!(id, 1);
     let b = p.banner("n1");
@@ -432,7 +430,8 @@ fn a_notification_server_in_the_dock() {
         (b.timeout, b.priority),
         (Some(Duration::from_millis(3000)), BannerPriority::Normal)
     );
-    assert_eq!(p.unread_style(), Some(AttentionStyle::Glow));
+    let lit = p.unread_set().expect("the unread light");
+    assert!(lit.apps.is_empty() && lit.plugins.is_empty(), "{lit:?}");
     let shown = p.tree(View::Banner("n1".into()));
     for want in ["Demo", "Hello", "<b>World</b>"] {
         assert!(shown.iter().any(|t| t == want), "{want}: {shown:?}");
@@ -705,10 +704,30 @@ fn a_notification_server_in_the_dock() {
         matches!(e, Event::Loaded { .. }).then_some(())
     });
     assert!(p.label().contains("1 new"), "{}", p.label());
+    // A sender with a desktop entry: the light is on its app.
+    p.forget(|e| matches!(e, Event::Attention { .. }));
+    let foot = Hints::from([("desktop-entry", Value::from("foot"))]);
+    let id = notify(&client, 0, "From foot", "", &[], foot, -1);
+    p.banner(&format!("n{id}"));
+    let lit = p.unread_set().expect("the unread light");
+    assert_eq!(lit.apps, ["foot"], "{lit:?}");
     assert_eq!(p.message("notifications.toggle", json!(true), true), "open");
     let shown = p.tree(View::Area("history".into()));
     assert!(shown.iter().any(|t| t == "Remember me"), "{shown:?}");
     // New ones come after it.
     assert!(notify(&client, 0, "Next", "", &[], Hints::new(), -1) > id);
+
+    // `attention = false`: no light, however many come.
+    p.rt.configure(vec![spec(json!({ "persist": true, "attention": false }))]);
+    p.take("a reload", |e| {
+        matches!(e, Event::Loaded { .. }).then_some(())
+    });
+    p.forget(|e| matches!(e, Event::Attention { .. }));
+    let id = notify(&client, 0, "Dark", "", &[], Hints::new(), -1);
+    p.banner(&format!("n{id}"));
+    p.none(
+        "a light",
+        |e| matches!(e, Event::Attention { key, attention: Some(_), .. } if key == "unread"),
+    );
     let _ = std::fs::remove_dir_all(&state);
 }

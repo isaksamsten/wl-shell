@@ -423,8 +423,8 @@ bundled plugins' options, and a guide and reference for writing plugins.
 The bundled `notifications` plugin is a notification server, in place of
 mako, dunst or swaync (stop yours first: only one program can own the
 name). Notifications rise out of the dock as banners, stack above it, and
-go into a history that opens out of the dock, with do not disturb. A
-hidden dock glows at the screen edge while something is unread.
+go into a history that opens out of the dock, with do not disturb. The
+dock lights up from the card stack while something is unread.
 
 ```toml
 [plugin.notifications]
@@ -443,6 +443,23 @@ wl-dock emit --topic notifications.dnd      # Do not disturb on or off
 See [PLUGINS.md](PLUGINS.md#notifications) for notification options and
 the [messages](PLUGINS.md#messages), [banners](PLUGINS.md#banners) and
 [areas](PLUGINS.md#areas) that your own plugins can use.
+
+### Attention
+
+Plugins draw the eye with a light rising from the screen edge, from the
+items that want you (the notification stack, the terminal an agent waits
+in), or from the whole dock. It looks the same whether the dock is
+hidden or shown, and stays until the plugin clears it.
+
+```toml
+[attention]
+width = 120                    # The light along the edge from one item, px; 16–512
+height = 120                   # How far it reaches out from the screen edge, px; 16–256
+strength = 0.6                 # Its peak opacity; 0–1 (0: no light)
+reduce-motion = false          # No pulses: the light is just on
+```
+
+See [PLUGINS.md](PLUGINS.md#attention) for `dock.attention{…}`.
 
 ### Per-folder settings
 

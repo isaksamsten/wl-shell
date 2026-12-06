@@ -297,7 +297,7 @@ doesn't find it by name, copy it to `~/.config/wl-dock/plugins/` or point
 | `span`         | `"normal"`                                | `"wide"` or `"extra-wide"`: on a bottom dock, the tile is wider, with the next event today (when extra-wide, also the one after it) beside the page, or the weekday when none is left. Side docks keep square tiles |
 | `reminders`    | `"auto"`                                  | Show events' reminders as banners: `true`, `false`, or `"auto"` (unless `evolution-alarm-notify` runs). Alarms up to a week ahead are seen                                                                          |
 | `snooze`       | `5`                                       | Minutes **Snooze** puts a reminder off (1–240)                                                                                                                                                                      |
-| `attention`    | `"flick"`                                 | How a new reminder shows: `"flick"` (the page's corner flicks; on an app, `"bounce"`), `"bounce"`, `"pulse"`, `"badge"` or `"none"`. All but `"none"` glow over a hidden dock until the popup opens              |
+| `attention`    | `true`                                    | Light the dock from the item when a reminder comes, until the popup opens. The page's corner flicks either way                                                                                                     |
 
 In `open` and `calendar_app`, `{title}`, `{url}`, `{uid}`, `{location}`,
 `{start}`, `{date}`, `{calendar}` (the EDS source UID) and `{event}` (GNOME
@@ -474,8 +474,9 @@ the name. The plugin implements the
 - **Do not disturb:** no banners, sounds or attention, but for critical
   notifications; everything still goes into the history.
 
-New notifications draw the eye until the history opens (the `attention`
-option), and over a hidden dock, glow at the screen edge.
+A new notification's card drops onto the stack, and the dock lights up
+from the stack while something is unread, until the history opens (the
+`attention` option).
 
 | Option      | Default     | Meaning                                                                                                                                                                                                                                 |
 | ----------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -485,7 +486,7 @@ option), and over a hidden dock, glow at the screen edge.
 | `color`     | `"accent"`  | Attention color                                                                                                                                                                                                                         |
 | `critical`  | `"#e01b24"` | Critical notifications' color                                                                                                                                                                                                           |
 | `sounds`    | `true`      | Play the sounds notifications ask for                                                                                                                                                                                                   |
-| `attention` | `"drop"`    | `"drop"` (the new card drops onto the stack, and a hidden dock glows at its edge; `"bounce"` means it too), `"pulse"` (the drop, and the panel pulses, then stays lit), `"badge"` (the drop, and a dot on the tile), `"none"` (neither) |
+| `attention` | `true`      | Light the dock from the stack while something is unread (see [Attention](#attention)); the new card drops onto the stack either way                                                                                                    |
 | `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three                                                                                                                     |
 
 Other plugins post through [messages](#messages) rather than D-Bus:
@@ -802,45 +803,57 @@ the messages did.
 
 ### Attention
 
-A plugin draws the eye to itself with `dock.attention{…}`, and stops with
+A plugin draws the eye with `dock.attention{…}`, and stops with
 `dock.attention.clear(key)`:
 
 ```lua
 dock.attention{
-  style = 'pulse',     -- 'pulse', 'bounce', 'badge' or 'glow'
   color = 'accent',    -- A theme color or a CSS color ('#e5a50a')
-  pulses = 3,          -- Pulses (or hops) before it stays lit; 0: for ever
+  app = 'foot',        -- Light these apps' items: an app ID, or a list of them
+  plugin = 'agent',    -- Light these plugins' items: a plugin's name, or a list
+  pulses = 3,          -- Pulses before it stays lit; 0: for ever
   reveal = false,      -- Also bring a hidden dock back, and hold it
   key = 'build',       -- One attention per key; a new one replaces it
 }
 dock.attention.clear('build')   -- Without a key: all of the plugin's
 ```
 
-- **`pulse`**: the panel's border and shadow take the color and breathe,
-  about 1.2 s a pulse, then stay lit until cleared.
-- **`bounce`**: the plugin's item hops like a launching app: its
-  standalone widget's (`@name`), or on an app, the app's. With
-  `pulses = 0` it hops until cleared.
-- **`badge`**: a dot in the color at the item's corner, until cleared.
-- **`glow`**: nothing on a shown dock; only the glow over a hidden one's
-  edge (below). For a plugin that moves its own tile instead, as
-  `notifications` drops a card onto its stack. With `reveal = true` the
-  dock comes back and then nothing shows on it, as asked.
-- **A hidden dock** (autohide) glows, whatever the style: light in the
-  color rises over the screen edge from where the panel hides, breathing
-  as a pulse does, then stays dimly lit until the attention is cleared or
-  the dock is shown. The dock rises through it, and a pulse's glow
-  becomes the panel's colored border. The glow takes no clicks; resting
-  the pointer on the edge reveals the dock as before.
-- With several, the latest one's color shows. Clearing fades the light
-  out. Every attention ends with the state that set it: when the plugin
-  fails, reloads or stops. At most 16 are set at once per plugin.
+- **The light** rises from the screen edge where the dock sits (sideways
+  from a side dock), in the color. It is the same whether the dock is
+  hidden or shown: a shown dock lies in front of it, so it shows around
+  and above the panel. It takes no clicks; resting the pointer on the
+  edge reveals a hidden dock as before. It says _who_; the banner or
+  prompt that goes with it says _what_.
+- **From an item**: centered on it, `width` wide and reaching `height`
+  out from the edge. It follows the item as the row moves. The items are
+  those of `app` (matched as the dock matches its items) and of `plugin`
+  (every running instance of it: an app's widget lights the app, a
+  standalone widget its `@name`), together. With neither, the plugin's
+  own: its standalone widget's, or on an app, the app's. A plugin can
+  light any app, or another plugin; one that starts later picks up the
+  light.
+- **From the whole dock**, when none of its items is in that dock: along
+  the dock, falling off past each end.
+- It swells to `height` at full strength and sinks back, about 1.2 s a
+  pulse, `pulses` times, then stays lit (dimmer, and a little lower, but
+  still past a shown panel) until the plugin clears it. Showing the dock
+  doesn't clear it: plugins decide when (`notifications` when its
+  history opens, `calendar` when its popup does).
+- **Several at once**: each item gets its own light, and lights that
+  overlap blend. Two on one item: the latest one's color shows there;
+  several from the whole dock: the latest one's. A whole-dock light next
+  to item lights shows at half strength. At most 8 show on a dock (the
+  latest).
+- Clearing fades the light out. Every attention ends with the state that
+  set it: when the plugin fails, reloads or stops. At most 16 are set at
+  once per plugin. Unknown keys (such as an old `style`) are ignored.
 
 ```toml
 [attention]
-halo-size = 32          # How far the glow reaches over the edge, px; 4–128
-halo-strength = 0.6     # Its peak opacity; 0–1 (0: no glow)
-reduce-motion = false   # Nothing breathes or bounces: the glow and border just light up, bounces are dots
+width = 120             # The light along the edge from one item, px; 16–512
+height = 120            # How far it reaches out from the screen edge, px; 16–256
+strength = 0.6          # Its peak opacity; 0–1 (0: no light)
+reduce-motion = false   # No pulses: the light is just on
 ```
 
 ### Banners
@@ -1174,7 +1187,7 @@ error in `items()`, or in the `emit` call.
 | `dock.tz.*`                        | `os.time` and `os.date` in any time zone. See [Time zones](#time-zones)                                                                                             |
 | `dock.emit(topic, payload)`        | Send a message to the other plugins that take `topic`. See [Messages](#messages)                                                                                    |
 | `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                     |
-| `dock.attention{…}`                | Draw the eye to the plugin: a pulsing panel, a bouncing or badged item, a glow over a hidden dock's edge. See [Attention](#attention)                               |
+| `dock.attention{…}`                | Draw the eye: a light rising from the screen edge, from the plugin's items, apps' or other plugins'. See [Attention](#attention)                                    |
 | `dock.attention.clear(key)`        | Clear the attention `key`; without one, all of the plugin's                                                                                                         |
 | `dock.banner.show{…}`              | Show (or update) a banner; its tree comes from `banner(key)`. See [Banners](#banners)                                                                               |
 | `dock.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |

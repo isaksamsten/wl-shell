@@ -2,15 +2,17 @@
 //!
 //! A layer surface anchored to the dock's edge and both sides, spanning
 //! the output, as thick as the fully magnified icons plus the label (see
-//! layout.rs), so magnifying never resizes it. The surface itself shows a
+//! layout.rs), so magnifying never resizes it, and at least as thick as
+//! the attention light's `height`. The surface itself shows a
 //! transparent pixel; its input region is the panel, plus the band the
 //! magnified icons cover while hovered, so clicks elsewhere go through.
 //!
 //! Everything else is a sync subsurface scaled with a viewport, in
-//! stacking order: the panel (three slices, so it can grow along the dock
-//! without stretching its corners), per slot an indicator and the icon,
-//! and the hovered app's label on top. Each frame moves them all and then
-//! commits the parent once.
+//! stacking order: the attention lights (three slices each), the panel
+//! (three slices, so it can grow along the dock without stretching its
+//! corners), per slot an indicator and the icon, and the hovered app's
+//! label on top. Each frame moves them all and then commits the parent
+//! once.
 //!
 //! Movement runs on springs, advanced on frame callbacks by the time
 //! measured since the last one: `hover` (magnification growing in and
@@ -86,17 +88,21 @@
 //! hovered. Its strip and its folders' popups open without a grab; the
 //! highlight steps through the strip's windows in MRU order.
 //!
-//! Attention (attention.rs, from plugins): a pulse lights the panel with
-//! a colored border and glow (three slices over it), a bounce hops the
-//! plugin's items, a badge puts a dot at their corners. A hidden dock
-//! stays mapped and shows a halo: three slices along the edge where the
-//! resting panel hides, breathing by their opacity and by how far they
-//! reach over the edge (a viewport, not a repaint). The light is paced
-//! on its own timer (`light_tick`, at most 60 a second, none once it is
-//! steady), and `reveal` holds the dock out.
+//! Attention (attention.rs, from plugins): a light rises from the screen
+//! edge, under the panel, from each item an attention is on (`width`
+//! along the edge, centered on its slot as placed, so it follows the
+//! magnification and the items coming and going), or from the whole
+//! dock (its length, falling off past each end) when none of its items
+//! is here. It is the same hidden or shown: a shown panel lies in front
+//! of it. Each light is three slices on its own subsurfaces (at most
+//! `MAX_LIGHTS`, the latest), breathing by their opacity and by how far
+//! they reach out (a viewport, not a repaint); none shows while the
+//! launcher or an area has the panel. The light is paced on its own
+//! timer (`light_tick`, at most 60 a second, none once it is steady),
+//! and `reveal` holds the dock out.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -190,8 +196,11 @@ const STACK_ROOM: f64 = 32.0;
 const BADGE_INSET: f64 = 0.3;
 /// The icon a standalone widget shows until its plugin draws one.
 const WIDGET_ICON: &str = "application-x-addon";
-/// An attention's dot on an item, in icon sizes.
-const MARK: f64 = 0.22;
+/// The most attention lights a dock shows at once (the latest).
+const MAX_LIGHTS: usize = 8;
+/// The core a whole-dock light is rendered with: stretched along the
+/// panel.
+const LIGHT_CORE: i32 = 4;
 
 /// Tags of badge requests, unique in the process.
 fn next_tag() -> u64 {
@@ -446,21 +455,68 @@ struct SlotSubs {
     /// Over the icon, per animated canvas of a widget's tile; made when
     /// first needed.
     anims: Vec<Sub>,
-    /// An attention's dot at the icon's corner; made when first needed.
-    mark: Option<Sub>,
 }
 
-/// Where the attention's light goes, as `place_all` last put things.
-#[derive(Clone, Copy, Debug)]
+/// Where the attentions' light goes, as `place_all` last put things.
+#[derive(Clone, Debug)]
 struct LightAt {
-    /// The panel as drawn, and how much of it shows.
-    panel: Rect,
-    panel_alpha: f64,
-    /// The strip over the edge the halo lights: as long as the resting
-    /// panel, `halo-size` across (at most the surface's thickness).
-    strip: Rect,
-    /// How much of the halo shows: none of it once the dock is out.
-    halo_alpha: f64,
+    /// Each slot's item and its center along the dock, as placed.
+    slots: Vec<(String, f64)>,
+    /// Where the panel starts along the dock, and its length.
+    panel_u: f64,
+    panel_length: f64,
+    /// How much of the light shows: all of it, hidden or shown; none
+    /// while the launcher or an area has the panel.
+    alpha: f64,
+}
+
+/// A light as placed along the dock.
+struct LightSpan<'a> {
+    lit: &'a Lit,
+    /// From the whole dock (a core along the panel), not one item.
+    whole: bool,
+    /// Where it starts along the dock, and its length (the core and
+    /// both falloffs).
+    u: f64,
+    length: f64,
+    /// How much of its strength shows.
+    alpha: f64,
+}
+
+/// How far a light `width` wide falls off past each end of its core (as
+/// `shadow::light` renders it).
+fn light_half(width: i32) -> f64 {
+    ((width.max(2) + 1) / 2) as f64
+}
+
+/// The lights `lit` shows at `at`, each falling off `half` past its
+/// core: from an item, centered on its slot; from the whole dock, along
+/// the panel. At most `MAX_LIGHTS`, the latest; none if none shows.
+fn light_spans<'a>(at: &LightAt, lit: &'a [Lit], half: f64) -> Vec<LightSpan<'a>> {
+    if at.alpha <= 0.0 {
+        return Vec::new();
+    }
+    let keys: Vec<&str> = at.slots.iter().map(|(k, _)| k.as_str()).collect();
+    let lights = attention::lights(lit, &keys);
+    let skip = lights.len().saturating_sub(MAX_LIGHTS);
+    (lights.into_iter().skip(skip))
+        .filter_map(|l| {
+            let (whole, u, length) = match &l.from {
+                attention::Origin::Item(key) => {
+                    let (_, center) = at.slots.iter().find(|(k, _)| k == key)?;
+                    (false, center - half, 2.0 * half)
+                }
+                attention::Origin::Whole => (true, at.panel_u - half, at.panel_length + 2.0 * half),
+            };
+            Some(LightSpan {
+                lit: l.lit,
+                whole,
+                u,
+                length,
+                alpha: at.alpha * l.dim,
+            })
+        })
+        .collect()
 }
 
 /// A widget tile's animated canvases, played over its icon (anim.rs).
@@ -661,12 +717,10 @@ pub struct DockView {
     widget: Option<WidgetView>,
     /// The strip, while open (or closing).
     strip: Option<StripView>,
+    /// The attentions' lights, `MAX_LIGHTS` of three slices, under the
+    /// panel.
+    lights: [[Sub; 3]; MAX_LIGHTS],
     panel: [Sub; 3],
-    /// The panel's colored border and glow, over it, while an attention
-    /// lights it.
-    glow: [Sub; 3],
-    /// The halo rising over the edge from a hidden dock.
-    halo: [Sub; 3],
     /// Per slot, at least; extra ones stay hidden.
     slot_subs: Vec<SlotSubs>,
     /// Per number, a badge's dot and digit, above the icons; made the
@@ -809,15 +863,8 @@ pub struct DockView {
     /// Plugins' attentions as this dock shows them, those fading out
     /// too (attention.rs).
     lit: Vec<Lit>,
-    /// The attentions this dock has been shown with: no halo for them.
-    seen: BTreeSet<u64>,
-    /// The attentions whose hops started here.
-    bounced: BTreeSet<u64>,
     /// Where their light goes; None until it is placed.
     light_at: Option<LightAt>,
-    /// Per slot, its icon as last placed (and how much of it shows), for
-    /// the attentions' dots.
-    mark_at: Vec<Option<(Rect, f64)>>,
     /// Paces the light while it breathes or fades.
     light_pacer: Pacer,
     /// Some light may show: it is cleared once there is none.
@@ -867,10 +914,9 @@ impl DockView {
         (layer.wl_surface()).set_input_region(Some(no_input.wl_region()));
 
         let sub = || Sub::new(&g, layer.wl_surface(), &no_input, &qh);
-        // The panel rises through its halo; its glow lies over it.
-        let halo = [sub(), sub(), sub()];
+        // The panel lies in front of the attentions' lights.
+        let lights = std::array::from_fn(|_| [sub(), sub(), sub()]);
         let panel = [sub(), sub(), sub()];
-        let glow = [sub(), sub(), sub()];
         let label_sub = sub();
         let drag_sub = sub();
 
@@ -884,9 +930,8 @@ impl DockView {
             menu: None,
             widget: None,
             strip: None,
+            lights,
             panel,
-            glow,
-            halo,
             slot_subs: Vec::new(),
             badge_subs: Vec::new(),
             label_sub,
@@ -959,10 +1004,7 @@ impl DockView {
             keys: false,
             badge_alpha: Spring::new(0.0, LABEL_RESPONSE),
             lit: Vec::new(),
-            seen: BTreeSet::new(),
-            bounced: BTreeSet::new(),
             light_at: None,
-            mark_at: Vec::new(),
             light_pacer: Pacer::default(),
             light_on: false,
         };
@@ -984,7 +1026,12 @@ impl DockView {
     /// The surface's size and exclusive zone for the style.
     fn apply_size(&self) {
         let m = self.style.metrics();
-        let thickness = m.thickness();
+        // Room for the attentions' light too, rising from the edge.
+        let light = self.style.attention;
+        let thickness = match light.strength > 0.0 {
+            true => m.thickness().max(light.height.ceil() as u32),
+            false => m.thickness(),
+        };
         match self.style.layout.position {
             Position::Bottom => self.layer.set_size(0, thickness),
             Position::Left | Position::Right => self.layer.set_size(thickness, 0),
@@ -1001,7 +1048,9 @@ impl DockView {
         if style == self.style && !reload {
             return;
         }
-        let resized = style.metrics() != self.style.metrics() || style.layout != self.style.layout;
+        let resized = style.metrics() != self.style.metrics()
+            || style.layout != self.style.layout
+            || style.attention != self.style.attention;
         // The menu was built for the old look.
         if style.menu != self.style.menu || style.layout.position != self.style.layout.position {
             self.menu = None;
@@ -1074,7 +1123,7 @@ impl DockView {
     /// Show `items`; changes animate once the dock is on screen.
     pub fn set_items(&mut self, core: &Core<WlDock>, items: &[Item]) {
         row::merge(&mut self.slots, items, self.style.response, self.configured);
-        self.sync_bounces();
+        row::set_launching(&mut self.slots, &self.launching);
         self.sync_drag();
         if let Some((x, y)) = self.incoming.as_ref().map(|i| i.at) {
             self.dnd_motion(x, y);
@@ -1098,7 +1147,6 @@ impl DockView {
                 indicator,
                 icon,
                 anims: Vec::new(),
-                mark: None,
             });
         }
         // The hovered app went: its label goes too.
@@ -1126,52 +1174,19 @@ impl DockView {
             return;
         }
         self.launching = apps.to_vec();
-        self.sync_bounces();
+        row::set_launching(&mut self.slots, &self.launching);
         self.kick();
     }
 
     // -- attention -----------------------------------------------------------
 
     /// The attentions plugins set now (oldest first): what is new lights
-    /// up (and bounces), what went fades out.
+    /// up, what went fades out.
     pub fn set_attentions(&mut self, set: &[attention::Attention]) {
-        let now = anim::now();
-        attention::sync(&mut self.lit, set, now);
-        // Those faded out are forgotten.
-        let ids: Vec<u64> = self.lit.iter().map(|l| l.attention.id).collect();
-        self.seen.retain(|id| ids.contains(id));
-        self.bounced.retain(|id| ids.contains(id));
-        self.sync_bounces();
+        attention::sync(&mut self.lit, set, anim::now());
         // One may hold the dock out, or have let it go.
         self.sync_autohide();
         self.kick();
-    }
-
-    /// Bounce the launching apps, and the items of attentions that
-    /// bounce: for ever (until cleared) as long as a launch, or their
-    /// hops once.
-    fn sync_bounces(&mut self) {
-        let s = self.style.attention;
-        let mut bouncing = self.launching.clone();
-        for l in self.lit.iter().filter(|l| l.gone.is_none()) {
-            let a = &l.attention;
-            if !a.hops(&s) {
-                continue;
-            }
-            if a.pulses == 0 {
-                bouncing.extend(a.items.iter().cloned());
-            } else if !self.bounced.contains(&a.id) {
-                let mut any = false;
-                for key in &a.items {
-                    any |= row::bounce(&mut self.slots, key, a.pulses);
-                }
-                // Not here yet: it bounces once it comes.
-                if any {
-                    self.bounced.insert(a.id);
-                }
-            }
-        }
-        row::set_launching(&mut self.slots, &bouncing);
     }
 
     /// Whether an attention holds the dock out.
@@ -1179,18 +1194,9 @@ impl DockView {
         (self.lit.iter()).any(|l| l.gone.is_none() && l.attention.reveal)
     }
 
-    /// The latest attention that shows as a dot on the item `key`.
-    fn mark_of(&self, key: &str) -> Option<&Lit> {
-        let s = self.style.attention;
-        attention::latest(&self.lit, |l| {
-            l.attention.marks(&s) && l.attention.items.iter().any(|k| k == key)
-        })
-    }
-
-    /// Show the attentions' light for now, where `place_all` last put
-    /// things: the panel's glow (the latest pulse), the halo over the
-    /// edge (the latest this dock hasn't been shown with) and the dots
-    /// on items. Commits the subsurfaces, not the dock.
+    /// Show the attentions' lights for now, where `place_all` last put
+    /// the row: from each lit item's slot, or from the whole dock, the
+    /// same hidden or shown. Commits the subsurfaces, not the dock.
     fn place_light(&mut self) {
         let now = anim::now();
         attention::prune(&mut self.lit, now);
@@ -1202,151 +1208,45 @@ impl DockView {
         let s = self.style.attention;
         let theme = self.style.ui_theme.clone();
         let frame = self.frame();
-        let m = self.style.metrics();
         let scale = self.scale;
-        let radius = (self.style.panel_radius as f64)
-            .min(m.panel() / 2.0)
-            .floor();
-        let at = self.light_at;
-        // How long a light is rendered: long enough that its middle is
-        // as a long panel's (the middle slice is stretched), but never
-        // longer than the panel.
-        let rendered = |reach: f64, length: f64| {
-            let need = 2.0 * (reach.ceil() + radius) + 4.0;
-            match length >= need {
-                true => need,
-                false => length.floor().max(1.0),
-            }
-        };
-        let upright = |along: f64, across: f64| match frame.axis() {
-            shapes::Axis::Horizontal => (along, across),
-            shapes::Axis::Vertical => (across, along),
-        };
-        let along = |r: Rect| match frame.axis() {
-            shapes::Axis::Horizontal => r.w,
-            shapes::Axis::Vertical => r.h,
-        };
-
-        // The glow over the panel.
-        let glow = (at.filter(|a| a.panel_alpha > 0.0))
-            .zip(attention::panel_light(&self.lit, &s))
-            .map(|(at, l)| (at, theme.rgba(l.attention.color), l.glow(now, &s)));
-        let glow = glow.and_then(|(at, color, alpha)| {
-            let reach = 1.5 * shapes::GLOW_SOFTNESS;
-            let len = rendered(reach, along(at.panel));
-            let (w, h) = upright(len, m.panel());
-            let key = ShapeKey::Glow {
-                w: w as i32,
-                h: h as i32,
-                radius: radius as i32,
-                color,
-                scale,
-            };
-            let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh)?;
-            Some((
-                at,
-                shape,
-                (w.floor(), h.floor()),
-                self.gate(alpha * at.panel_alpha),
-            ))
-        });
-        match glow {
-            Some((at, shape, rendered, alpha)) => shapes::place_panel(
-                &mut self.glow,
-                Some(&shape),
-                at.panel,
-                rendered,
-                frame.axis(),
-                scale as f64,
-                &IRect::round,
-                alpha,
-            ),
-            None => self.glow.iter_mut().for_each(Sub::clear),
-        }
-
-        // The halo over the edge.
         let edge = match self.style.layout.position {
             Position::Bottom => shadow::Edge::Bottom,
             Position::Left => shadow::Edge::Left,
             Position::Right => shadow::Edge::Right,
         };
-        let halo = (at.filter(|a| a.halo_alpha > 0.0 && s.halo_strength > 0.0))
-            .zip(attention::halo_light(&self.lit, |id| {
-                self.seen.contains(&id)
-            }))
-            .map(|(at, l)| (at, theme.rgba(l.attention.color), l.halo(now, &s)));
-        let halo = halo.and_then(|(at, color, (alpha, k))| {
-            let reach = match frame.axis() {
-                shapes::Axis::Horizontal => at.strip.h,
-                shapes::Axis::Vertical => at.strip.w,
-            };
-            let len = rendered(reach, along(at.strip));
-            let key = ShapeKey::Halo {
-                len: len as i32,
-                depth: m.panel().round() as i32,
-                radius: radius as i32,
-                color,
-                reach: reach as i32,
-                edge,
-                scale,
-            };
-            let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh)?;
-            let rendered = upright(len, reach.floor());
-            Some((at, shape, rendered, self.gate(alpha * at.halo_alpha), k))
-        });
-        match halo {
-            Some((at, shape, rendered, alpha, k)) => shapes::place_halo(
-                &mut self.halo,
-                Some(&shape),
-                at.strip,
-                rendered,
-                edge,
-                k,
-                scale as f64,
-                alpha,
-            ),
-            None => self.halo.iter_mut().for_each(Sub::clear),
-        }
-
-        // The dots on items, at their icons' corners (toward the
-        // output's middle from a right dock).
-        let left = self.style.layout.position == Position::Right;
-        let marks: Vec<Option<(Rect, u32, f64)>> = (0..self.slot_subs.len())
-            .map(|i| {
-                let (r, shown) = self.mark_at.get(i).copied().flatten()?;
-                let slot = self.slots.get(i)?;
-                let l = self.mark_of(&slot.item.app_id)?;
-                let size = (m.icon * MARK).round().max(6.0) * r.h.min(r.w) / m.icon;
-                let inset = size * BADGE_INSET;
-                let cx = if left { r.x + inset } else { r.right() - inset };
-                let cy = r.y + inset;
-                let dot = Rect::new(cx - size / 2.0, cy - size / 2.0, size, size);
-                let alpha = self.gate(shown * l.envelope(now));
-                Some((dot, theme.rgba(l.attention.color), alpha))
+        let width = s.width.round().max(2.0) as i32;
+        let height = s.height.min(frame.across()).floor();
+        let on = s.strength > 0.0 && height >= 1.0;
+        let spans = match self.light_at.as_ref().filter(|_| on) {
+            Some(at) => light_spans(at, &self.lit, light_half(width)),
+            None => Vec::new(),
+        };
+        let shown: Vec<(Rect, Shape, f64, f64)> = (spans.into_iter())
+            .filter_map(|span| {
+                let (alpha, k) = span.lit.light(now, &s);
+                let core = match span.whole {
+                    true => LIGHT_CORE,
+                    false => 0,
+                };
+                let key = ShapeKey::Light {
+                    core,
+                    width,
+                    height: height as i32,
+                    color: theme.rgba(span.lit.attention.color),
+                    edge,
+                    scale,
+                };
+                let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh)?;
+                let rect = frame.rect(span.u, 0.0, span.length, height);
+                Some((rect, shape, self.gate(alpha * span.alpha), k))
             })
             .collect();
-        let base = (m.icon * MARK).round().max(6.0) as i32;
-        for (i, mark) in marks.into_iter().enumerate() {
-            let Some((dot, color, alpha)) = mark else {
-                if let Some(sub) = &mut self.slot_subs[i].mark {
-                    sub.clear();
+        for (i, subs) in self.lights.iter_mut().enumerate() {
+            match shown.get(i) {
+                Some((rect, shape, alpha, k)) => {
+                    shapes::place_light(subs, Some(shape), *rect, edge, *k, scale as f64, *alpha)
                 }
-                continue;
-            };
-            let key = ShapeKey::Dots {
-                count: 1,
-                size: base,
-                color,
-                scale,
-            };
-            let shape = self.cache.borrow_mut().shape(&self.g, key, &self.qh);
-            if self.slot_subs[i].mark.is_none() {
-                let sub = Sub::new(&self.g, self.layer.wl_surface(), &self.no_input, &self.qh);
-                sub.place_below(self.label_sub.surface());
-                self.slot_subs[i].mark = Some(sub);
-            }
-            if let Some(sub) = &mut self.slot_subs[i].mark {
-                sub.present(shape.as_ref().map(|s| &s.buffer), dot, alpha);
+                None => subs.iter_mut().for_each(Sub::clear),
             }
         }
     }
@@ -3072,28 +2972,22 @@ impl DockView {
             &IRect::round,
             panel_alpha,
         );
-        // The attentions' light: over the panel as it is, and over the
-        // edge where the resting panel hides. A dock out (or on its way
-        // out) has been shown with what is lit.
-        if self.shown.target >= 1.0 && self.shown.value >= 0.99 {
-            self.seen.extend(self.lit.iter().map(|l| l.attention.id));
-        }
-        let light_at = (!self.lit.is_empty()).then(|| {
-            let rest = self.lay(self.pointer.target, 0.0, true);
-            let (_, rest_u, rest_length) = self.panel_at(&rest.row, 0.0);
-            let reach = self.style.attention.halo_size.min(frame.across()).floor();
-            let hidden = (1.0 - self.shown.value).clamp(0.0, 1.0);
-            LightAt {
-                panel,
-                panel_alpha,
-                strip: frame.rect(rest_u, 0.0, rest_length, reach),
-                halo_alpha: match self.takeover {
-                    Some(_) => 0.0,
-                    None => hidden * present.min(1.0),
-                },
-            }
+        // The attentions' light: from the slots and the panel as placed
+        // now along the dock, flush with the edge, the same hidden or
+        // shown (a shown panel lies in front of it). None while the
+        // launcher or an area has the panel.
+        self.light_at = (!self.lit.is_empty()).then(|| LightAt {
+            slots: (self.slots.iter().enumerate())
+                .filter(|(_, s)| !s.leaving)
+                .filter_map(|(i, s)| Some((s.item.app_id.clone(), laid.cell(i)?.center)))
+                .collect(),
+            panel_u,
+            panel_length: length,
+            alpha: match self.takeover {
+                Some(_) => 0.0,
+                None => present.min(1.0),
+            },
         });
-        self.light_at = light_at;
         // Into the launcher's bar: the icons shrink into its center.
         let morph = (self.takeover.as_ref()).map_or(0.0, |l| l.morph.value.clamp(0.0, 1.0));
         let landing_app = (self.takeover.as_ref()).and_then(|l| l.landing.clone());
@@ -3115,7 +3009,6 @@ impl DockView {
         // Each slot's icon as drawn, for the badges.
         let mut icons: Vec<Option<Rect>> = vec![None; self.slots.len()];
         let mut anim_at: Vec<Option<(Rect, f64)>> = vec![None; self.slots.len()];
-        let mut mark_at: Vec<Option<(Rect, f64)>> = vec![None; self.slots.len()];
         let cache = self.cache.borrow();
         for (i, subs) in self.slot_subs.iter_mut().enumerate() {
             let (Some(slot), Some(cell)) = (self.slots.get(i), laid.cell(i)) else {
@@ -3186,9 +3079,6 @@ impl DockView {
                     // A tile's animated canvases go over it.
                     if key.tile.is_some() && alpha > 0.0 {
                         anim_at[i] = Some((r, alpha));
-                    }
-                    if alpha > 0.0 {
-                        mark_at[i] = Some((r, alpha));
                     }
                 }
                 _ => subs.icon.clear(),
@@ -3313,7 +3203,6 @@ impl DockView {
         drop(cache);
         self.anim_at = anim_at;
         self.place_anims(anim::now());
-        self.mark_at = mark_at;
         self.place_light();
 
         // Input: the panel, and while magnified, the band the icons cover.
@@ -4339,5 +4228,95 @@ impl Drop for DockView {
         }
         self.viewport.destroy();
         self.transparent.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit(items: &[&[&str]]) -> Vec<Lit> {
+        let set: Vec<attention::Attention> = (items.iter().enumerate())
+            .map(|(i, keys)| attention::Attention {
+                id: i as u64 + 1,
+                color: ui::Color::Rgba(0xff0000ff),
+                pulses: 1,
+                reveal: false,
+                items: keys.iter().map(|k| k.to_string()).collect(),
+                since: 0.0,
+            })
+            .collect();
+        let mut lit = Vec::new();
+        attention::sync(&mut lit, &set, 0.0);
+        lit
+    }
+
+    fn at(slots: &[(&str, f64)]) -> LightAt {
+        LightAt {
+            slots: slots.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
+            panel_u: 50.0,
+            panel_length: 400.0,
+            alpha: 1.0,
+        }
+    }
+
+    /// The spans as (whole, u, length, alpha).
+    fn spans(at: &LightAt, lit: &[Lit]) -> Vec<(bool, f64, f64, f64)> {
+        (light_spans(at, lit, light_half(120)).into_iter())
+            .map(|s| (s.whole, s.u, s.length, s.alpha))
+            .collect()
+    }
+
+    /// From an item, the light is centered on its slot as placed, and
+    /// follows it as the row moves (magnified, say).
+    #[test]
+    fn a_light_is_centered_on_its_slot() {
+        let lit = lit(&[&["foot"]]);
+        let rest = at(&[("firefox", 100.0), ("foot", 300.0)]);
+        assert_eq!(spans(&rest, &lit), [(false, 240.0, 120.0, 1.0)]);
+        let magnified = at(&[("firefox", 80.0), ("foot", 340.0)]);
+        assert_eq!(spans(&magnified, &lit), [(false, 280.0, 120.0, 1.0)]);
+        // An odd width falls off as far as it is rendered to.
+        assert_eq!(light_half(121), 61.0);
+    }
+
+    /// With none of its items here, from the whole dock: along the
+    /// panel, falling off past each end, dimmed beside item lights.
+    #[test]
+    fn the_whole_dock_lights_along_the_panel() {
+        let here = at(&[("firefox", 100.0), ("foot", 300.0)]);
+        assert_eq!(
+            spans(&here, &lit(&[&["kitty"]])),
+            [(true, -10.0, 520.0, 1.0)]
+        );
+        assert_eq!(
+            spans(&here, &lit(&[&[], &["foot"]])),
+            [
+                (true, -10.0, 520.0, attention::WHOLE_DIM),
+                (false, 240.0, 120.0, 1.0)
+            ]
+        );
+    }
+
+    /// None while the launcher or an area has the panel; at most
+    /// `MAX_LIGHTS`, the latest.
+    #[test]
+    fn lights_show_unless_taken_over() {
+        let keys: Vec<String> = (0..10).map(|i| format!("app{i}")).collect();
+        let slots: Vec<(&str, f64)> = (keys.iter().enumerate())
+            .map(|(i, k)| (k.as_str(), 100.0 * i as f64))
+            .collect();
+        let each: Vec<[&str; 1]> = keys.iter().map(|k| [k.as_str()]).collect();
+        let items: Vec<&[&str]> = each.iter().map(|k| k.as_slice()).collect();
+        let lit = lit(&items);
+        let shown = spans(&at(&slots), &lit);
+        assert_eq!(shown.len(), MAX_LIGHTS);
+        // The two oldest (on app0 and app1) give way.
+        assert_eq!(shown[0].1, 200.0 - 60.0);
+        let taken = LightAt {
+            alpha: 0.0,
+            ..at(&slots)
+        };
+        assert!(spans(&taken, &lit).is_empty());
     }
 }

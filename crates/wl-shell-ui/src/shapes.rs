@@ -1,14 +1,15 @@
 //! Shapes rendered in software and shown on subsurfaces: a panel with its
 //! shadow, rounded rects, rows of dots, the shadows of cards (window
-//! previews), and colored lights (a panel's glow, a halo over an edge).
-//! `ShapeKey` says what to render; the cache (cache.rs) keeps the
-//! buffers. Placing them is here too:
+//! previews), and the light rising from a screen edge. `ShapeKey` says
+//! what to render; the cache (cache.rs) keeps the buffers. Placing them
+//! is here too:
 //!
 //! - A panel is shown in three slices, so it can grow along its axis
 //!   without stretching its corners: the two ends as rendered, the middle
-//!   stretched between them (`panel_slices`, `place_panel`). So are a
-//!   panel's glow and a halo (`place_halo`, which also squeezes it
-//!   toward its edge).
+//!   stretched between them (`panel_slices`, `place_panel`). So is a
+//!   light: its two falloffs as rendered, its flat core stretched (none
+//!   from one item), and all of it squeezed toward its edge as it sinks
+//!   (`light_slices`, `place_light`).
 //! - A card's shadow is four strips around it (top, bottom, left, right),
 //!   so the card itself can be a separate surface; they scale with the
 //!   card as it zooms or morphs (`shadow_side`, `place_card_shadow`).
@@ -71,24 +72,15 @@ pub enum ShapeKey {
         side: u8,
         scale: i32,
     },
-    /// A `w`x`h` panel's colored border and glow (`shadow::glow`), to
-    /// lay over the panel.
-    Glow {
-        w: i32,
-        h: i32,
-        radius: i32,
+    /// The light rising from an `edge` (`shadow::light`): a flat `core`
+    /// along it, falling off over `width / 2` past each end, `height`
+    /// out from it. Its rect is relative to the core's start, and to the
+    /// `height` deep strip along the edge.
+    Light {
+        core: i32,
+        width: i32,
+        height: i32,
         color: u32,
-        scale: i32,
-    },
-    /// The halo a `len` x `depth` panel just past an `edge` casts
-    /// `reach` over it (`shadow::halo`); its rect is relative to the
-    /// strip over the edge, `len` along it and `reach` across.
-    Halo {
-        len: i32,
-        depth: i32,
-        radius: i32,
-        color: u32,
-        reach: i32,
         edge: shadow::Edge,
         scale: i32,
     },
@@ -151,43 +143,20 @@ impl ShapeKey {
                     strip.rect,
                 ))
             }
-            ShapeKey::Glow {
-                w,
-                h,
-                radius,
+            ShapeKey::Light {
+                core,
+                width,
+                height,
                 color,
-                scale,
-            } => {
-                let p = shadow::glow(
-                    w,
-                    h,
-                    radius as f64,
-                    color,
-                    GLOW_BORDER,
-                    GLOW_SOFTNESS,
-                    scale,
-                );
-                Some((p.image, p.rect))
-            }
-            ShapeKey::Halo {
-                len,
-                depth,
-                radius,
-                color,
-                reach,
                 edge,
                 scale,
             } => {
-                let p = shadow::halo(len, depth, radius as f64, color, reach, edge, scale);
+                let p = shadow::light(core, width, height, color, edge, scale);
                 Some((p.image, p.rect))
             }
         }
     }
 }
-
-/// A panel's colored border, and its glow's softness.
-pub const GLOW_BORDER: f64 = 1.5;
-pub const GLOW_SOFTNESS: f64 = 16.0;
 
 /// A rendered shadow strip's pixels as an image.
 pub(crate) fn strip_image(width: u32, height: u32, data: Vec<u8>) -> Image {
@@ -398,47 +367,65 @@ pub fn place_card(
     }
 }
 
-/// The slices of a halo `shape` (rendered for a strip `rendered` in size)
-/// for the strip now at `strip` over `edge`, reaching `k` (0 to 1) of the
-/// way over it: as a panel's slices (`panel_slices`), squeezed toward the
-/// edge.
-pub fn halo_slices(
+/// The slices of a light `shape` (`ShapeKey::Light`) shown at `at` (its
+/// whole rect: the core and both falloffs along the `edge`, its height
+/// across, flush with the edge), reaching `k` (0 to 1) of the way out:
+/// per slice (the falloff before the core, the core stretched to what is
+/// left, the falloff after it), where it goes and the part of the buffer
+/// it shows (as `panel_slices`). The core is empty from one item.
+pub fn light_slices(
     shape: shadow::Rect,
-    strip: Rect,
-    rendered: (f64, f64),
+    at: Rect,
     edge: shadow::Edge,
     k: f64,
     scale: f64,
 ) -> [(Rect, [f64; 4]); 3] {
-    let axis = match edge {
-        shadow::Edge::Bottom => Axis::Horizontal,
-        shadow::Edge::Left | shadow::Edge::Right => Axis::Vertical,
-    };
     let k = k.clamp(0.0, 1.0);
-    panel_slices(shape, strip, rendered, axis, scale).map(|(r, src)| {
+    let side = edge != shadow::Edge::Bottom;
+    let (half, len, thick) = match side {
+        false => (-shape.x as f64, shape.w as f64, shape.h as f64),
+        true => (-shape.y as f64, shape.h as f64, shape.w as f64),
+    };
+    let core = (len - 2.0 * half).max(0.0);
+    let (start, along) = match side {
+        false => (at.x, at.w),
+        true => (at.y, at.h),
+    };
+    let middle = (along - 2.0 * half).max(0.0);
+    // Along the edge: where it goes and its length; where it comes from
+    // and its length.
+    let spans = [
+        (start, half, 0.0, half),
+        (start + half, middle, half, core),
+        (start + half + middle, half, half + core, half),
+    ];
+    spans.map(|(pos, l, from, from_len)| {
         let r = match edge {
             shadow::Edge::Bottom => {
-                let at = strip.bottom();
-                Rect::new(r.x, at - (at - r.y) * k, r.w, r.h * k)
+                let h = at.h * k;
+                Rect::new(pos, at.bottom() - h, l, h)
             }
-            shadow::Edge::Left => Rect::new(strip.x + (r.x - strip.x) * k, r.y, r.w * k, r.h),
+            shadow::Edge::Left => Rect::new(at.x, pos, at.w * k, l),
             shadow::Edge::Right => {
-                let at = strip.right();
-                Rect::new(at - (at - r.x) * k, r.y, r.w * k, r.h)
+                let w = at.w * k;
+                Rect::new(at.right() - w, pos, w, l)
             }
+        };
+        let src = match side {
+            false => [from * scale, 0.0, from_len * scale, thick * scale],
+            true => [0.0, from * scale, thick * scale, from_len * scale],
         };
         (r, src)
     })
 }
 
-/// Show a halo `shape` on the three `subs` (see `halo_slices`), with
-/// `alpha`, or hide them. Commits the subs.
-#[allow(clippy::too_many_arguments)]
-pub fn place_halo(
+/// Show a light `shape` on the three `subs` (see `light_slices`), with
+/// `alpha`, or hide them; an empty slice (the core, from one item) is
+/// cleared. Commits the subs.
+pub fn place_light(
     subs: &mut [Sub; 3],
     shape: Option<&Shape>,
-    strip: Rect,
-    rendered: (f64, f64),
+    at: Rect,
     edge: shadow::Edge,
     k: f64,
     scale: f64,
@@ -446,8 +433,12 @@ pub fn place_halo(
 ) {
     match shape {
         Some(shape) if alpha > 0.0 && k > 0.0 => {
-            let slices = halo_slices(shape.rect, strip, rendered, edge, k, scale);
+            let slices = light_slices(shape.rect, at, edge, k, scale);
             for (sub, (rect, src)) in subs.iter_mut().zip(slices) {
+                if rect.w <= 0.0 || rect.h <= 0.0 || src[2] <= 0.0 || src[3] <= 0.0 {
+                    sub.clear();
+                    continue;
+                }
                 sub.show(&shape.buffer);
                 sub.crop(Some(src));
                 sub.place(IRect::round(rect));
@@ -657,42 +648,72 @@ mod tests {
     }
 
     #[test]
-    fn halos_squeeze_toward_their_edge() {
-        // A halo 20 px past each end of a 100 px strip, 30 over the edge.
+    fn lights_stretch_their_core_and_sink_toward_their_edge() {
+        // Rendered with a 4 px core, 40 px falloffs, 60 out.
         let bottom = shadow::Rect {
-            x: -20,
+            x: -40,
             y: 0,
-            w: 140,
-            h: 30,
+            w: 84,
+            h: 60,
         };
-        let strip = Rect::new(50.0, 70.0, 300.0, 30.0);
-        let full = halo_slices(bottom, strip, (100.0, 30.0), shadow::Edge::Bottom, 1.0, 1.0);
-        let half = halo_slices(bottom, strip, (100.0, 30.0), shadow::Edge::Bottom, 0.5, 1.0);
-        assert_eq!(full[0].0.x, 30.0);
-        assert_eq!(full[2].0.right(), 370.0);
+        // Along a 300 px panel at x = 100: 380 px in all.
+        let at = Rect::new(60.0, 40.0, 380.0, 60.0);
+        let full = light_slices(bottom, at, shadow::Edge::Bottom, 1.0, 2.0);
+        let low = light_slices(bottom, at, shadow::Edge::Bottom, 0.75, 2.0);
+        assert_eq!(
+            full[0],
+            (Rect::new(60.0, 40.0, 40.0, 60.0), [0.0, 0.0, 80.0, 120.0])
+        );
+        assert_eq!(
+            full[1],
+            (Rect::new(100.0, 40.0, 300.0, 60.0), [80.0, 0.0, 8.0, 120.0])
+        );
+        assert_eq!(
+            full[2],
+            (Rect::new(400.0, 40.0, 40.0, 60.0), [88.0, 0.0, 80.0, 120.0])
+        );
         for i in 0..3 {
-            // On the edge, half as high; the same along it and in the buffer.
-            assert_eq!((full[i].0.y, full[i].0.bottom()), (70.0, 100.0));
-            assert_eq!((half[i].0.y, half[i].0.bottom()), (85.0, 100.0));
-            assert_eq!((half[i].0.x, half[i].0.w), (full[i].0.x, full[i].0.w));
-            assert_eq!(half[i].1, full[i].1);
+            // On the edge, three quarters as high; the same along it and
+            // in the buffer.
+            assert_eq!((low[i].0.y, low[i].0.bottom()), (55.0, 100.0));
+            assert_eq!((low[i].0.x, low[i].0.w), (full[i].0.x, full[i].0.w));
+            assert_eq!(low[i].1, full[i].1);
         }
+        // From one item: no core.
+        let item = shadow::Rect {
+            x: -60,
+            y: 0,
+            w: 120,
+            h: 60,
+        };
+        let at = Rect::new(140.0, 40.0, 120.0, 60.0);
+        let s = light_slices(item, at, shadow::Edge::Bottom, 1.0, 1.0);
+        assert_eq!(
+            (s[0].0.x, s[0].0.w, s[2].0.x, s[2].0.right()),
+            (140.0, 60.0, 200.0, 260.0)
+        );
+        assert_eq!((s[1].0.w, s[1].1[2]), (0.0, 0.0));
+        // From the side: turned.
         let side = shadow::Rect {
             x: 0,
-            y: -20,
-            w: 30,
-            h: 140,
+            y: -40,
+            w: 60,
+            h: 84,
         };
-        let strip = Rect::new(0.0, 50.0, 30.0, 300.0);
-        let left = halo_slices(side, strip, (30.0, 100.0), shadow::Edge::Left, 0.5, 1.0);
-        assert!(left.iter().all(|(r, _)| (r.x, r.w) == (0.0, 15.0)));
-        assert_eq!((left[0].0.y, left[2].0.bottom()), (30.0, 370.0));
-        let strip = Rect::new(170.0, 50.0, 30.0, 300.0);
-        let right = halo_slices(side, strip, (30.0, 100.0), shadow::Edge::Right, 0.5, 1.0);
+        let at = Rect::new(0.0, 60.0, 60.0, 380.0);
+        let left = light_slices(side, at, shadow::Edge::Left, 0.5, 1.0);
+        assert!(left.iter().all(|(r, _)| (r.x, r.w) == (0.0, 30.0)));
+        assert_eq!(
+            (left[0].0.y, left[1].0.h, left[2].0.bottom()),
+            (60.0, 300.0, 440.0)
+        );
+        assert_eq!(left[1].1, [0.0, 40.0, 60.0, 4.0]);
+        let at = Rect::new(140.0, 60.0, 60.0, 380.0);
+        let right = light_slices(side, at, shadow::Edge::Right, 0.5, 1.0);
         assert!(
             right
                 .iter()
-                .all(|(r, _)| (r.x, r.right()) == (185.0, 200.0))
+                .all(|(r, _)| (r.x, r.right()) == (170.0, 200.0))
         );
     }
 

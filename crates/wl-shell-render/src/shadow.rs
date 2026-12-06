@@ -18,9 +18,9 @@
 //! alpha, moved and blurred (three box blurs approximating the Gaussian),
 //! under the icon in one padded image (`icon`).
 //!
-//! Lights are colored shadows: a panel's border and glow, to lay over it
-//! (`glow`), and the halo a box past a screen edge casts over that edge
-//! (`halo`).
+//! Lights are colored glows: the light rising from a screen edge
+//! (`light`), flat along a core and falling off past its ends and away
+//! from the edge.
 
 use crate::image::Image;
 
@@ -358,7 +358,7 @@ pub fn panel(
     }
 }
 
-/// The edge a halo rises from.
+/// The edge a light rises from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Edge {
     Bottom,
@@ -366,117 +366,58 @@ pub enum Edge {
     Right,
 }
 
-/// The light of a rounded box `len` long and `depth` deep (corner
-/// `radius`) lying just past an `edge`, as it reaches `reach` over that
-/// edge in `color` (0xRRGGBBAA, not premultiplied), at buffer `scale`:
-/// the box blurred (sigma = reach / 3), at full strength along the
-/// edge's middle and fading out up to `reach`, and off the box's ends.
-/// `rect` is relative to the strip over the edge the box's length
-/// along it and `reach` across it, the edge at its bottom (or its left
-/// or right).
-pub fn halo(
-    len: i32,
-    depth: i32,
-    radius: f64,
-    color: u32,
-    reach: i32,
-    edge: Edge,
-    scale: i32,
-) -> Panel {
-    let (len, depth, reach) = (len.max(1), depth.max(1), reach.max(1));
+/// A Gaussian falloff of `d` with sigma `s`, cut at 3 sigma and lowered
+/// so it reaches 0 there: 1 at 0.
+fn falloff(d: f64, s: f64) -> f64 {
+    let g = |d: f64| (-d * d / (2.0 * s * s)).exp();
+    let end = g(3.0 * s);
+    ((g(d.abs()) - end) / (1.0 - end)).clamp(0.0, 1.0)
+}
+
+/// The light rising from an `edge` in `color` (0xRRGGBBAA, not
+/// premultiplied), at buffer `scale`: flat along a `core` long stretch of
+/// the edge and falling off over `width / 2` past each of its ends
+/// (sigma `width / 6`); brightest at the edge and falling off up to
+/// `height` out from it (sigma `height / 3`). `rect` is relative to the
+/// core's start along the edge, and to the `height` deep strip along it,
+/// the edge at its bottom (or its left or right).
+pub fn light(core: i32, width: i32, height: i32, color: u32, edge: Edge, scale: i32) -> Panel {
+    let (core, width, height) = (core.max(0), width.max(2), height.max(1));
     let scale = scale.max(1);
-    let sigma = reach as f64 / 3.0;
-    let e = (3.0 * sigma).ceil() as i32;
-    let corner = radius.clamp(0.0, len.min(depth) as f64 / 2.0);
-    // Laid out for a bottom edge: the box below y = reach.
-    let b = [0.0, reach as f64, len as f64, (reach + depth) as f64];
-    let peak = rounded_box_shadow(b, len as f64 / 2.0, reach as f64, sigma, corner).max(1e-6);
+    let half = (width + 1) / 2;
+    let (along_sigma, out_sigma) = (width as f64 / 6.0, height as f64 / 3.0);
+    let len = core + 2 * half;
     let rect = match edge {
         Edge::Bottom => Rect {
-            x: -e,
+            x: -half,
             y: 0,
-            w: len + 2 * e,
-            h: reach,
+            w: len,
+            h: height,
         },
         Edge::Left | Edge::Right => Rect {
             x: 0,
-            y: -e,
-            w: reach,
-            h: len + 2 * e,
+            y: -half,
+            w: height,
+            h: len,
         },
     };
     let (bw, bh) = ((rect.w * scale) as u32, (rect.h * scale) as u32);
     let color = premultiplied(color);
     let s = scale as f64;
+    let (core, height) = (core as f64, height as f64);
     let mut data = Vec::with_capacity(bw as usize * bh as usize * 4);
     for j in 0..bh {
         let py = rect.y as f64 + (j as f64 + 0.5) / s;
         for i in 0..bw {
             let px = rect.x as f64 + (i as f64 + 0.5) / s;
-            // Along the edge, and how far over it.
-            let (along, over) = match edge {
-                Edge::Bottom => (px, reach as f64 - py),
+            // Along the edge, and how far out from it.
+            let (along, out) = match edge {
+                Edge::Bottom => (px, height - py),
                 Edge::Left => (py, px),
-                Edge::Right => (py, reach as f64 - px),
+                Edge::Right => (py, height - px),
             };
-            let a = rounded_box_shadow(b, along, reach as f64 - over, sigma, corner);
-            let a = (a / peak).clamp(0.0, 1.0);
-            let c = |v: f64| (v * a * 255.0).round().clamp(0.0, 255.0) as u8;
-            data.extend_from_slice(&[c(color[0]), c(color[1]), c(color[2]), c(color[3])]);
-        }
-    }
-    Panel {
-        rect,
-        image: Image {
-            width: bw,
-            height: bh,
-            data,
-        },
-    }
-}
-
-/// A `w`x`h` panel's colored light, to lay over it: a `border` thick
-/// line just inside its edge (corner `radius`) and a glow around it
-/// (blurred by `softness`), in `color` (0xRRGGBBAA, not premultiplied),
-/// at buffer `scale`. Clear inside the border, so the panel shows.
-pub fn glow(
-    w: i32,
-    h: i32,
-    radius: f64,
-    color: u32,
-    border: f64,
-    softness: f64,
-    scale: i32,
-) -> Panel {
-    let (w, h) = (w.max(1), h.max(1));
-    let scale = scale.max(1);
-    let radius = radius.clamp(0.0, w.min(h) as f64 / 2.0);
-    let sigma = softness.max(0.0) / 2.0;
-    let e = (3.0 * sigma).ceil() as i32;
-    let rect = Rect {
-        x: -e,
-        y: -e,
-        w: w + 2 * e,
-        h: h + 2 * e,
-    };
-    let (bw, bh) = ((rect.w * scale) as u32, (rect.h * scale) as u32);
-    let color = premultiplied(color);
-    let s = scale as f64;
-    let outer = [0.0, 0.0, w as f64, h as f64];
-    let b = border.max(0.0);
-    let inner = [b, b, w as f64 - b, h as f64 - b];
-    let mut data = Vec::with_capacity(bw as usize * bh as usize * 4);
-    for j in 0..bh {
-        let y = rect.y as f64 + (j as f64 + 0.5) / s;
-        for i in 0..bw {
-            let x = rect.x as f64 + (i as f64 + 0.5) / s;
-            let cover = coverage(x, y, outer, radius, s);
-            let line = (cover - coverage(x, y, inner, (radius - b).max(0.0), s)).max(0.0);
-            let light = match sigma > 0.0 {
-                true => rounded_box_shadow(outer, x, y, sigma, radius),
-                false => 0.0,
-            };
-            let a = line + light * (1.0 - cover) * (1.0 - line);
+            let past = (-along).max(along - core).max(0.0);
+            let a = falloff(past, along_sigma) * falloff(out, out_sigma);
             let c = |v: f64| (v * a * 255.0).round().clamp(0.0, 255.0) as u8;
             data.extend_from_slice(&[c(color[0]), c(color[1]), c(color[2]), c(color[3])]);
         }
@@ -759,58 +700,50 @@ mod tests {
     }
 
     #[test]
-    fn halo_rises_from_its_edge() {
-        let p = halo(200, 60, 16.0, 0xff0000ff, 30, Edge::Bottom, 1);
+    fn light_rises_from_its_edge() {
+        // From one item: no core, 120 wide, 60 out.
+        let p = light(0, 120, 60, 0xff0000ff, Edge::Bottom, 1);
         assert_eq!(
             p.rect,
             Rect {
-                x: -30,
+                x: -60,
                 y: 0,
-                w: 260,
-                h: 30
+                w: 120,
+                h: 60
             }
         );
         let a = |p: &Panel, x: i32, y: i32| pixel(p, x, y, 1)[3];
-        // Brightest at the edge over the middle, fading upward and off
-        // the ends.
-        let edge = a(&p, 100, 29);
+        // Brightest at the edge over its middle, fading out from the
+        // edge and to either side, to nothing at the ends.
+        let edge = a(&p, 0, 59);
         assert!(edge > 240, "{edge}");
-        assert!(a(&p, 100, 15) < edge && a(&p, 100, 15) > a(&p, 100, 0));
-        assert!(a(&p, 100, 0) < 20);
-        assert!(a(&p, 0, 29) < edge && a(&p, -29, 29) < 10);
+        assert!(a(&p, 0, 30) < edge && a(&p, 0, 30) > a(&p, 0, 5));
+        assert!(a(&p, 0, 0) <= 1);
+        assert!(a(&p, 30, 59) < edge && a(&p, 30, 59) > 0);
+        assert_eq!(a(&p, 30, 59), a(&p, -31, 59));
+        assert!(a(&p, 59, 59) <= 1 && a(&p, -60, 59) <= 1);
         // Red, premultiplied.
-        let px = pixel(&p, 100, 29, 1);
+        let px = pixel(&p, 0, 59, 1);
         assert_eq!((px[0], px[1], px[2]), (0, 0, px[3]));
+        // With a core: flat along it, the same falloff past its ends.
+        let w = light(40, 120, 60, 0xff0000ff, Edge::Bottom, 1);
+        assert_eq!((w.rect.x, w.rect.w), (-60, 160));
+        assert_eq!(a(&w, 0, 59), a(&w, 39, 59));
+        assert_eq!(a(&w, 0, 30), a(&w, 39, 30));
+        assert_eq!(a(&w, 40 + 30, 59), a(&p, 30, 59));
         // From a side edge: the same light, turned.
-        let l = halo(200, 60, 16.0, 0xff0000ff, 30, Edge::Left, 1);
-        let r = halo(200, 60, 16.0, 0xff0000ff, 30, Edge::Right, 1);
-        assert_eq!((l.rect.w, l.rect.h, l.rect.y), (30, 260, -30));
+        let l = light(40, 120, 60, 0xff0000ff, Edge::Left, 1);
+        let r = light(40, 120, 60, 0xff0000ff, Edge::Right, 1);
+        assert_eq!((l.rect.w, l.rect.h, l.rect.y), (60, 160, -60));
         assert_eq!(l.rect, r.rect);
-        for (along, over) in [(100, 0), (100, 14), (-20, 3), (180, 7)] {
-            let bottom = a(&p, along, 29 - over);
-            assert_eq!(a(&l, over, along), bottom);
-            assert_eq!(a(&r, 29 - over, along), bottom);
+        for (along, out) in [(20, 0), (20, 14), (-20, 3), (80, 7)] {
+            let bottom = a(&w, along, 59 - out);
+            assert_eq!(a(&l, out, along), bottom);
+            assert_eq!(a(&r, 59 - out, along), bottom);
         }
-    }
-
-    #[test]
-    fn glow_lines_the_panel_and_leaves_it_clear() {
-        let p = glow(100, 40, 10.0, 0x00ff00ff, 2.0, 16.0, 1);
-        let e = 24;
-        assert_eq!(
-            p.rect,
-            Rect {
-                x: -e,
-                y: -e,
-                w: 100 + 2 * e,
-                h: 40 + 2 * e
-            }
-        );
-        let a = |x: i32, y: i32| pixel(&p, x, y, 1)[3];
-        assert_eq!(a(50, 20), 0);
-        assert!(a(50, 0) > 240);
-        assert!(a(50, -3) > 0 && a(50, -3) < a(50, 0));
-        assert!(a(50, -e) <= 2);
+        // At 2x: twice the pixels.
+        let hi = light(0, 120, 60, 0xff0000ff, Edge::Bottom, 2);
+        assert_eq!((hi.image.width, hi.image.height), (240, 120));
     }
 
     /// A `size`x`size` opaque white disc.

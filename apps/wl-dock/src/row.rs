@@ -10,9 +10,7 @@
 //! jumping.
 //!
 //! A slot whose app is launching bounces (`Bounce`): hop after hop until
-//! the launch ends, then it finishes the hop it's in and lands. A plugin
-//! asking for attention bounces its items a few hops (`bounce`), or until
-//! it stops asking (as long as a launch).
+//! the launch ends, then it finishes the hop it's in and lands.
 
 use wl_shell_ui::Spring;
 
@@ -52,14 +50,6 @@ impl Default for Bounce {
 impl Bounce {
     pub fn new() -> Self {
         Self { t: 0.0, land: None }
-    }
-
-    /// `n` hops, then it lands.
-    pub fn hops(n: u32) -> Self {
-        Self {
-            t: 0.0,
-            land: Some(n.max(1) as f64),
-        }
     }
 
     /// Land at the end of this hop.
@@ -161,18 +151,6 @@ pub fn set_launching(slots: &mut [Slot], launching: &[String]) {
             (None, false) => {}
         }
     }
-}
-
-/// Bounce the slot of `key` `hops` times, unless it is bouncing already;
-/// false if there is no such slot.
-pub fn bounce(slots: &mut [Slot], key: &str, hops: u32) -> bool {
-    let Some(s) = (slots.iter_mut()).find(|s| !s.leaving && s.item.app_id == key) else {
-        return false;
-    };
-    if s.bounce.is_none() {
-        s.bounce = Some(Bounce::hops(hops));
-    }
-    true
 }
 
 /// Advance the springs and bounces by `dt` seconds and drop the slots
@@ -339,20 +317,6 @@ mod tests {
         assert!(b.height() > 0.0);
         assert!(!b.advance(HOP));
         assert_eq!(b.height(), 0.0);
-    }
-
-    #[test]
-    fn attention_bounces_a_few_hops() {
-        let mut slots = Vec::new();
-        merge(&mut slots, &[item("a"), item("b")], 100.0, false);
-        assert!(bounce(&mut slots, "a", 2));
-        assert!(!bounce(&mut slots, "gone", 2));
-        // Launches stopping elsewhere don't cut it short.
-        set_launching(&mut slots, &[]);
-        assert!(advance(&mut slots, HOP * 1.5));
-        assert!(slots[0].bounce.is_some());
-        assert!(!advance(&mut slots, HOP));
-        assert!(slots[0].bounce.is_none());
     }
 
     #[test]

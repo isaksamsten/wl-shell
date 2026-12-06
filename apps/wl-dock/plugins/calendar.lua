@@ -45,10 +45,9 @@
 --                 (default: unless evolution-alarm-notify runs, which shows
 --                 them already)
 --   snooze        Minutes the Snooze button puts a reminder off (default 5)
---   attention     How a new reminder shows on the dock: "flick" (default:
---                 the page's corner flicks; on an app, "bounce"), "bounce",
---                 "pulse", "badge" or "none". Each but "none" glows over a
---                 hidden dock's edge until the popup opens
+--   attention     Light the dock from the item when a reminder comes (default
+--                 true), until the popup opens; the page's corner flicks
+--                 either way
 --
 -- In `open` and `calendar_app`, {title}, {url}, {uid}, {location}, {start}
 -- (ISO date-time), {date} (ISO date), {calendar} (the EDS source UID) and
@@ -80,7 +79,7 @@ local open_argv -- list of strings, or nil for xdg-open
 local calendar_argv = { "gnome-calendar", "--uuid", "{event}" }
 local remind = "auto" -- true, false, or "auto": unless evolution-alarm-notify runs
 local snooze = 5 -- minutes
-local attention_style = "flick"
+local attention = true
 
 local PALETTE = { theme.accent, "#30d158", "#ff9f0a", "#bf5af2", "#ff453a", "#64d2ff", "#ffd60a" }
 -- At most this many events in the agenda, to keep the popup's tree small.
@@ -2258,17 +2257,13 @@ local function attend(o)
 		dock.attention.clear("reminder")
 		return
 	end
-	if attention_style == "none" then
-		return
-	end
-	local style = attention_style
-	if style == "flick" then
+	if face then
+		-- The flick is the page's own.
 		flicked = { n = flicked.n + 1, at = os.time() }
-		-- The flick is the page's: the dock only glows while hidden. Without
-		-- the page, the item hops.
-		style = face and "glow" or "bounce"
 	end
-	dock.attention({ key = "reminder", style = style, color = o.ev.source.color, pulses = 1 })
+	if attention then
+		dock.attention({ key = "reminder", color = o.ev.source.color, pulses = 1 })
+	end
 	dock.redraw()
 end
 
@@ -2559,9 +2554,8 @@ function P.setup(opts)
 	if type(opts.snooze) == "number" then
 		snooze = math.max(1, math.min(240, math.floor(opts.snooze)))
 	end
-	local styles = { flick = true, bounce = true, pulse = true, badge = true, none = true }
-	if styles[opts.attention] then
-		attention_style = opts.attention
+	if type(opts.attention) == "boolean" then
+		attention = opts.attention
 	end
 	if opts.open ~= nil then
 		open_argv = argv_option(opts.open)

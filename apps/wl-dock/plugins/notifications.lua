@@ -40,11 +40,10 @@
 --   color      Attention color (default "accent")
 --   critical   Critical notifications' color (default "#e01b24")
 --   sounds     Play the sounds notifications ask for (default true)
---   attention  How a new one shows on the dock: "drop" (default: its card
---              drops onto the stack; "bounce" means it too), "pulse" (the
---              drop, and the panel pulses and stays lit), "badge" (the drop,
---              and a dot on the tile) or "none" (neither). Each but "none"
---              glows over a hidden dock's edge until the history opens
+--   attention  Light the dock while something is unread (default true),
+--              until the history opens: the senders' apps (their desktop
+--              entries), else the tile; a new one's card drops onto the
+--              stack either way
 --   rules      Per app name or desktop entry, any of banner, sound and
 --              history set to false:
 --              rules = { Spotify = { banner = false, sound = false } }
@@ -84,7 +83,7 @@ local opts = {
 	color = "accent",
 	critical = "#e01b24",
 	sounds = true,
-	attention = "drop",
+	attention = true,
 }
 local rules = {} -- by lowercased app name or desktop entry
 
@@ -157,15 +156,22 @@ local function group_key(n)
 	return (n.desktop or n.app or ""):lower()
 end
 
+-- How many are unread, whether any is critical, and the desktop entries
+-- of their senders, newest first (at most 16, as `dock.attention` takes).
 local function unread()
-	local count, critical = 0, false
-	for _, n in ipairs(list) do
+	local count, critical, apps, seen = 0, false, {}, {}
+	for i = #list, 1, -1 do
+		local n = list[i]
 		if n.unread then
 			count = count + 1
 			critical = critical or n.urgency == CRITICAL
+			if n.desktop and not seen[n.desktop] and #apps < 16 then
+				seen[n.desktop] = true
+				apps[#apps + 1] = n.desktop
+			end
 		end
 	end
-	return count, critical
+	return count, critical, apps
 end
 
 -- -- saving --------------------------------------------------------------------
@@ -247,18 +253,21 @@ end
 -- -- attention -----------------------------------------------------------------
 
 -- Light the dock for what is unread (`new`: one just came, and its card
--- drops onto the stack), or stop.
+-- drops onto the stack), or stop: on the senders' apps, or the tile when
+-- none says which it is.
 local function attend(new)
-	local count, critical = unread()
-	if count == 0 or opts.attention == "none" then
+	local count, critical, apps = unread()
+	if new then
+		-- The drop is the stack's own.
+		fresh = true
+	end
+	if count == 0 or not opts.attention then
 		dock.attention.clear("unread")
 	elseif new then
-		fresh = true
 		dock.attention({
 			key = "unread",
-			-- The drop is the stack's own: the dock only glows while hidden.
-			style = opts.attention == "drop" and "glow" or opts.attention,
 			color = critical and opts.critical or opts.color,
+			app = #apps > 0 and apps or nil,
 			pulses = 1,
 		})
 	end
@@ -728,11 +737,8 @@ function P.setup(o)
 	if o.sounds == false then
 		opts.sounds = false
 	end
-	if o.attention == "pulse" or o.attention == "badge" or o.attention == "none" then
+	if type(o.attention) == "boolean" then
 		opts.attention = o.attention
-	elseif o.attention == "drop" or o.attention == "bounce" then
-		-- (`bounce`, as it was called: the drop.)
-		opts.attention = "drop"
 	end
 	if type(o.rules) == "table" then
 		for app, r in pairs(o.rules) do

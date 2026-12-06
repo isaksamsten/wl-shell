@@ -126,7 +126,7 @@ Set these under `[plugin.agent]`:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `terminal` | unset | App ID of the agents' terminal. Enables **Terminal** and notification clicks that raise it. |
+| `terminal` | unset | App ID of the agents' terminal. Enables **Terminal** and notification clicks that raise it, and the dock lights up from its item. |
 | `color` | `"#e5a50a"` | Attention color while a prompt waits. |
 | `notify` | `"accent"` | Attention color for `agent.notify` without `notifications`. |
 | `preview_lines` | `40` | Maximum lines in a preview. |

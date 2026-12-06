@@ -19,7 +19,7 @@
 //! | `dbus.session()`, `dbus.system()` | A D-Bus client (`dbus.rs`), and services: `own`, `export` (`service.rs`). |
 //! | `tz.find`, `tz.system`, `tz.time`, `tz.date`, `tz.vtimezone` | Time zones: `os.time` and `os.date` in any zone (`tz.rs`). |
 //! | `emit(topic, payload)`, `ask(topic, payload, fn)` | Messages to the plugins that take `topic` (`messages.rs`). |
-//! | `attention{…}`, `attention.clear(key)` | Draws the user's eye to the plugin, or stops (`attention.rs`). |
+//! | `attention{…}`, `attention.clear(key)` | Draws the user's eye to items (its own, apps' or plugins'), or stops (`attention.rs`). |
 //! | `banner.show{…}`, `banner.close(key)` | Shows a banner (its tree from `banner(key)`), or closes it (`views.rs`). |
 //! | `area.open{…}`, `area.close(key)` | Opens an area (its tree from `area(key)`), or closes it (`views.rs`). |
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
