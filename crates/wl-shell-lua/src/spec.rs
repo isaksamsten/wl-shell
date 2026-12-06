@@ -43,9 +43,10 @@ pub enum Role {
     /// A widget placement: always set up.
     Widget,
     /// A `[plugin.<name>]` table: holds the plugin's launcher
-    /// capabilities, takes its messages and owns its bus names, so it is
-    /// only set up (and kept) if it declares actions, sources, topics or
-    /// services ([`Capabilities::kept`](crate::Capabilities::kept)).
+    /// capabilities, takes its messages, owns its bus names and runs a
+    /// background plugin, so it is only set up (and kept) if it declares
+    /// actions, sources, topics or services, or has a `setup` and no
+    /// widget hooks ([`Capabilities::kept`](crate::Capabilities::kept)).
     Plugin,
 }
 

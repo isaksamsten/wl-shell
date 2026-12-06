@@ -297,7 +297,7 @@ doesn't find it by name, copy it to `~/.config/wl-dock/plugins/` or point
 | `span`         | `"normal"`                                | `"wide"` or `"extra-wide"`: on a bottom dock, the tile is wider, with the next event today (when extra-wide, also the one after it) beside the page, or the weekday when none is left. Side docks keep square tiles |
 | `reminders`    | `"auto"`                                  | Show events' reminders as banners: `true`, `false`, or `"auto"` (unless `evolution-alarm-notify` runs). Alarms up to a week ahead are seen                                                                          |
 | `snooze`       | `5`                                       | Minutes **Snooze** puts a reminder off (1–240)                                                                                                                                                                      |
-| `attention`    | `true`                                    | Light the dock from the item when a reminder comes, until the popup opens. The page's corner flicks either way                                                                                                     |
+| `attention`    | `true`                                    | Light the dock from the item when a reminder comes, until the popup opens. The page's corner flicks either way                                                                                                      |
 
 In `open` and `calendar_app`, `{title}`, `{url}`, `{uid}`, `{location}`,
 `{start}`, `{date}`, `{calendar}` (the EDS source UID) and `{event}` (GNOME
@@ -478,16 +478,16 @@ A new notification's card drops onto the stack, and the dock lights up
 from the stack while something is unread, until the history opens (the
 `attention` option).
 
-| Option      | Default     | Meaning                                                                                                                                                                                                                                 |
-| ----------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                                                                                                                                  |
-| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                                                                                                                                         |
-| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)                                                                                                                          |
-| `color`     | `"accent"`  | Attention color                                                                                                                                                                                                                         |
-| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                                                                                                                                           |
-| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                                                                                                                                   |
-| `attention` | `true`      | Light the dock from the stack while something is unread (see [Attention](#attention)); the new card drops onto the stack either way                                                                                                    |
-| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three                                                                                                                     |
+| Option      | Default     | Meaning                                                                                                                             |
+| ----------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `5000`      | ms a banner shows when the sender asks for the default                                                                              |
+| `history`   | `100`       | Notifications kept (up to 1000); `0` keeps none                                                                                     |
+| `persist`   | `false`     | Keep the history across restarts, in `$XDG_STATE_HOME/wl-dock/notifications.json` (without images and actions)                      |
+| `color`     | `"accent"`  | Attention color                                                                                                                     |
+| `critical`  | `"#e01b24"` | Critical notifications' color                                                                                                       |
+| `sounds`    | `true`      | Play the sounds notifications ask for                                                                                               |
+| `attention` | `true`      | Light the dock from the stack while something is unread (see [Attention](#attention)); the new card drops onto the stack either way |
+| `rules`     | —           | Per app name or desktop entry: `{ Spotify = { banner = false, sound = false, history = false } }`, any of the three                 |
 
 Other plugins post through [messages](#messages) rather than D-Bus:
 
@@ -516,6 +516,63 @@ dock.ask('notifications.post', {
 - **`notifications.dnd`:** turns do not disturb on or off (`true`,
   `'on'`, `false`, `'off'`, or nothing to switch it); an ask's reply is
   `on` or `off`.
+
+### `urgency`
+
+Lights an app's item while one of its windows asks for attention, until
+the compositor says it no longer does (usually because the window was
+focused). A window asks with an urgency hint, or when the compositor
+turns down its request to take the focus. It is a background plugin: no
+tile, only a `[plugin.urgency]` table.
+
+wlr-foreign-toplevel has no urgent state, so it comes from the
+compositor's IPC, and the plugin knows no compositor. Give it either a
+`command` that prints these lines (a script in front of the IPC, as for
+`mru-event-stream`):
+
+```text
+urgent <id> [<app-id>]   the window asks for attention
+clear <id>               it no longer asks, or it closed
+focus [<id>]             it has the focus (no ID: nothing has)
+reset                    forget every window
+```
+
+or an `adapter`: a Lua file that returns the stream to run and what to
+make of its lines. wl-shell has adapters for umbriel and niri in
+[`plugins/urgency/`](../../plugins/urgency/README.md), which also shows
+how to write one:
+
+```toml
+[plugin.urgency]
+adapter = "~/.config/wl-dock/urgency/umbriel.lua"
+```
+
+The same lines also come as messages on the `urgency` topic, for a
+compositor that runs hooks rather than offering a stream:
+
+```sh
+echo "urgent 0x5f2a foot" | wl-dock emit --topic urgency
+```
+
+- **Which item.** The window's app ID as the compositor reports it,
+  which is the key of the dock's item for its windows. A window whose app
+  isn't on the dock (or isn't known) lights the whole dock.
+- **One light per app.** It pulses again when another of the app's
+  windows asks, and goes once none of them does. A focused window never
+  lights, even if the compositor still calls it urgent.
+- **The stream.** If it exits, its lights go out and it restarts after
+  1 s, doubling up to 30 s. Saving the adapter restarts it with the new
+  file. Messages need no stream, but a stream's next snapshot replaces
+  what they said.
+
+| Option    | Default       | Meaning                                                                                   |
+| --------- | ------------- | ----------------------------------------------------------------------------------------- |
+| `adapter` | —             | A Lua file (`~/` expands) returning `{ command =, line = function(line, s) }`             |
+| `command` | The adapter's | The stream to run, a shell string or an argv list; without an adapter it prints the lines |
+| `color`   | `"accent"`    | A theme color or a CSS color                                                              |
+| `pulses`  | `3`           | Pulses before the light stays on; `0`: until the window is focused                        |
+| `reveal`  | `false`       | Also bring a hidden dock back while a window waits                                        |
+| `ignore`  | —             | App IDs never to light, e.g. `["foot"]`                                                   |
 
 The sources in [`plugins/`](plugins) are good starting points for your own
 plugins.
@@ -889,7 +946,7 @@ end
 - **Countdown.** A banner that times out shows a thin bar along its
   bottom that shrinks from both ends toward the middle as its time runs,
   and stops while it is paused. `countdown = false` (or `[banners]
-  countdown = false`) leaves it out.
+countdown = false`) leaves it out.
 - **Closing.** Hovering a banner shows a `×` at its corner; a click on it
   or a swipe away from the dock (or along a bottom dock) dismisses it.
   `on_banner_closed` hears a timeout, a dismissal, or that it was
@@ -971,7 +1028,9 @@ wl-dock area --dismiss   # Close it, as Escape does
   launcher `actions` or `sources`, takes messages (`topics`) or owns bus
   names (`services`) gets one more state for them; a pinned `[widget.*]`
   of a plugin that takes messages or owns bus names uses that state
-  instead of its own.
+  instead of its own. So does a _background_ plugin, one with a `setup`
+  and no widget hooks, like [`urgency`](#urgency): its `[plugin.*]` table
+  is all it needs to run.
 - **Threads.** States run on a small thread pool. A state never runs on two
   threads at once, so a plugin needs no locking. Nothing in the API blocks:
   processes, timers and D-Bus calls all report back through callbacks on the
@@ -1307,9 +1366,9 @@ color`. A tree may have at most 5000 nodes and be at most 64 levels deep.
 | `ui.spacer{}`          | Fixed space with `size`, or without `size` it takes up the free space in a row or column                                                                                                                                                          |
 | `ui.divider{}`         | A thin line                                                                                                                                                                                                                                       |
 | `ui.text{'…'}`         | `style`: `body` (default), `title`, `muted`, `caption`. `weight`: `normal`, `light`, `medium`, `bold` or 100–900. `color`, `size`, `align` (`start`/`left`, `center`, `end`/`right`), `max_lines`. Numbers become text. At most 10,000 characters |
-| `ui.icon{'name'}`      | An icon from the icon theme (also `name =`). `size`, `color`. `shadow`. `-symbolic` icons take the text color by default                                                                                                                                    |
-| `ui.app_icon{}`        | An app's icon. `app`: an app ID (default: the widget's app). `size`, `shadow`                                                                                                                                                                               |
-| `ui.image{src = …}`    | A file path (`~/` expands), a `file://` URL or an `http(s)://` URL. `fit`: `cover`, `contain`, `fill`. `radius`, `blur` (0–100), `opacity`, `shadow`. Supports PNG, JPEG, WebP and SVG                                                                      |
+| `ui.icon{'name'}`      | An icon from the icon theme (also `name =`). `size`, `color`. `shadow`. `-symbolic` icons take the text color by default                                                                                                                          |
+| `ui.app_icon{}`        | An app's icon. `app`: an app ID (default: the widget's app). `size`, `shadow`                                                                                                                                                                     |
+| `ui.image{src = …}`    | A file path (`~/` expands), a `file://` URL or an `http(s)://` URL. `fit`: `cover`, `contain`, `fill`. `radius`, `blur` (0–100), `opacity`, `shadow`. Supports PNG, JPEG, WebP and SVG                                                            |
 | `ui.canvas{draw = fn}` | Vector drawing, see [Canvas](#canvas). `viewbox = {w, h}` (default `{100, 100}`)                                                                                                                                                                  |
 | `ui.button{}`          | `label`, `icon`, `variant` (`plain` (default), `filled`, `ghost`), `enabled`, `selected`, `tooltip`, `on_click`. Children go after the icon and label                                                                                             |
 | `ui.slider{}`          | `value`, `min` (0), `max` (1), `enabled`, `live`, `on_change`, `on_commit`                                                                                                                                                                        |

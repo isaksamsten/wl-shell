@@ -706,8 +706,8 @@ impl Slot {
                 if let (Some(w), Some(span)) = (caps.widget.as_mut(), state.span()) {
                     w.span = span;
                 }
-                // A plugin table's state is only for the launcher and
-                // messages.
+                // A plugin table's state is only for the launcher,
+                // messages, bus names and background plugins.
                 if spec.role == Role::Widget || caps.kept() {
                     life.state = Some(state);
                 }

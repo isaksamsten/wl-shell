@@ -109,6 +109,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
         "notifications",
         include_str!("../plugins/notifications.lua"),
     ),
+    ("urgency", include_str!("../plugins/urgency.lua")),
 ];
 
 /// Modules built into the dock that plugins `require`, by name.

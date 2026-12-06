@@ -162,10 +162,18 @@ impl Capabilities {
         !self.topics.is_empty() || !self.services.is_empty()
     }
 
+    /// Whether it runs in the background: a `setup` and no widget hooks,
+    /// so a plugin table is all it needs (watching something, setting
+    /// attentions).
+    pub fn background(&self) -> bool {
+        self.setup && self.widget.is_none()
+    }
+
     /// Whether a plugin table's state is set up and kept: it has
-    /// something for the launcher, or is a service.
+    /// something for the launcher, is a service, or runs in the
+    /// background.
     pub fn kept(&self) -> bool {
-        self.launcher() || self.service()
+        self.launcher() || self.service() || self.background()
     }
 
     /// Read what `plugin` (the table a plugin file returned) provides.
@@ -624,6 +632,17 @@ mod tests {
                                   { id = 'x', trigger = '<', items = print } } }",
         );
         assert!(e.contains("taken"), "{e}");
+    }
+
+    #[test]
+    fn background_plugins_are_kept() {
+        let c = caps("return { setup = function() end }").unwrap();
+        assert!(c.background() && c.kept() && !c.service());
+        // A widget's setup runs in its placements, not in its table's state.
+        let c = caps("return { setup = function() end, label = print }").unwrap();
+        assert!(!c.background() && !c.kept());
+        let c = caps("return { widget = { setup = function() end, icon = print } }").unwrap();
+        assert!(!c.kept());
     }
 
     #[test]
