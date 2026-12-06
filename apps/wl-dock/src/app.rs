@@ -1242,11 +1242,13 @@ impl WlDock {
 
     // -- banners -------------------------------------------------------------
 
-    /// How banners look: the first dock's popup style, `[banners]`.
+    /// How banners look: the first dock's popup style, `[banners]` and
+    /// `[osd]`.
     fn banner_style(&self) -> Option<BannerStyle> {
         let style = self.docks.first()?.style();
         Some(BannerStyle {
             width: self.config.banners.width as f64,
+            osd_width: self.config.osd.width as f64,
             background: style.menu.background,
             radius: style.menu.metrics.radius,
             shadow: style.menu.shadow,
@@ -1272,22 +1274,26 @@ impl WlDock {
     }
 
     /// The time of a banner that counts down (`countdown`, else
-    /// `[banners] countdown`), else None.
+    /// `[banners] countdown`), else None. An OSD never does.
     fn banner_timer(&self, h: &crate::banners::Held) -> Option<crate::banners::Timer> {
+        if h.is_osd() {
+            return None;
+        }
         let countdown = h.banner.countdown.unwrap_or(self.config.banners.countdown);
         countdown.then(|| h.timer()).flatten()
     }
 
-    /// Show the banners the stack shows, on the outputs that show them;
-    /// those no longer shown go back into their docks.
+    /// Show the banners the stack shows, and the OSD, on the outputs
+    /// that show them; those no longer shown go back into their docks.
     fn show_banners(&mut self, core: &Core<Self>) {
         let stack = self.widgets.banners();
         let shown: Vec<Shown> = (stack.shown().into_iter())
             .filter_map(|h| Some((h.id(), h.tree.clone()?, self.banner_timer(h))))
             .collect();
+        let osd = (stack.osd()).and_then(|h| Some((h.id(), h.tree.clone()?)));
         let waiting = stack.waiting();
         let wanted = self.banner_outputs(core);
-        if !shown.is_empty()
+        if (!shown.is_empty() || osd.is_some())
             && let (Some(style), Some(assets)) = (self.banner_style(), self.assets.clone())
         {
             let missing: Vec<Option<WlOutput>> = match &wanted {
@@ -1318,8 +1324,8 @@ impl WlDock {
                 (Some(_), None) => false,
             };
             match on {
-                true => view.sync(&shown, waiting),
-                false => view.sync(&[], 0),
+                true => view.sync(&shown, waiting, osd.clone()),
+                false => view.sync(&[], 0, None),
             }
         }
         self.banner_views.retain(|v| !v.gone());

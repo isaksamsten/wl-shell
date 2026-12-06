@@ -1286,7 +1286,11 @@ impl Widgets {
         };
         match view {
             View::Banner(key) => {
-                self.banners.set_tree(instance, &key, tree, Instant::now());
+                let gone = (self.banners).set_tree(instance, &key, tree, Instant::now());
+                for (i, k) in gone {
+                    let why = banners::Why::Replaced.name();
+                    self.tell_closed(&i, View::Banner(k), why);
+                }
                 fx.banners = true;
             }
             View::Area(key) => {
@@ -2025,6 +2029,81 @@ mod tests {
             w.banners().shown().is_empty() && w.areas().is_empty()
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An OSD shows in its own slot beside the cards; shown again, the
+    /// cards stay as they are; another plugin's OSD takes the slot once
+    /// its tree comes, and the first hears `replaced`.
+    #[test]
+    fn osd_slot() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugins/osd.lua");
+        let c = parse(&format!(
+            "[plugin.light]\npath = '{path}'\nkey = 'light'\n\
+             [plugin.volume]\npath = '{path}'\nkey = 'volume'"
+        ));
+        let (send, recv) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let mut w = Widgets::default();
+        w.start(move |e| {
+            let _ = send.lock().unwrap().send(e);
+        })
+        .unwrap();
+        w.configure(specs(&c, None, &[]));
+        let end = Instant::now() + Duration::from_secs(10);
+        let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
+            while !done(w) {
+                let e = recv.recv_timeout(end - Instant::now()).expect("in time");
+                if let Event::Failed { instance, error } = &e {
+                    panic!("{instance}: {error}");
+                }
+                w.event(e);
+            }
+        };
+        until(&mut w, &|w| {
+            w.registry.get("plugin:light").is_some() && w.registry.get("plugin:volume").is_some()
+        });
+        let send = |w: &mut Widgets, topic: &str, payload: &str| {
+            let m = Message::new(topic, serde_json::json!(payload), "socket");
+            w.emit(m, None);
+        };
+        fn text(n: &Node) -> Option<String> {
+            (n.walk().into_iter()).find_map(|n| match &n.kind {
+                wl_shell_lua::ui::Kind::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        }
+        let cards = |w: &Widgets| -> Vec<String> {
+            (w.banners().shown().into_iter())
+                .filter_map(|h| text(h.tree.as_ref()?))
+                .collect()
+        };
+        let osd = |w: &Widgets| -> Option<(String, String)> {
+            let h = w.banners().osd()?;
+            Some((h.instance.clone(), text(h.tree.as_ref()?)?))
+        };
+        // Two cards and an OSD: the cards in the stack, the OSD in its
+        // slot.
+        send(&mut w, "osd.card", "light a");
+        send(&mut w, "osd.card", "light b");
+        send(&mut w, "osd.show", "light 40");
+        until(&mut w, &|w| cards(w).len() == 2 && osd(w).is_some());
+        assert_eq!(cards(&w), ["b", "a"]);
+        assert_eq!(w.banners().waiting(), 0);
+        assert_eq!(osd(&w), Some(("plugin:light".into(), "light 40".into())));
+        // Shown again: updated in place, the cards as they were.
+        send(&mut w, "osd.show", "light 45");
+        until(&mut w, &|w| osd(w).is_some_and(|(_, t)| t == "light 45"));
+        assert_eq!(cards(&w), ["b", "a"]);
+        // Another plugin's: it takes the slot, and the first hears it.
+        send(&mut w, "osd.show", "volume 70");
+        until(&mut w, &|w| {
+            osd(w).is_some_and(|(i, t)| i == "plugin:volume" && t == "volume 70")
+        });
+        until(&mut w, &|w| {
+            cards(w).first().is_some_and(|t| t == "light replaced")
+        });
+        assert_eq!(cards(&w), ["light replaced", "b", "a"]);
+        assert_eq!(w.banners().keys_of("plugin:light"), ["a", "b", "heard"]);
     }
 
     /// The bundled player loads (whatever the session bus has), with its

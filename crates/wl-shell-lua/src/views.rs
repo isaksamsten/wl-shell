@@ -10,10 +10,13 @@
 //! | `area.open{…}`           | Opens (or updates) the area `key`; returns a handle with `close()`.      |
 //! | `area.close(key)`        | Closes it; without a key, all of the plugin's.                           |
 //!
-//! `banner.show{ key = 'default', timeout = 5000, priority = 'normal',
-//! countdown = true }`: `timeout` in ms (0: until closed), `priority`
-//! `'low'`, `'normal'` or `'critical'`, `countdown` whether it shows the
-//! time it has left (nil: as the host says). `area.open{ key = 'default',
+//! `banner.show{ key = 'default', kind = 'card', timeout = 5000,
+//! priority = 'normal', countdown = true }`: `kind` `'card'` or `'osd'`
+//! (an on-screen display: one slot of its own by the dock, the newest
+//! wins it), `timeout` in ms (0: until closed; an OSD's is 1500 by
+//! default), `priority` `'low'`, `'normal'` or `'critical'`, `countdown`
+//! whether it shows the time it has left (nil: as the host says). An OSD
+//! takes neither `priority` nor `countdown`. `area.open{ key = 'default',
 //! kind = 'panel', priority = 'normal', attention = {…} }`: `kind`
 //! `'prompt'` or `'panel'`, `priority` `'normal'` or `'high'` (prompts),
 //! `attention` what `attention{…}` takes, shown while the area waits.
@@ -45,6 +48,8 @@ pub const DEFAULT_KEY: &str = "default";
 /// A banner's timeout when none is given, and the longest.
 const TIMEOUT: Duration = Duration::from_millis(5000);
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+/// An OSD's timeout when none is given.
+const OSD_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Where a tree shows besides the widget's popup: a banner or an area,
 /// by key.
@@ -109,10 +114,31 @@ impl BannerPriority {
     }
 }
 
+/// What a banner is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BannerKind {
+    /// A card in the stack.
+    #[default]
+    Card,
+    /// An on-screen display: a slot of its own nearest the dock; the
+    /// newest wins it.
+    Osd,
+}
+
+impl BannerKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            BannerKind::Card => "card",
+            BannerKind::Osd => "osd",
+        }
+    }
+}
+
 /// A banner a plugin showed (`banner.show{…}`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Banner {
     pub key: String,
+    pub kind: BannerKind,
     /// None: until it is closed.
     pub timeout: Option<Duration>,
     pub priority: BannerPriority,
@@ -222,8 +248,23 @@ fn check_key(what: &str, key: &str) -> mlua::Result<()> {
 pub(crate) fn read_banner(opts: Option<&Table>) -> mlua::Result<Banner> {
     const W: &str = "banner.show";
     let key = key(W, opts)?;
+    let kind = match string(W, opts, "kind")?.as_deref() {
+        None | Some("card") => BannerKind::Card,
+        Some("osd") => BannerKind::Osd,
+        Some(k) => {
+            return Err(err(W, format!("kind: expected 'card' or 'osd', got {k:?}")));
+        }
+    };
+    let osd = kind == BannerKind::Osd;
+    if osd && let Some(t) = opts {
+        for k in ["priority", "countdown"] {
+            if t.contains_key(k)? {
+                return Err(err(W, format!("{k}: an OSD takes none")));
+            }
+        }
+    }
     let timeout = match opts.map(|t| t.get::<Value>("timeout")).transpose()? {
-        None | Some(Value::Nil) => Some(TIMEOUT),
+        None | Some(Value::Nil) => Some(if osd { OSD_TIMEOUT } else { TIMEOUT }),
         Some(v) => {
             let ms = match v {
                 Value::Integer(n) => n as f64,
@@ -267,6 +308,7 @@ pub(crate) fn read_banner(opts: Option<&Table>) -> mlua::Result<Banner> {
     };
     Ok(Banner {
         key,
+        kind,
         timeout,
         priority,
         countdown,
@@ -427,7 +469,7 @@ mod tests {
     #[test]
     fn banners() {
         let b = banner("return nil").unwrap();
-        assert_eq!(b.key, DEFAULT_KEY);
+        assert_eq!((b.key.as_str(), b.kind), (DEFAULT_KEY, BannerKind::Card));
         assert_eq!(
             (b.timeout, b.priority),
             (Some(TIMEOUT), BannerPriority::Normal)
@@ -451,6 +493,23 @@ mod tests {
         assert!(e("return { countdown = 'yes' }").contains("countdown"));
         assert!(e("return { key = '' }").contains("key"));
         assert!(e("return { key = 3 }").contains("key"));
+        // An OSD: its own default timeout, no priority or countdown.
+        let b = banner("return { key = 'brightness', kind = 'osd' }").unwrap();
+        assert_eq!((b.kind, b.timeout), (BannerKind::Osd, Some(OSD_TIMEOUT)));
+        assert_eq!(
+            banner("return { kind = 'osd', timeout = 0 }")
+                .unwrap()
+                .timeout,
+            None
+        );
+        assert_eq!(
+            banner("return { kind = 'card' }").unwrap().kind,
+            BannerKind::Card
+        );
+        assert!(e("return { kind = 'osd', priority = 'low' }").contains("priority"));
+        assert!(e("return { kind = 'osd', countdown = true }").contains("countdown"));
+        let k = e("return { kind = 'toast' }");
+        assert!(k.contains("kind") && k.contains("'card' or 'osd'"));
     }
 
     #[test]

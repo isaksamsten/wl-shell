@@ -88,6 +88,8 @@ pub struct Config {
     pub attention: AttentionConfig,
     /// `[banners]`: plugins' banners.
     pub banners: BannersConfig,
+    /// `[osd]`: plugins' on-screen displays.
+    pub osd: OsdConfig,
     /// `[area]`: plugins' areas.
     pub area: AreaConfig,
 }
@@ -127,6 +129,7 @@ impl Default for Config {
             messages: MessagesConfig::default(),
             attention: AttentionConfig::default(),
             banners: BannersConfig::default(),
+            osd: OsdConfig::default(),
             area: AreaConfig::default(),
         }
     }
@@ -866,6 +869,25 @@ fn banner_max<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
 
 fn banner_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     de::bounded(d, 160, 1200)
+}
+
+/// `[osd]`: plugins' on-screen displays (`kind = 'osd'` banners).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct OsdConfig {
+    /// An OSD's width, px.
+    #[serde(deserialize_with = "osd_width")]
+    pub width: u32,
+}
+
+impl Default for OsdConfig {
+    fn default() -> Self {
+        Self { width: 260 }
+    }
+}
+
+fn osd_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 120, 800)
 }
 
 /// `[area]`.
@@ -1634,12 +1656,15 @@ mod tests {
         let c = parse("").unwrap();
         assert_eq!(c.banners, BannersConfig::default());
         assert_eq!(c.area, AreaConfig::default());
+        assert_eq!(c.osd.width, 260);
         let c = parse(
             "[banners]\nmax = 5\nwidth = 400\noutput = \"all\"\ncountdown = false\n\
+             [osd]\nwidth = 300\n\
              [area]\nmax-width = 0.8\nmax-height = 1\narm = 0",
         )
         .unwrap();
         assert_eq!((c.banners.max, c.banners.width), (5, 400));
+        assert_eq!(c.osd.width, 300);
         assert_eq!(c.banners.output, Mode::All);
         assert!(!c.banners.countdown);
         assert_eq!(
@@ -1658,6 +1683,9 @@ mod tests {
             "[banners]\nwidth = 50",
             "[banners]\ntimeout = 1",
             "[area]\nmax-width = 0",
+            "[osd]\nwidth = 100",
+            "[osd]\nwidth = 900",
+            "[osd]\ntimeout = 1",
             "[area]\narm = 9000",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

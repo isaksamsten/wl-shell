@@ -922,6 +922,7 @@ notification is one; so is a finished build.
 ```lua
 dock.banner.show{
   key = 'n-17',            -- One banner per key; shown again, it is updated in place
+  kind = 'card',           -- 'card' or 'osd' (an on-screen display, below)
   timeout = 5000,          -- ms; 0: until closed. Hovering pauses it
   priority = 'normal',     -- 'low', 'normal' or 'critical' (goes first, never times out)
   countdown = true,        -- A bar shows the time left; nil: [banners] countdown
@@ -956,6 +957,28 @@ countdown = false`) leaves it out.
   card outside any node does nothing: wrap the tree in a plain
   `ui.button` for that (a notification's default action).
 - Banners end with the state that showed them. At most 32 per plugin.
+- **OSD.** `kind = 'osd'` makes an on-screen display, for a brightness
+  or volume key: it shows at once in a slot of its own, the first in the
+  stack's column (just above a bottom dock's panel, centered; at the
+  bottom of the column beside a side dock), and the cards move past it
+  while it shows. It never counts toward `max` and never waits. One shows
+  at a time: an OSD with another key (from any plugin) takes the slot,
+  changing only the tree, and the old one hears `'replaced'`. Shown again
+  with its key, its tree changes and its time starts over; nothing moves.
+  Its timeout is 1500 ms by default; `priority` and `countdown` are
+  errors. It fades in rising a little and fades out where it is, with no
+  `×`, swipe, countdown or `+N`. It takes the pointer only if its tree
+  has handlers (a slider, a button), and then pauses while hovered; a
+  plain level indicator lets clicks through. It never reveals the dock.
+
+```lua
+dock.banner.show{ key = 'brightness', kind = 'osd' }
+
+function P.banner(key)
+  return ui.row{ gap = 10, ui.icon{ name = 'display-brightness-symbolic' },
+    ui.progress{ value = level } }
+end
+```
 
 ```toml
 [banners]
@@ -963,6 +986,9 @@ max = 3                 # Shown at once; 1–10
 width = 360             # px; 160–1200
 output = "focused"      # "focused" (the focused output's dock), "all", or an output pattern
 countdown = true        # A bar shows a banner's time left (unless it says otherwise)
+
+[osd]
+width = 260             # px; 120–800. An OSD's own width
 ```
 
 ### Areas
@@ -1092,7 +1118,7 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | `on_cancel(id)`              | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                                 |
 | `banner(key)`                | When a banner shows, and after `dock.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet             |
 | `area(key)`                  | When an area opens, and after `dock.redraw()`                   | Its tree (see [Areas](#areas))                                             |
-| `on_banner_closed(key, why)` | A banner went by itself                                         | `why`: `'timeout'`, `'dismissed'` or `'replaced'`                          |
+| `on_banner_closed(key, why)` | A banner went by itself                                         | `why`: `'timeout'`, `'dismissed'` or `'replaced'` (an OSD: `'timeout'` or `'replaced'`) |
 | `on_area_closed(key, why)`   | An area went by itself                                          | `why`: `'dismissed'` or `'replaced'`                                       |
 
 The plugin table also takes these keys:

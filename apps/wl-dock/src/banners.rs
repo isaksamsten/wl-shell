@@ -9,12 +9,18 @@
 //! key is updated in place: it is the newest, and its time starts over.
 //! At most `MAX_WAITING` wait: past that the oldest waiting one goes
 //! (`replaced`).
+//!
+//! An OSD (`kind = 'osd'`) is kept with the rest but never in the stack:
+//! it has a slot of its own, doesn't count toward `max` and never waits.
+//! One shows at a time, the newest with a tree. When a new one's tree
+//! comes, the others go (`replaced`), so the slot never empties in
+//! between. Its time runs while it shows, and stops while hovered.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wl_shell_lua::ui::Node;
-use wl_shell_lua::{Banner, BannerPriority};
+use wl_shell_lua::{Banner, BannerKind, BannerPriority};
 
 /// The most banners kept that don't show.
 pub const MAX_WAITING: usize = 64;
@@ -40,6 +46,11 @@ pub struct Held {
 impl Held {
     pub fn id(&self) -> BannerId {
         (self.instance.clone(), self.banner.key.clone())
+    }
+
+    /// An OSD, which has its own slot.
+    pub fn is_osd(&self) -> bool {
+        self.banner.kind == BannerKind::Osd
     }
 
     fn rank(&self) -> (std::cmp::Reverse<BannerPriority>, std::cmp::Reverse<u64>) {
@@ -181,8 +192,11 @@ impl Stack {
         self.sync(now);
         // Too many waiting: the oldest of the least that wait go.
         let mut gone = Vec::new();
-        while self.held.len() > self.max + MAX_WAITING {
-            let Some(i) = (0..self.held.len()).max_by_key(|&i| self.held[i].rank()) else {
+        while self.held.iter().filter(|h| !h.is_osd()).count() > self.max + MAX_WAITING {
+            let Some(i) = (0..self.held.len())
+                .filter(|&i| !self.held[i].is_osd())
+                .max_by_key(|&i| self.held[i].rank())
+            else {
                 break;
             };
             gone.push(self.held.remove(i).id());
@@ -190,12 +204,32 @@ impl Stack {
         gone
     }
 
-    /// Its tree came (or went).
-    pub fn set_tree(&mut self, instance: &str, key: &str, tree: Option<Arc<Node>>, now: Instant) {
-        if let Some(i) = self.find(instance, key) {
-            self.held[i].tree = tree;
-            self.sync(now);
+    /// Its tree came (or went). An OSD's tree replaces the other OSDs:
+    /// those that go.
+    pub fn set_tree(
+        &mut self,
+        instance: &str,
+        key: &str,
+        tree: Option<Arc<Node>>,
+        now: Instant,
+    ) -> Vec<BannerId> {
+        let Some(i) = self.find(instance, key) else {
+            return Vec::new();
+        };
+        let osd = self.held[i].is_osd() && tree.is_some();
+        self.held[i].tree = tree;
+        let mut gone = Vec::new();
+        if osd {
+            self.held.retain(|h| {
+                let other = h.is_osd() && !(h.instance == instance && h.banner.key == key);
+                if other {
+                    gone.push(h.id());
+                }
+                !other
+            });
         }
+        self.sync(now);
+        gone
     }
 
     /// Close it; false if there is no such banner.
@@ -208,24 +242,36 @@ impl Stack {
         true
     }
 
-    /// The banners that show, nearest the dock first.
+    /// The banners that show in the stack, nearest the dock first.
     pub fn shown(&self) -> Vec<&Held> {
-        let mut with: Vec<&Held> = self.held.iter().filter(|h| h.tree.is_some()).collect();
+        let mut with: Vec<&Held> = (self.held.iter())
+            .filter(|h| h.tree.is_some() && !h.is_osd())
+            .collect();
         with.sort_by_key(|h| h.rank());
         with.truncate(self.max);
         with
     }
 
-    /// How many wait to show.
+    /// How many wait to show in the stack.
     pub fn waiting(&self) -> usize {
-        let trees = self.held.iter().filter(|h| h.tree.is_some()).count();
+        let trees = (self.held.iter())
+            .filter(|h| h.tree.is_some() && !h.is_osd())
+            .count();
         trees.saturating_sub(self.max)
+    }
+
+    /// The OSD that shows, if any: the newest with a tree.
+    pub fn osd(&self) -> Option<&Held> {
+        (self.held.iter())
+            .filter(|h| h.tree.is_some() && h.is_osd())
+            .max_by_key(|h| h.banner.serial)
     }
 
     /// Start the clocks of the banners that show (unless hovered), stop
     /// the others'.
     fn sync(&mut self, now: Instant) {
-        let shown: Vec<BannerId> = self.shown().iter().map(|h| h.id()).collect();
+        let mut shown: Vec<BannerId> = self.shown().iter().map(|h| h.id()).collect();
+        shown.extend(self.osd().map(Held::id));
         for h in &mut self.held {
             let runs = !h.hovered
                 && shown
@@ -290,11 +336,23 @@ mod tests {
     fn banner(key: &str, ms: u64, priority: BannerPriority, serial: u64) -> Banner {
         Banner {
             key: key.into(),
+            kind: BannerKind::Card,
             timeout: (ms > 0).then(|| Duration::from_millis(ms)),
             priority,
             countdown: None,
             serial,
         }
+    }
+
+    fn osd(key: &str, ms: u64, serial: u64) -> Banner {
+        Banner {
+            kind: BannerKind::Osd,
+            ..banner(key, ms, BannerPriority::Normal, serial)
+        }
+    }
+
+    fn osd_key(s: &Stack) -> Option<BannerId> {
+        s.osd().map(Held::id)
     }
 
     fn tree() -> Option<Arc<Node>> {
@@ -413,5 +471,77 @@ mod tests {
             s.close("p", &i.to_string(), t);
         }
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn osd_has_its_own_slot() {
+        let t = Instant::now();
+        let mut s = Stack::new(1);
+        s.show("p", banner("a", 1000, BannerPriority::Normal, 1), t);
+        s.show("p", banner("b", 1000, BannerPriority::Normal, 2), t);
+        s.show("p", osd("light", 1500, 3), t);
+        assert_eq!(osd_key(&s), None);
+        for key in ["a", "b", "light"] {
+            assert!(s.set_tree("p", key, tree(), t).is_empty());
+        }
+        // It takes no stack slot, doesn't wait, isn't in the `+N`.
+        assert_eq!(keys(&s), ["b"]);
+        assert_eq!(s.waiting(), 1);
+        assert_eq!(osd_key(&s), Some(("p".into(), "light".into())));
+        // Shown again: still in its slot, and the stack as it was.
+        s.show("p", osd("light", 1500, 4), t);
+        assert_eq!(osd_key(&s), Some(("p".into(), "light".into())));
+        assert_eq!(keys(&s), ["b"]);
+    }
+
+    #[test]
+    fn osd_replaced_once_its_tree_comes() {
+        let t = Instant::now();
+        let mut s = Stack::new(3);
+        s.show("p", osd("light", 1500, 1), t);
+        s.set_tree("p", "light", tree(), t);
+        // Another plugin's: the first shows until its tree comes.
+        s.show("q", osd("volume", 1500, 2), t);
+        assert_eq!(osd_key(&s), Some(("p".into(), "light".into())));
+        let gone = s.set_tree("q", "volume", tree(), t);
+        assert_eq!(gone, [("p".to_string(), "light".to_string())]);
+        assert_eq!(osd_key(&s), Some(("q".into(), "volume".into())));
+        // Its tree going doesn't replace anything.
+        s.show("p", osd("light", 1500, 3), t);
+        assert!(s.set_tree("p", "light", None, t).is_empty());
+        assert_eq!(osd_key(&s), Some(("q".into(), "volume".into())));
+        // Never among those that go for too many waiting.
+        for i in 0..(MAX_WAITING + 5) as u64 {
+            let gone = s.show(
+                "r",
+                banner(&i.to_string(), 0, BannerPriority::Normal, 10 + i),
+                t,
+            );
+            assert!(gone.iter().all(|(i, _)| i == "r"));
+        }
+        assert_eq!(osd_key(&s), Some(("q".into(), "volume".into())));
+    }
+
+    #[test]
+    fn osd_clock() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = Stack::new(1);
+        s.show("p", osd("light", 1500, 1), t);
+        // Not shown yet: no clock.
+        assert_eq!(s.next_due(t), None);
+        s.set_tree("p", "light", tree(), t);
+        assert_eq!(s.next_due(t + ms(1000)), Some(ms(500)));
+        // Shown again: its time starts over.
+        s.show("p", osd("light", 1500, 2), t + ms(1000));
+        assert_eq!(s.next_due(t + ms(1000)), Some(ms(1500)));
+        // Hovered, it pauses.
+        let id = ("p".to_string(), "light".to_string());
+        s.hover(Some(&id), t + ms(1500));
+        assert_eq!(s.next_due(t + ms(9000)), None);
+        s.hover(None, t + ms(9000));
+        assert!(s.expire(t + ms(9500)).is_empty());
+        assert_eq!(s.expire(t + ms(10000)), [id]);
+        assert_eq!(osd_key(&s), None);
     }
 }

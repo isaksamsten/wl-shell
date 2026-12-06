@@ -21,6 +21,16 @@
 //! that times out may show a countdown: a thin bar along its bottom that
 //! shrinks from both ends toward the middle as its time runs, and stops
 //! while it is paused.
+//!
+//! An OSD (`kind = 'osd'`) has a slot of its own: the first in the
+//! stack's column, nearest the dock (centered above a bottom dock's
+//! panel, at the bottom of the column beside a side dock), `[osd] width`
+//! wide. While it shows, the stack starts past it, and springs back when
+//! it goes. One card is the slot: a new OSD takes it over (its tree
+//! changes, its height springs to the new one's), so it never moves while
+//! it is replaced or updated. It fades in rising 12 px, and fades out
+//! where it is. It has no `×`, swipe, countdown or `+N`, and it is in the
+//! input region only if its tree takes the pointer (`has_hits`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,6 +67,8 @@ type Qh = QueueHandle<Shell<WlDock>>;
 
 /// Between the cards, and between the stack and the dock (or the edge).
 const GAP: f64 = 10.0;
+/// How far an OSD rises as it comes.
+const RISE: f64 = 12.0;
 /// Around the tree on its card.
 const PAD: f64 = 12.0;
 /// The tallest a banner's tree is laid out.
@@ -76,6 +88,8 @@ const BAR_INSET: f64 = 5.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct BannerStyle {
     pub width: f64,
+    /// An OSD's width (`[osd] width`).
+    pub osd_width: f64,
     pub background: u32,
     pub radius: f64,
     pub shadow: Option<shadow::Settings>,
@@ -100,6 +114,8 @@ pub enum BannerInput {
 
 struct Card {
     id: BannerId,
+    /// The OSD's slot, not a card in the stack.
+    osd: bool,
     tree: TreeView,
     bg: [Sub; 9],
     /// The countdown, and its time (None: it shows none).
@@ -111,6 +127,8 @@ struct Card {
     presence: Spring,
     /// Placed once its tree was first painted.
     placed: bool,
+    /// An OSD's height as drawn, which springs to its tree's.
+    size: Spring,
     leaving: bool,
     /// Where a swipe took it, and how much of that is left as it springs
     /// back (1: all).
@@ -118,13 +136,27 @@ struct Card {
     back: Spring,
     /// Dismissed by a swipe: it fades where it is.
     swiped: bool,
-    /// As drawn.
+    /// As drawn, and where its tree is.
     rect: Rect,
+    origin: (f64, f64),
 }
 
 impl Card {
     fn height(&self) -> f64 {
         self.tree.size().map_or(0.0, |(_, h)| h + 2.0 * PAD)
+    }
+
+    /// Its height as drawn.
+    fn drawn_height(&self) -> f64 {
+        match self.osd && self.placed {
+            true => self.size.value,
+            false => self.height(),
+        }
+    }
+
+    /// It takes the pointer: any card, an OSD whose tree has handlers.
+    fn takes_pointer(&self) -> bool {
+        !self.osd || self.tree.has_hits()
     }
 
     fn offset(&self) -> (f64, f64) {
@@ -307,54 +339,59 @@ impl BannerView {
     }
 
     /// The banners to show, nearest the dock first (with the time of
-    /// those that count down), and how many wait. New ones come out of
-    /// the dock; those no longer shown go back.
-    pub fn sync(&mut self, shown: &[Shown], waiting: usize) {
+    /// those that count down), how many wait, and the OSD. New ones come
+    /// out of the dock; those no longer shown go back. A new OSD takes
+    /// over the slot's card.
+    pub fn sync(
+        &mut self,
+        shown: &[Shown],
+        waiting: usize,
+        osd: Option<(BannerId, Arc<ui::Node>)>,
+    ) {
         for (id, tree, timer) in shown {
-            match self.cards.iter_mut().find(|c| c.id == *id && !c.leaving) {
+            match (self.cards.iter_mut()).find(|c| !c.osd && c.id == *id && !c.leaving) {
                 Some(c) => {
                     c.tree.set_tree(tree.clone());
                     c.timer = *timer;
                 }
                 None => {
-                    let style = tree_style(&self.style, self.tree_max());
-                    let Ok(tree) = TreeView::new(
-                        self.g.clone(),
-                        self.assets.clone(),
-                        &self.qh,
-                        tree.clone(),
-                        style,
-                        self.scale,
-                    ) else {
-                        continue;
-                    };
-                    let parent = self.layer.wl_surface().clone();
-                    let sub = || Sub::new(&self.g, &parent, &self.no_input, &self.qh);
-                    let bg = std::array::from_fn(|_| sub());
-                    let bar = sub();
-                    let mut card = Card {
-                        id: id.clone(),
-                        tree,
-                        bg,
-                        bar,
-                        timer: *timer,
-                        pos: Spring::new(0.0, self.style.response),
-                        presence: Spring::new(0.0, self.style.response),
-                        placed: false,
-                        leaving: false,
-                        swipe: (0.0, 0.0),
-                        back: Spring::new(0.0, self.style.response),
-                        swiped: false,
-                        rect: Rect::default(),
-                    };
-                    card.tree.attach(&parent);
-                    self.cards.push(card);
+                    if let Some(card) = self.card(id, tree, *timer, false) {
+                        self.cards.push(card);
+                    }
+                }
+            }
+        }
+        if let Some((id, tree)) = &osd {
+            match self.cards.iter_mut().find(|c| c.osd && !c.leaving) {
+                Some(c) => {
+                    if self.hovered.as_ref() == Some(&c.id) {
+                        self.hovered = Some(id.clone());
+                    }
+                    c.id = id.clone();
+                    c.tree.set_tree(tree.clone());
+                }
+                None => {
+                    if let Some(card) = self.card(id, tree, None, true) {
+                        self.cards.push(card);
+                    }
                 }
             }
         }
         let now = Instant::now();
-        for c in &mut self.cards {
-            if !c.leaving && !shown.iter().any(|(id, ..)| *id == c.id) {
+        let animations = self.style.animations;
+        for c in self.cards.iter_mut().filter(|c| !c.leaving) {
+            if c.osd {
+                if osd.as_ref().is_some_and(|(id, _)| *id == c.id) {
+                    continue;
+                }
+                // It fades where it is.
+                c.leaving = true;
+                c.tree.freeze();
+                match animations {
+                    true => c.presence.retarget(0.0),
+                    false => c.presence.snap(0.0),
+                }
+            } else if !shown.iter().any(|(id, ..)| *id == c.id) {
                 c.leaving = true;
                 c.tree.freeze();
                 c.timer = c.timer.map(|t| t.stopped(now));
@@ -365,7 +402,8 @@ impl BannerView {
             }
         }
         // Shown in that order.
-        let order = |c: &Card| shown.iter().position(|(id, ..)| *id == c.id && !c.leaving);
+        let order =
+            |c: &Card| (shown.iter()).position(|(id, ..)| *id == c.id && !c.leaving && !c.osd);
         self.cards.sort_by_key(|c| order(c).unwrap_or(usize::MAX));
         self.set_more(waiting);
         // The `×` stays on top of the cards.
@@ -374,9 +412,62 @@ impl BannerView {
         self.kick();
     }
 
+    /// A new card (or the OSD's) for banner `id`, its tree attached.
+    fn card(
+        &self,
+        id: &BannerId,
+        tree: &Arc<ui::Node>,
+        timer: Option<Timer>,
+        osd: bool,
+    ) -> Option<Card> {
+        let style = tree_style(&self.style, self.tree_max(self.width(osd)));
+        let tree = TreeView::new(
+            self.g.clone(),
+            self.assets.clone(),
+            &self.qh,
+            tree.clone(),
+            style,
+            self.scale,
+        )
+        .ok()?;
+        let parent = self.layer.wl_surface().clone();
+        let sub = || Sub::new(&self.g, &parent, &self.no_input, &self.qh);
+        let bg = std::array::from_fn(|_| sub());
+        let bar = sub();
+        let spring = || Spring::new(0.0, self.style.response);
+        let mut card = Card {
+            id: id.clone(),
+            osd,
+            tree,
+            bg,
+            bar,
+            timer,
+            pos: spring(),
+            presence: spring(),
+            placed: false,
+            size: spring(),
+            leaving: false,
+            swipe: (0.0, 0.0),
+            back: spring(),
+            swiped: false,
+            rect: Rect::default(),
+            origin: (0.0, 0.0),
+        };
+        card.tree.attach(&parent);
+        Some(card)
+    }
+
+    /// A card's width, or the OSD's.
+    fn width(&self, osd: bool) -> f64 {
+        match osd {
+            true => self.style.osd_width,
+            false => self.style.width,
+        }
+    }
+
     /// The shown banners' times changed (one paused or runs again).
     pub fn set_timers(&mut self, timers: &[(BannerId, Option<Timer>)]) {
-        for c in self.cards.iter_mut().filter(|c| !c.leaving) {
+        for c in self.cards.iter_mut().filter(|c| !c.leaving && !c.osd) {
             if let Some((_, t)) = timers.iter().find(|(id, _)| *id == c.id) {
                 c.timer = *t;
             }
@@ -384,8 +475,8 @@ impl BannerView {
         self.kick();
     }
 
-    fn tree_max(&self) -> (f32, f32) {
-        (((self.style.width - 2.0 * PAD).max(40.0)) as f32, MAX_H)
+    fn tree_max(&self, width: f64) -> (f32, f32) {
+        (((width - 2.0 * PAD).max(40.0)) as f32, MAX_H)
     }
 
     fn set_more(&mut self, waiting: usize) {
@@ -520,10 +611,10 @@ impl BannerView {
         }
     }
 
-    /// A card `h` tall whose near edge is `pos` from where the stack
-    /// starts.
-    fn rect_at(&self, pos: f64, h: f64) -> Rect {
-        let w = self.style.width;
+    /// A card `w` by `h` whose near edge is `pos` from where the stack
+    /// starts. Beside a side dock it lines up with the panel's side; on
+    /// a bottom dock, it is centered on the stack's middle.
+    fn rect_at(&self, pos: f64, w: f64, h: f64) -> Rect {
         match self.base() {
             (Position::Bottom, line, mid) => Rect::new(mid - w / 2.0, line - pos - h, w, h),
             (Position::Left, line, bottom) => Rect::new(line, bottom - pos - h, w, h),
@@ -531,10 +622,38 @@ impl BannerView {
         }
     }
 
-    /// Point the cards at their places in the stack.
+    /// Point the OSD at its slot and the cards at their places in the
+    /// stack, which starts past the OSD.
     fn layout(&mut self) {
+        let animations = self.style.animations;
         let mut at = 0.0;
-        for c in self.cards.iter_mut().filter(|c| !c.leaving) {
+        if let Some(c) = self.cards.iter_mut().find(|c| c.osd && !c.leaving) {
+            let h = c.height();
+            if h > 0.0 {
+                if !c.placed {
+                    // Rising a little into its slot, or just there.
+                    c.placed = true;
+                    c.size.snap(h);
+                    match animations {
+                        true => {
+                            c.pos.snap(-RISE);
+                            c.presence.retarget(1.0);
+                        }
+                        false => {
+                            c.pos.snap(0.0);
+                            c.presence.snap(1.0);
+                        }
+                    }
+                }
+                c.pos.retarget(0.0);
+                match animations {
+                    true => c.size.retarget(h),
+                    false => c.size.snap(h),
+                }
+                at = h + GAP;
+            }
+        }
+        for c in self.cards.iter_mut().filter(|c| !c.leaving && !c.osd) {
             let h = c.height();
             if h <= 0.0 {
                 continue;
@@ -553,13 +672,14 @@ impl BannerView {
     // -- input ---------------------------------------------------------------
 
     fn card_at(&self, x: f64, y: f64) -> Option<usize> {
-        (self.cards.iter()).rposition(|c| !c.leaving && c.placed && c.rect.contains(x, y))
+        (self.cards.iter())
+            .rposition(|c| !c.leaving && c.placed && c.takes_pointer() && c.rect.contains(x, y))
     }
 
     /// (`x`, `y`) on card `i`'s tree.
     fn local(&self, i: usize, x: f64, y: f64) -> (f32, f32) {
-        let r = self.cards[i].rect;
-        ((x - r.x - PAD) as f32, (y - r.y - PAD) as f32)
+        let (ox, oy) = self.cards[i].origin;
+        ((x - ox) as f32, (y - oy) as f32)
     }
 
     /// Which way a swipe may go, for (dx, dy) as dragged.
@@ -606,7 +726,10 @@ impl BannerView {
                     return BannerInput::None;
                 };
                 let (lx, ly) = self.local(i, x, y);
-                let locked = self.cards[i].tree.locks_swipe(lx, ly);
+                // An OSD is never swiped, and has no `×`.
+                let osd = self.cards[i].osd;
+                let on_close = on_close && !osd;
+                let locked = osd || self.cards[i].tree.locks_swipe(lx, ly);
                 if !on_close && let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
                     self.pressed = Some(Press {
                         id: self.cards[i].id.clone(),
@@ -728,6 +851,7 @@ impl BannerView {
         (self.cards.iter()).any(|c| {
             !c.pos.settled()
                 || !c.presence.settled()
+                || !c.size.settled()
                 || (!c.swiped && !c.back.settled())
                 || (c.placed && c.timer.is_some_and(|t| t.running()))
         })
@@ -746,9 +870,10 @@ impl BannerView {
         for c in &mut self.cards {
             c.pos.advance(dt);
             c.presence.advance(dt);
+            c.size.advance(dt);
             c.back.advance(dt);
         }
-        // Those that went back into the dock are gone.
+        // Those that went back into the dock (or faded) are gone.
         self.cards
             .retain(|c| !(c.leaving && c.presence.settled() && c.presence.value <= 0.0));
         if !self.moving() {
@@ -792,11 +917,13 @@ impl BannerView {
         let mut far: f64 = 0.0;
         let now = Instant::now();
         for i in 0..self.cards.len() {
-            let (pos, h, presence, offset, placed) = {
+            let (pos, h, full, w, presence, offset, placed) = {
                 let c = &self.cards[i];
                 (
                     c.pos.value,
+                    c.drawn_height(),
                     c.height(),
+                    self.width(c.osd),
                     c.presence.value,
                     c.offset(),
                     c.placed,
@@ -805,18 +932,20 @@ impl BannerView {
             if !placed || h <= 0.0 {
                 continue;
             }
-            let base = self.rect_at(pos, h);
+            let base = self.rect_at(pos, w, h);
             let rect = Rect::new(base.x + offset.0, base.y + offset.1, base.w, base.h);
             // A swiped card fades as it goes.
-            let away = (offset.0.abs() / self.style.width).max(offset.1.abs() / h.max(1.0));
+            let away = (offset.0.abs() / w).max(offset.1.abs() / h.max(1.0));
             let alpha = self.gate(presence * (1.0 - away).clamp(0.2, 1.0));
             let c = &mut self.cards[i];
             c.rect = rect;
             shapes::place_card(&mut c.bg, shape.as_ref(), rect, (side, side), scale, alpha);
-            c.tree.present((rect.x + PAD, rect.y + PAD), &|r| r, alpha);
+            // Its tree in the middle, while an OSD's height springs.
+            c.origin = (rect.x + PAD, rect.y + (h - full) / 2.0 + PAD);
+            c.tree.present(c.origin, &|r| r, alpha);
             // The countdown, in the bottom padding: what is left of its
             // time, shrinking toward the middle.
-            let bar = c.timer.and_then(|t| {
+            let bar = c.timer.filter(|_| !c.osd).and_then(|t| {
                 let inset = radius.max(PAD);
                 let full = rect.w - 2.0 * inset;
                 let w = full * t.fraction(now);
@@ -828,9 +957,12 @@ impl BannerView {
                 None => c.bar.clear(),
             }
             if !c.leaving {
-                input.push(IRect::round(rect));
                 far = far.max(pos + h + GAP);
-                if self.hovered.as_ref() == Some(&c.id)
+                if c.takes_pointer() {
+                    input.push(IRect::round(rect));
+                }
+                if !c.osd
+                    && self.hovered.as_ref() == Some(&c.id)
                     && self.pressed.as_ref().is_none_or(|p| !p.swiping)
                 {
                     close_at = Some(rect);
@@ -841,7 +973,7 @@ impl BannerView {
         if let Some((_, more)) = &self.more
             && let Some((w, h)) = more.size()
         {
-            let r = self.rect_at(far, h);
+            let r = self.rect_at(far, self.style.width, h);
             let at = (r.x + (r.w - w) / 2.0, r.y);
             let alpha = self.gate(1.0);
             if let Some((_, more)) = &mut self.more {

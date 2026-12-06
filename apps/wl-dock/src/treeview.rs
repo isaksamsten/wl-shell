@@ -613,6 +613,12 @@ impl TreeView {
 
     // -- input ---------------------------------------------------------------
 
+    /// Whether the painted content takes the pointer anywhere (a button,
+    /// a slider, a node with a handler).
+    pub fn has_hits(&self) -> bool {
+        self.content.as_ref().is_some_and(|c| !c.hits.is_empty())
+    }
+
     /// Whether a child control should take the press instead of dragging
     /// the banner. A clickable root may still be dragged to dismiss it.
     pub fn locks_swipe(&self, x: f32, y: f32) -> bool {

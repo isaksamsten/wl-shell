@@ -103,4 +103,4 @@ pub use subject::{
     Choice, Item, ItemKind, MAX_CHOICES, MAX_ITEMS, MAX_RESULTS, Subject, SubjectKind,
     SubjectWindow, When, glob,
 };
-pub use views::{Area, AreaKind, Banner, BannerPriority, MAX_AREAS, MAX_BANNERS, View};
+pub use views::{Area, AreaKind, Banner, BannerKind, BannerPriority, MAX_AREAS, MAX_BANNERS, View};

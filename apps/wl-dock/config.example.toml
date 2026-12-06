@@ -381,6 +381,11 @@
 #output = "focused"              # focused, all, or an output pattern
 #countdown = true                # A bar shrinks as a banner's time runs
 
+# Plugins' on-screen displays (`dock.banner.show{ kind = 'osd' }`): a
+# brightness or volume level in its own slot, nearest the dock.
+#[osd]
+#width = 260                     # px; 120–800
+
 # Plugins' areas (`dock.area.open{…}`): the dock's panel grown into a
 # prompt or a panel. Bind `wl-dock area --focus` to answer prompts from
 # the keyboard.
