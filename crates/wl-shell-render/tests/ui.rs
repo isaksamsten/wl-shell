@@ -271,6 +271,7 @@ fn icon(name: &str) -> Node {
         name: name.into(),
         size: None,
         color: None,
+        shadow: None,
     })
 }
 
@@ -386,6 +387,7 @@ fn containers() {
             Node::new(Kind::AppIcon {
                 app: None,
                 size: None,
+                shadow: None,
             }),
             block(0xff3b30ff, 12.0, 12.0),
         ]),
@@ -562,6 +564,7 @@ fn icons_and_images() {
                 radius,
                 blur,
                 opacity,
+                shadow: None,
             }),
             48.0,
             48.0,
@@ -585,6 +588,7 @@ fn icons_and_images() {
                     Node::new(Kind::AppIcon {
                         app: Some("other".into()),
                         size: Some(32.0),
+                        shadow: None,
                     }),
                 ],
             ),
@@ -601,6 +605,53 @@ fn icons_and_images() {
         ],
     );
     both("images", tree);
+}
+
+#[test]
+fn image_shadows_fall_under_them() {
+    let pic = |shadow| {
+        let white = Arc::new(Image {
+            width: 2,
+            height: 2,
+            data: vec![255; 16],
+        });
+        let img = sized(
+            Node::new(Kind::Image {
+                src: String::new(),
+                pixels: Some(white),
+                fit: Fit::Fill,
+                radius: 0.0,
+                blur: 0.0,
+                opacity: 1.0,
+                shadow,
+            }),
+            20.0,
+            20.0,
+        );
+        with(Node::new(Kind::Col).with_children(vec![img]), |n| {
+            n.layout.padding = Some(Edges::all(10.0))
+        })
+    };
+    let shadow = ui::IconShadow {
+        color: 0x000000ff,
+        softness: 0,
+        offset: (0, 4),
+    };
+    let at = |r: &ui::Rendered, x: u32, y: u32| {
+        let i = ((y * r.image.width + x) * 4) as usize;
+        r.image.data[i..i + 4].to_vec()
+    };
+    for scale in [1, 2] {
+        let s = scale as u32;
+        let plain = popup(pic(None), scale);
+        let shaded = popup(pic(Some(shadow)), scale);
+        // On the picture, and above it: the same.
+        assert_eq!(at(&shaded, 20 * s, 20 * s), at(&plain, 20 * s, 20 * s));
+        assert_eq!(at(&shaded, 20 * s, 8 * s), at(&plain, 20 * s, 8 * s));
+        // Just below it, where only the shadow reaches: opaque black.
+        assert_eq!(at(&shaded, 20 * s, 32 * s), vec![0, 0, 0, 255]);
+        assert_ne!(at(&plain, 20 * s, 32 * s), vec![0, 0, 0, 255]);
+    }
 }
 
 #[test]
@@ -854,6 +905,7 @@ fn tiles() {
         Node::new(Kind::AppIcon {
             app: None,
             size: None,
+            shadow: None,
         }),
         Node::new(Kind::Box {
             variant: Some(BoxVariant::Badge),
@@ -1073,7 +1125,8 @@ fn spinner() -> Node {
 }
 
 /// A tile painted apart for frame sheets: its spinner is left out (and
-/// listed), its still progress bar isn't; the spinner's sheet has every
+/// listed), its still progress bar over it too (else the spinner would
+/// cover it), the icon under it isn't; the spinner's sheet has every
 /// frame, as big as its rect, at scales 1 and 2.
 #[test]
 fn frame_sheets() {
@@ -1097,6 +1150,7 @@ fn frame_sheets() {
         Node::new(Kind::AppIcon {
             app: None,
             size: None,
+            shadow: None,
         }),
         spinner(),
         with(bar, |n| n.layout.width = Some(Length::Px(30.0))),
@@ -1116,7 +1170,13 @@ fn frame_sheets() {
         };
         let r = ui::render(&req, &mut text, &mut Fake);
         let keys: Vec<_> = r.live.iter().map(|p| p.node.key.as_deref()).collect();
-        assert_eq!(keys, [Some("spin")], "only the canvas plays apart");
+        assert_eq!(
+            keys,
+            [Some("spin"), Some("bar")],
+            "the canvas, and what is over it"
+        );
+        let bar = ui::render_sheet(&req.part(&r.live[1]), &mut text, &mut Fake, 16 << 20);
+        assert_eq!(bar.images.len(), 1, "still: painted once");
         let part = &r.live[0];
         assert_eq!((part.rect.x, part.rect.y, part.rect.w), (24.0, 24.0, 24.0));
         let sheet = ui::render_sheet(&req.part(part), &mut text, &mut Fake, 16 << 20);

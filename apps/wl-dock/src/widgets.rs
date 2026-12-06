@@ -1566,6 +1566,7 @@ mod tests {
                 radius: 0.0,
                 blur: 0.0,
                 opacity: 1.0,
+                shadow: None,
             }));
             Arc::new(n)
         };

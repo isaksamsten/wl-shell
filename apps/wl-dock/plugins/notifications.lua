@@ -945,7 +945,15 @@ local function card_icon(c, card, x, y, size)
 		local disc = DISCS[hash(name:lower()) % #DISCS + 1]
 		c:circle({ x = x + size / 2, y = y + size / 2, r = size / 2, fill = disc })
 		local letter = name:match("[%w\128-\255][\128-\191]*") or "?"
-		c:text({ letter:upper(), x = x + size / 2, y = y + size / 2, size = size * 0.6, bold = true, align = "center", color = "#ffffff" })
+		c:text({
+			letter:upper(),
+			x = x + size / 2,
+			y = y + size / 2,
+			size = size * 0.6,
+			bold = true,
+			align = "center",
+			color = "#ffffff",
+		})
 	end
 end
 
@@ -1085,15 +1093,19 @@ end
 
 -- -- trees -------------------------------------------------------------------
 
+-- Apps' icons are drawn for dark docks; a shadow keeps the light ones
+-- readable on a light card.
+local ICON_SHADOW = { color = "#00000033", blur = 3, offset = { 0, 1 } }
+
 local function app_icon(n, size)
 	if n.icon_pixels then
-		return ui.image({ pixels = n.icon_pixels, width = size, height = size, fit = "contain" })
+		return ui.image({ pixels = n.icon_pixels, width = size, height = size, fit = "contain", shadow = ICON_SHADOW })
 	end
 	if n.icon then
-		return ui.image({ src = n.icon, width = size, height = size, fit = "contain" })
+		return ui.image({ src = n.icon, width = size, height = size, fit = "contain", shadow = ICON_SHADOW })
 	end
 	if n.desktop then
-		return ui.app_icon({ app = n.desktop, size = size })
+		return ui.app_icon({ app = n.desktop, size = size, shadow = ICON_SHADOW })
 	end
 	return ui.icon({ "preferences-system-notifications-symbolic", size = size, color = theme.muted })
 end

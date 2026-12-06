@@ -247,6 +247,18 @@ in GNOME Calendar) and **Open** buttons. **Open** runs `xdg-open` on the
 event's `URL`, or on the first web link in its location or description,
 such as a meeting link.
 
+The page is a tear-off pad. When the day changes, yesterday's sheet peels
+off and falls (with the band, at the turn of a month), and resting the
+pointer on the tile curls its corner up on tomorrow's date. Events'
+reminders (their alarms, as set in GNOME Calendar) rise out of the dock as
+[banners](#banners) with the event's time and place, **Snooze**,
+**Calendar** and **Join** (**Open** for a link that isn't a meeting)
+buttons. A reminder stays until it is dismissed or the event is over; each
+fires once, and one missed while the dock wasn't running still fires if
+its event hasn't begun. A new one flicks the page's corner, and a hidden
+dock glows until the popup opens. By default reminders are left to
+`evolution-alarm-notify` when it runs, as it shows them already.
+
 The plugin talks to EDS over D-Bus and needs it running (GNOME starts it).
 By default it shows the enabled calendars that are shown in GNOME Calendar,
 with their names and colours, and follows changes as they happen: an event
@@ -283,6 +295,9 @@ doesn't find it by name, copy it to `~/.config/wl-dock/plugins/` or point
 | `open`         | —                                         | argv for **Open**, e.g. `["gnome-calendar", "--date", "{date}"]`                                                                                                                                                    |
 | `calendar_app` | `["gnome-calendar", "--uuid", "{event}"]` | argv for **Calendar**; `false` leaves the button out                                                                                                                                                                |
 | `span`         | `"normal"`                                | `"wide"` or `"extra-wide"`: on a bottom dock, the tile is wider, with the next event today (when extra-wide, also the one after it) beside the page, or the weekday when none is left. Side docks keep square tiles |
+| `reminders`    | `"auto"`                                  | Show events' reminders as banners: `true`, `false`, or `"auto"` (unless `evolution-alarm-notify` runs). Alarms up to a week ahead are seen                                                                          |
+| `snooze`       | `5`                                       | Minutes **Snooze** puts a reminder off (1–240)                                                                                                                                                                      |
+| `attention`    | `"flick"`                                 | How a new reminder shows: `"flick"` (the page's corner flicks; on an app, `"bounce"`), `"bounce"`, `"pulse"`, `"badge"` or `"none"`. All but `"none"` glow over a hidden dock until the popup opens              |
 
 In `open` and `calendar_app`, `{title}`, `{url}`, `{uid}`, `{location}`,
 `{start}`, `{date}`, `{calendar}` (the EDS source UID) and `{event}` (GNOME
@@ -1279,9 +1294,9 @@ color`. A tree may have at most 5000 nodes and be at most 64 levels deep.
 | `ui.spacer{}`          | Fixed space with `size`, or without `size` it takes up the free space in a row or column                                                                                                                                                          |
 | `ui.divider{}`         | A thin line                                                                                                                                                                                                                                       |
 | `ui.text{'…'}`         | `style`: `body` (default), `title`, `muted`, `caption`. `weight`: `normal`, `light`, `medium`, `bold` or 100–900. `color`, `size`, `align` (`start`/`left`, `center`, `end`/`right`), `max_lines`. Numbers become text. At most 10,000 characters |
-| `ui.icon{'name'}`      | An icon from the icon theme (also `name =`). `size`, `color`. `-symbolic` icons take the text color by default                                                                                                                                    |
-| `ui.app_icon{}`        | An app's icon. `app`: an app ID (default: the widget's app). `size`                                                                                                                                                                               |
-| `ui.image{src = …}`    | A file path (`~/` expands), a `file://` URL or an `http(s)://` URL. `fit`: `cover`, `contain`, `fill`. `radius`, `blur` (0–100), `opacity`. Supports PNG, JPEG, WebP and SVG                                                                      |
+| `ui.icon{'name'}`      | An icon from the icon theme (also `name =`). `size`, `color`. `shadow`. `-symbolic` icons take the text color by default                                                                                                                                    |
+| `ui.app_icon{}`        | An app's icon. `app`: an app ID (default: the widget's app). `size`, `shadow`                                                                                                                                                                               |
+| `ui.image{src = …}`    | A file path (`~/` expands), a `file://` URL or an `http(s)://` URL. `fit`: `cover`, `contain`, `fill`. `radius`, `blur` (0–100), `opacity`, `shadow`. Supports PNG, JPEG, WebP and SVG                                                                      |
 | `ui.canvas{draw = fn}` | Vector drawing, see [Canvas](#canvas). `viewbox = {w, h}` (default `{100, 100}`)                                                                                                                                                                  |
 | `ui.button{}`          | `label`, `icon`, `variant` (`plain` (default), `filled`, `ghost`), `enabled`, `selected`, `tooltip`, `on_click`. Children go after the icon and label                                                                                             |
 | `ui.slider{}`          | `value`, `min` (0), `max` (1), `enabled`, `live`, `on_change`, `on_commit`                                                                                                                                                                        |
@@ -1295,6 +1310,9 @@ Values for the layout props:
   `end`, `stretch`
 - `justify`: how children spread along the axis: `start`, `center`, `end`,
   `between`, `around`, `evenly`
+- `shadow` (icon, app_icon, image): a drop shadow under the shape, so a
+  light icon reads on a light card: `true`, or
+  `{ color = '#00000066', blur = 3, offset = {0, 1} }` (any left out: these)
 
 #### Code, notification text, and timestamps
 

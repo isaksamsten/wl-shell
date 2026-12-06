@@ -136,6 +136,54 @@ impl Props<'_> {
         }
     }
 
+    /// `shadow = true` (a soft dark one), or `{ color = "#rrggbbaa",
+    /// blur = px, offset = { x, y } }`, any of them left out for the
+    /// default's.
+    fn shadow(&self, key: &str) -> R<Option<IconShadow>> {
+        const DEFAULT: IconShadow = IconShadow {
+            color: 0x00000066,
+            softness: 3,
+            offset: (0, 1),
+        };
+        match self.get(key)? {
+            Value::Nil | Value::Boolean(false) => Ok(None),
+            Value::Boolean(true) => Ok(Some(DEFAULT)),
+            Value::Table(t) => {
+                let path = format!("{}.{key}", self.path);
+                let p = Props { t: &t, path: &path };
+                let color = match p.color("color")? {
+                    None => DEFAULT.color,
+                    Some(Color::Rgba(c)) => c,
+                    Some(Color::Theme(_)) => {
+                        return Err(p.err("color", "expected a color, not a theme's"));
+                    }
+                };
+                let offset = match p.get("offset")? {
+                    Value::Nil => DEFAULT.offset,
+                    Value::Table(o) => {
+                        let at = |i: usize| -> R<i32> {
+                            let v: Value =
+                                o.raw_get(i).map_err(|e| p.err("offset", &e.to_string()))?;
+                            num(&v)
+                                .map(|n| n.round().clamp(-50.0, 50.0) as i32)
+                                .ok_or_else(|| p.err("offset", "expected { x, y }"))
+                        };
+                        (at(1)?, at(2)?)
+                    }
+                    _ => return Err(p.err("offset", "expected { x, y }")),
+                };
+                Ok(Some(IconShadow {
+                    color,
+                    softness: p
+                        .num("blur")?
+                        .map_or(DEFAULT.softness, |b| b.clamp(0.0, 50.0).round() as u32),
+                    offset,
+                }))
+            }
+            _ => Err(self.err(key, "expected true or a table")),
+        }
+    }
+
     /// One of `names`, by name.
     fn pick<T: Copy>(&self, key: &str, names: &[(&str, T)]) -> R<Option<T>> {
         match self.string(key)? {
@@ -476,6 +524,7 @@ impl<'a> Builder<'a> {
                     name,
                     size: None,
                     color: None,
+                    shadow: None,
                 }));
             }
             if let Some(label) = p.string("label")? {
@@ -579,11 +628,13 @@ impl<'a> Builder<'a> {
                     name,
                     size: p.f32("size")?,
                     color: p.color("color")?,
+                    shadow: p.shadow("shadow")?,
                 }
             }
             "app_icon" => Kind::AppIcon {
                 app: p.string("app")?,
                 size: p.f32("size")?,
+                shadow: p.shadow("shadow")?,
             },
             "image" => Kind::Image {
                 src: p.string("src")?.unwrap_or_default(),
@@ -601,6 +652,7 @@ impl<'a> Builder<'a> {
                 radius: p.f32("radius")?.unwrap_or(0.0).max(0.0),
                 blur: p.f32("blur")?.unwrap_or(0.0).clamp(0.0, 100.0),
                 opacity: p.f32("opacity")?.unwrap_or(1.0).clamp(0.0, 1.0),
+                shadow: p.shadow("shadow")?,
             },
             "canvas" => self.canvas(p)?,
             "button" => Kind::Button {

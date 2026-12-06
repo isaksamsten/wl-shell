@@ -22,8 +22,9 @@ use wl_shell_render::ui::{self, LivePart, Player};
 /// The most frames a second: on dock tiles, and in popups.
 pub const TILE_FPS: f64 = 30.0;
 pub const POPUP_FPS: f64 = 60.0;
-/// The most animated canvases a tile plays.
-pub const MAX_PER_TILE: usize = 4;
+/// The most layers a tile plays: its animated canvases, and the still
+/// leaves over them.
+pub const MAX_PER_TILE: usize = 8;
 
 /// Seconds since the epoch: the animations' clock, and `live.at`'s
 /// (`dock.now()`).

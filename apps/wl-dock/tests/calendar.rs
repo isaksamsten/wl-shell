@@ -2,7 +2,8 @@
 //! private bus (skipped without `dbus-daemon`): the calendars to show come
 //! from the source registry, their events from a view, and the view's
 //! changes show up; times in other zones are read in them, including a
-//! zone only EDS has the definition of.
+//! zone only EDS has the definition of; an event's alarm shows a reminder
+//! banner, once.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use wl_shell_lua::ui::{Kind, Node};
 use wl_shell_lua::{
     Axis, Event, InstanceSpec, Reply, RequestKind, Role, Runtime, Settings, Source, Span, Tile,
+    View as ViewKind,
 };
 use zbus::interface;
 use zbus::zvariant::OwnedObjectPath;
@@ -142,6 +144,18 @@ fn all_of_today(uid: &str, title: &str) -> String {
     )
 }
 
+/// A meeting in ten minutes with a link and an alarm a quarter of an hour
+/// before it, so it is due already. Local time is UTC.
+fn meeting(uid: &str, title: &str) -> String {
+    format!(
+        "BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:{}\r\nDTEND:{}\r\nSUMMARY:{title}\r\n\
+         URL:https://meet.google.com/abc-defg-hij\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n\
+         TRIGGER;RELATED=START:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\n",
+        date("+10 min", "+%Y%m%dT%H%M%SZ"),
+        date("+40 min", "+%Y%m%dT%H%M%SZ"),
+    )
+}
+
 /// An all-day event tomorrow, so the agenda shows it.
 fn vevent(uid: &str, title: &str) -> String {
     format!(
@@ -243,9 +257,40 @@ struct Plugin {
     recv: Receiver<Event>,
     /// The latest span asked for along a bottom dock.
     span: std::cell::Cell<Span>,
+    /// The banners shown (true) and closed (false), by key, in order.
+    banners: std::cell::RefCell<Vec<(String, bool)>>,
 }
 
 impl Plugin {
+    /// Keeps what an event that isn't an answer says.
+    fn note(&self, e: Event) {
+        match e {
+            Event::Failed { error, .. } => panic!("{error}"),
+            // Asked for in setup, it comes with what the widget provides.
+            Event::Loaded { caps, .. } => {
+                if let Some(w) = caps.widget {
+                    self.span.set(w.span.horizontal);
+                }
+            }
+            Event::Span { span, .. } => self.span.set(span.horizontal),
+            Event::Banner { key, banner, .. } => {
+                self.banners.borrow_mut().push((key, banner.is_some()))
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes in the events that come for `d`.
+    fn pump(&self, d: Duration) {
+        let end = Instant::now() + d;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.recv.recv_timeout(left) {
+                Ok(e) => self.note(e),
+                Err(_) => return,
+            }
+        }
+    }
+
     fn request(&self, kind: RequestKind) -> Reply {
         let ticket = self.rt.request("c", kind, WAIT).unwrap();
         let end = Instant::now() + WAIT;
@@ -259,15 +304,7 @@ impl Plugin {
                     Ok(r) => return r,
                     Err(e) => panic!("{e}"),
                 },
-                Event::Failed { error, .. } => panic!("{error}"),
-                // Asked for in setup, it comes with what the widget provides.
-                Event::Loaded { caps, .. } => {
-                    if let Some(w) = caps.widget {
-                        self.span.set(w.span.horizontal);
-                    }
-                }
-                Event::Span { span, .. } => self.span.set(span.horizontal),
-                _ => {}
+                e => self.note(e),
             }
         }
     }
@@ -347,6 +384,7 @@ fn shown_calendars_are_read_and_followed() {
         rt,
         recv,
         span: std::cell::Cell::new(Span::Normal),
+        banners: Default::default(),
     };
 
     // The view's events.
@@ -416,4 +454,41 @@ fn shown_calendars_are_read_and_followed() {
     }
     // A side dock's square tile: the page alone.
     assert!(p.icon(Span::Normal).is_empty());
+
+    // An alarm that is due: a reminder banner, with how soon it is and a
+    // button to join the meeting.
+    let planning = meeting("m", "Planning");
+    let end = Instant::now() + WAIT;
+    let key = loop {
+        emit(&eds, "work", "ObjectsAdded", vec![planning.clone()]);
+        p.pump(Duration::from_millis(200));
+        if let Some((k, _)) = p.banners.borrow().iter().find(|(_, shown)| *shown) {
+            break k.clone();
+        }
+        assert!(Instant::now() < end, "no reminder");
+    };
+    let got = match p.request(RequestKind::Tree(ViewKind::Banner(key.clone()))) {
+        Reply::Popup(Some(tree)) => texts(&tree),
+        r => panic!("{r:?}"),
+    };
+    let has = |want: &dyn Fn(&str) -> bool| got.iter().any(|t| want(t));
+    assert!(has(&|t| t == "Planning"), "{got:?}");
+    assert!(
+        has(&|t| t.starts_with("In ") && t.contains(" min · ")),
+        "{got:?}"
+    );
+    assert!(
+        has(&|t| t == "Join") && has(&|t| t == "Snooze 5 min"),
+        "{got:?}"
+    );
+    // Dismissed, it doesn't come again when the event is sent again.
+    let closed = RequestKind::Closed {
+        view: ViewKind::Banner(key),
+        why: "dismissed".into(),
+    };
+    p.request(closed);
+    p.banners.borrow_mut().clear();
+    emit(&eds, "work", "ObjectsModified", vec![planning]);
+    p.pump(Duration::from_millis(1500));
+    assert!(!p.banners.borrow().iter().any(|(_, shown)| *shown));
 }

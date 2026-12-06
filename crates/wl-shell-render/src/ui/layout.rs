@@ -625,6 +625,7 @@ mod tests {
             Node::new(Kind::AppIcon {
                 app: None,
                 size: None,
+                shadow: None,
             }),
             sized(Node::new(Kind::Box { variant: None }), 10.0, 10.0),
         ]);

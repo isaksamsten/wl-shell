@@ -484,6 +484,22 @@ impl TreeView {
             let sub = Sub::new(&self.g, &layers.parent, &self.no_input, &self.qh);
             layers.sheet_subs.push(sub);
         }
+        // Every layer over the content and the ones before it in the tree,
+        // so a still leaf left out over an animated canvas stays on top.
+        let mut order: Vec<(usize, &Sub)> = (layers.lives.iter())
+            .map(|l| (l.part.index, &l.sub))
+            .chain(
+                (self.sheets.layers.iter())
+                    .map(|l| l.part.index)
+                    .zip(&layers.sheet_subs),
+            )
+            .collect();
+        order.sort_by_key(|(i, _)| *i);
+        let mut below = &layers.content;
+        for (_, sub) in order {
+            sub.place_above(below.surface());
+            below = sub;
+        }
         for i in 0..layers.lives.len() {
             self.paint_live(i);
         }

@@ -1580,7 +1580,9 @@ impl DockView {
             );
             while subs.anims.len() < a.sheets.layers.len() {
                 let sub = Sub::new(&self.g, self.layer.wl_surface(), &self.no_input, &self.qh);
-                sub.place_above(subs.icon.surface());
+                // Over the tile and the layers before it, in tree order.
+                let below = subs.anims.last().unwrap_or(&subs.icon);
+                sub.place_above(below.surface());
                 subs.anims.push(sub);
             }
             for (k, sub) in subs.anims.iter_mut().enumerate() {

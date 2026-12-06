@@ -7,6 +7,13 @@
 -- an event expands its details in the agenda, with buttons to open its link,
 -- show it in GNOME Calendar and copy it.
 --
+-- The page is a tear-off pad: when the day changes, yesterday's sheet tears
+-- off and falls; under the pointer its corner curls up on tomorrow's date.
+--
+-- Events' reminders (their alarms) rise out of the dock as banners, with
+-- buttons to join the meeting and to snooze, and stay until dismissed or
+-- the event is over; the page's corner flicks for a new one.
+--
 -- The calendars are read over D-Bus, with their names and colours, and
 -- followed as they change: an event edited in GNOME Calendar shows here at
 -- once. EDS syncs the remote ones (CalDAV, Google, Microsoft 365, webcal);
@@ -34,6 +41,14 @@
 --   span          "wide" or "extra-wide": on a bottom dock, the tile is wider,
 --                 with the next event today beside the page (extra-wide: also
 --                 the one after it). Default "normal"; side docks keep it square
+--   reminders     Show events' reminders as banners: true, false, or "auto"
+--                 (default: unless evolution-alarm-notify runs, which shows
+--                 them already)
+--   snooze        Minutes the Snooze button puts a reminder off (default 5)
+--   attention     How a new reminder shows on the dock: "flick" (default:
+--                 the page's corner flicks; on an app, "bounce"), "bounce",
+--                 "pulse", "badge" or "none". Each but "none" glows over a
+--                 hidden dock's edge until the popup opens
 --
 -- In `open` and `calendar_app`, {title}, {url}, {uid}, {location}, {start}
 -- (ISO date-time), {date} (ISO date), {calendar} (the EDS source UID) and
@@ -63,6 +78,9 @@ local face = dock.app == nil
 local show_label, show_popup = true, true
 local open_argv -- list of strings, or nil for xdg-open
 local calendar_argv = { "gnome-calendar", "--uuid", "{event}" }
+local remind = "auto" -- true, false, or "auto": unless evolution-alarm-notify runs
+local snooze = 5 -- minutes
+local attention_style = "flick"
 
 local PALETTE = { theme.accent, "#30d158", "#ff9f0a", "#bf5af2", "#ff453a", "#64d2ff", "#ffd60a" }
 -- At most this many events in the agenda, to keep the popup's tree small.
@@ -488,7 +506,6 @@ local function count_end(r, sday)
 end
 
 -- Turns a VEVENT's properties into an event, or nil. `source` is its calendar.
--- Turns a VEVENT's properties into an event, or nil. `source` is its calendar.
 -- `e[name .. ";TZID"]` is a property's time zone.
 local function make_event(e, source)
 	local s = e.DTSTART and parse_dt(e.DTSTART, e["DTSTART;TZID"])
@@ -563,6 +580,34 @@ local function make_event(e, source)
 			end
 		end
 	end
+	-- Its reminders: { offset (s), from_end } from its start or end, or
+	-- { at } (not for a repeating event), and when one was `ack`nowledged.
+	for _, a in ipairs(e.VALARM or {}) do
+		local action = (a.ACTION or "DISPLAY"):upper()
+		local trigger = a.trigger
+		if trigger and (action == "DISPLAY" or action == "AUDIO") then
+			local r
+			if trigger:match("^[+-]?P") then
+				local offset = parse_duration(trigger)
+				r = offset and { offset = offset, from_end = a.related_end }
+			elseif not ev.rule then
+				local at = parse_dt(trigger)
+				r = at and at.t and { at = at.t }
+			end
+			local alarms = ev.alarms or {}
+			for _, b in ipairs(alarms) do
+				if r and b.offset == r.offset and b.from_end == r.from_end and b.at == r.at then
+					r = nil -- the same twice
+				end
+			end
+			if r and #alarms < 8 then
+				local ack = a.ACKNOWLEDGED and parse_dt(a.ACKNOWLEDGED)
+				r.ack = ack and ack.t
+				alarms[#alarms + 1] = r
+				ev.alarms = alarms
+			end
+		end
+	end
 	return ev
 end
 
@@ -570,7 +615,8 @@ end
 -- each VEVENT it reads.
 local function new_parser(on_event)
 	local pending -- parts of the logical line being unfolded
-	local cur, depth -- the VEVENT being read, and nesting inside it (VALARM)
+	local cur, depth -- the VEVENT being read, and nesting inside it
+	local alarm -- the VALARM being read in it
 
 	local function handle(line)
 		local name, value, tzid = split(line)
@@ -580,12 +626,21 @@ local function new_parser(on_event)
 		if name == "BEGIN" then
 			if cur then
 				depth = depth + 1
+				if depth == 1 and value:upper() == "VALARM" then
+					alarm = {}
+				end
 			elseif value:upper() == "VEVENT" then
-				cur, depth = {}, 0
+				cur, depth, alarm = {}, 0, nil
 			end
 		elseif name == "END" then
 			if cur then
 				if depth > 0 then
+					if depth == 1 and alarm then
+						local list = cur.VALARM or {}
+						list[#list + 1] = alarm
+						cur.VALARM = list
+						alarm = nil
+					end
 					depth = depth - 1
 				else
 					on_event(cur)
@@ -602,6 +657,14 @@ local function new_parser(on_event)
 			else
 				cur[name] = value
 				cur[name .. ";TZID"] = tzid
+			end
+		elseif alarm and depth == 1 then
+			if name == "TRIGGER" then
+				-- RELATED is a parameter: in the line's head.
+				local head = (line:match("^[^:]*") or ""):upper()
+				alarm.trigger, alarm.related_end = value, head:find("RELATED=END", 1, true) ~= nil
+			else
+				alarm[name] = value
 			end
 		end
 	end
@@ -837,6 +900,7 @@ local registry_loaded -- the source registry has been read
 local problem -- why EDS can't be reached, or nil
 local signature -- what the label and icon showed last, see tick()
 local last_refresh -- os.time() remote calendars were last refreshed
+local rescan -- looks for reminders soon; set in Reminders
 
 local function call(dest, path, iface, method, signature_, args, done)
 	bus:call({
@@ -871,6 +935,9 @@ local function rebuild()
 	end
 	signature = nil
 	dock.redraw()
+	if rescan then
+		rescan()
+	end
 end
 
 -- Takes in a component from EDS: new, or replacing what it had.
@@ -1811,6 +1878,7 @@ end
 
 function P.on_open()
 	is_open = true
+	dock.attention.clear("reminder")
 	-- Come back to today after the popup has been closed for a while.
 	if not selected or not closed_at or os.time() - closed_at > 120 then
 		selected = today()
@@ -1825,45 +1893,191 @@ function P.on_close()
 	is_open, closed_at, copied = false, os.time(), nil
 end
 
--- Icon and label -----------------------------------------------------------------
+-- The calendar page --------------------------------------------------------------
 
--- The calendar page with today's date, and a dot for each of today's
--- events still to come, up to three.
-local function page(t)
-	local _, _, d = civil(t)
-	local month = fdate("%b", day_start(t)):upper()
-	local list = query(t, t + 1)[t] or {}
+-- A tear-off pad, today's sheet on top. When the day changes, the old
+-- sheet tears off and falls (`t` 0 to 0.5); the page rests at 0.5, and
+-- under the pointer its corner curls up on tomorrow's date (0.5 to 1). A
+-- new reminder flicks the corner instead of the tear.
+
+local PAPER, BAND, INK, PEEK = "#f8f8f8", "#ff3b30", "#1c1c1e", "#8e8e93"
+local BACK = "#dcdce0" -- a sheet's back, in the curl
+local BAND_PATH = "M 8 34 L 8 26 A 18 18 0 0 1 26 8 L 74 8 A 18 18 0 0 1 92 26 L 92 34 Z"
+local BODY_PATH = "M 8 34 L 92 34 L 92 74 A 18 18 0 0 1 74 92 L 26 92 A 18 18 0 0 1 8 74 Z"
+-- How far the corner curls under the pointer, along the edges.
+local CURL = 32
+-- For this long after the day changes (or a reminder comes), a tile that
+-- first shows the page still plays it.
+local PLAYS_FOR = 60
+
+local last_day -- the day the page showed last
+local turned -- { from = the day before, at = when } once the day changed
+local flicked = { n = 0, at = 0 } -- reminders that flicked the corner; the last one's time
+
+local function smooth(x)
+	x = math.max(0, math.min(1, x))
+	return x * x * (3 - 2 * x)
+end
+
+-- `color` ("#rrggbb") at opacity `a`.
+local function fade(color, a)
+	return string.format("%s%02x", color, math.floor(math.max(0, math.min(1, a)) * 255 + 0.5))
+end
+
+-- Day `day`'s sheet, its paper at opacity `a` and its ink at `ink`: whole
+-- (`band`: with the month), or below the band; with `dots`.
+local function sheet(c, day, dots, a, ink, band)
+	local _, _, d = civil(day)
+	if band then
+		c:rect({ x = 8, y = 8, w = 84, h = 84, radius = 18, fill = fade(PAPER, a) })
+		c:path({ d = BAND_PATH, fill = fade(BAND, a) })
+		local month = fdate("%b", day_start(day)):upper()
+		c:text({ month, x = 50, y = 21, size = 14, bold = true, align = "center", color = fade("#ffffff", ink) })
+	else
+		c:path({ d = BODY_PATH, fill = fade(PAPER, a) })
+	end
+	c:text({
+		d,
+		x = 50,
+		y = #dots > 0 and 59 or 62,
+		size = 38,
+		bold = true,
+		align = "center",
+		color = fade(INK, ink),
+	})
+	local x = 50 - (#dots - 1) * 5
+	for i, color in ipairs(dots) do
+		c:circle({ x = x + (i - 1) * 10, y = 82, r = 3, fill = color })
+	end
+end
+
+-- Day `day`'s sheet tearing off at `u` (0 to 1): it peels away from its
+-- top right corner, then falls, turning, and fades. `whole`: the month
+-- changed, and its band goes with it.
+local function tear(c, day, whole, u)
+	local peel, fall = smooth(u / 0.3), math.max(0, (u - 0.3) / 0.7)
+	local top = whole and 8 or 34
+	c:save()
+	c:translate(92 - 8 * fall, top + 72 * fall * fall)
+	c:rotate(-math.rad(9 * peel + 24 * fall))
+	c:translate(-92, -top)
+	local shadow = fade("#000000", 0.2 * peel * (1 - fall))
+	c:save()
+	c:translate(1.5, 2.5)
+	if whole then
+		c:rect({ x = 8, y = 8, w = 84, h = 84, radius = 18, fill = shadow })
+	else
+		c:path({ d = BODY_PATH, fill = shadow })
+	end
+	c:restore()
+	sheet(c, day, {}, 1 - smooth(fall), 1 - smooth(fall * 2), whole)
+	c:restore()
+end
+
+-- The bottom right corner folded over `d` along the edges, the sheet under
+-- it showing date `under` once there is room.
+local function curl(c, d, under)
+	if d <= 10.6 then
+		return -- The fold hasn't reached the rounded corner.
+	end
+	local f = string.format
+	-- What the fold uncovers, and the flap: that mirrored over the fold
+	-- (x + y = 184 - d), its ends on the fold staying where they are.
+	local reveal, flap
+	if d >= 18 then
+		local e = 92 - d
+		reveal = f("M 92 %.2f L 92 74 A 18 18 0 0 1 74 92 L %.2f 92 Z", e, e)
+		flap = f("M 92 %.2f L %.2f %.2f A 18 18 0 0 0 %.2f %.2f L %.2f 92 Z", e, 110 - d, e, e, 110 - d, e)
+	else
+		-- The fold cuts the rounded corner: where it crosses the arc.
+		local k = 36 - d
+		local w = math.sqrt(math.max(0, (324 - k * k / 2) / 2))
+		local ax, ay, bx, by = 74 + k / 2 + w, 74 + k / 2 - w, 74 + k / 2 - w, 74 + k / 2 + w
+		reveal = f("M %.2f %.2f A 18 18 0 0 1 %.2f %.2f Z", ax, ay, bx, by)
+		flap = f("M %.2f %.2f A 18 18 0 0 0 %.2f %.2f Z", ax, ay, bx, by)
+	end
+	c:path({ d = reveal, fill = PAPER })
+	if under and d > 22 then
+		c:text({
+			tostring(under),
+			x = 82.5,
+			y = 82.5,
+			size = 12,
+			bold = true,
+			align = "center",
+			color = fade(PEEK, (d - 22) / 8),
+		})
+	end
+	c:save()
+	c:translate(-1.2, -1.2)
+	c:path({ d = flap, fill = "#00000030" })
+	c:restore()
+	c:path({ d = flap, fill = BACK, stroke = "#00000018", width = 0.6 })
+end
+
+-- How far the corner is curled `u` (0 to 1) into a flick: up, and a
+-- smaller second one.
+local function flick(u)
+	if u < 0.6 then
+		return 30 * math.sin(math.pi * u / 0.6)
+	end
+	return 10 * math.sin(math.pi * (u - 0.6) / 0.4)
+end
+
+-- The page with day `t`'s date, and a dot for each of its events still to
+-- come, up to three.
+local function page_icon(t)
 	local now = os.time()
-	local left = {}
-	for _, o in ipairs(list) do
-		if not is_past(o, now) and #left < 3 then
-			left[#left + 1] = o.ev.source.color
+	if last_day and t ~= last_day then
+		turned = { from = last_day, at = now }
+	end
+	last_day = t
+	local dots = {}
+	for _, o in ipairs(query(t, t + 1)[t] or {}) do
+		if not is_past(o, now) and #dots < 3 then
+			dots[#dots + 1] = o.ev.source.color
 		end
 	end
+	-- What plays as the page first shows: the later of the turn and a flick.
+	local mode
+	if turned and now - turned.at < PLAYS_FOR then
+		mode = "turn"
+	end
+	if flicked.n > 0 and now - flicked.at < PLAYS_FOR and not (mode and turned.at > flicked.at) then
+		mode = "flick"
+	end
+	local from_day = turned and turned.from
+	local whole = false
+	if from_day then
+		local _, fm = civil(from_day)
+		local _, tm = civil(t)
+		whole = fm ~= tm
+	end
+	local _, _, next_d = civil(t + 1)
 	return ui.canvas({
-		draw = function(c)
-			c:rect({ x = 8, y = 8, w = 84, h = 84, radius = 18, fill = "#f8f8f8" })
-			c:path({
-				d = "M 8 34 L 8 26 A 18 18 0 0 1 26 8 L 74 8 A 18 18 0 0 1 92 26 L 92 34 Z",
-				fill = "#ff3b30",
-			})
-			c:text({ month, x = 50, y = 21, size = 14, bold = true, align = "center", color = "#ffffff" })
-			c:text({
-				d,
-				x = 50,
-				y = #left > 0 and 59 or 62,
-				size = 38,
-				bold = true,
-				align = "center",
-				color = "#1c1c1e",
-			})
-			local x = 50 - (#left - 1) * 5
-			for i, color in ipairs(left) do
-				c:circle({ x = x + (i - 1) * 10, y = 82, r = 3, fill = color })
+		-- A new key for each day and flick, so each plays once.
+		key = "page:" .. t .. ":" .. flicked.n,
+		frames = 60,
+		value = 0.5,
+		from = mode and 0 or nil,
+		hover = 1,
+		transition = 800,
+		easing = "linear",
+		draw = function(c, x)
+			x = x or 0.5
+			sheet(c, t, dots, 1, 1, true)
+			if x < 0.5 and mode == "turn" then
+				tear(c, from_day, whole, x * 2)
+			elseif x < 0.5 and mode == "flick" then
+				curl(c, flick(x * 2))
+			elseif x > 0.5 then
+				curl(c, CURL * smooth((x - 0.5) * 2), next_d)
 			end
 		end,
 	})
 end
+
+-- Icon and label -----------------------------------------------------------------
 
 -- Today's timed events on now or still to come, at most `n`.
 local function upcoming(n)
@@ -1897,7 +2111,7 @@ local function wide(tile)
 		width = side,
 		min_width = side,
 		height = "100%",
-		face and page(t) or ui.app_icon({}),
+		face and page_icon(t) or ui.app_icon({}),
 	})
 	local list = upcoming(roomy and 2 or 1)
 	local lines = {
@@ -1959,7 +2173,7 @@ function P.icon(tile)
 	if not face then
 		return nil
 	end
-	return page(today())
+	return page_icon(today())
 end
 
 function P.label()
@@ -1973,6 +2187,297 @@ function P.label()
 		text = text .. " · " .. (o.s <= now and "Now: " or (ftime(o.s) .. " ")) .. o.ev.title
 	end
 	return text
+end
+
+-- Reminders ----------------------------------------------------------------------
+
+-- An event's alarms (VALARM) show as banners that stay until dismissed or
+-- snoozed, or the event is over. Each fires once; one missed while the
+-- dock wasn't running still fires if its event hasn't begun.
+
+local ALARM_NOTIFY = "org.gnome.Evolution-alarm-notify"
+-- How many days ahead alarms are looked for, and how late (s) one may
+-- still fire once its event has begun.
+local LOOKAHEAD, GRACE = 8, 300
+-- The most reminders kept at once.
+local MAX_REMINDERS = 16
+local MEETINGS = {
+	"meet%.google%.com",
+	"zoom%.us",
+	"teams%.microsoft%.com",
+	"teams%.live%.com",
+	"webex%.com",
+	"meet%.jit%.si",
+	"whereby%.com",
+}
+
+local alarm_daemon -- evolution-alarm-notify runs; nil until known
+local reminders = {} -- by banner key: { o = occurrence, snoozed = until when }
+local fired = {} -- the alarms that fired, by key: when their event ends
+local scan_timer, rescan_timer
+
+local function reminding()
+	if remind == "auto" then
+		return alarm_daemon == false
+	end
+	return remind
+end
+
+-- When occurrence `o` begins and ends; one of a moment stays a while.
+local function bounds(o)
+	if o.ev.allday then
+		return midnight(o.s), midnight(o.e)
+	end
+	return o.s, o.e > o.s and o.e or o.s + 900
+end
+
+local function alarm_time(o, a)
+	if a.at then
+		return a.at
+	end
+	local ev = o.ev
+	local base = a.from_end and o.e or o.s
+	return (ev.allday and midnight(base) or base) + a.offset
+end
+
+-- Alarm `i` of occurrence `o`'s banner key.
+local function reminder_key(o, i)
+	local ev = o.ev
+	return table.concat({ "r", ev.source.uid, ev.uid or "", ev.rid or "", o.s, i }, ":")
+end
+
+-- Light the dock for the reminder of `o`; without one, stop if no
+-- reminder shows.
+local function attend(o)
+	if not o then
+		for _, r in pairs(reminders) do
+			if not r.snoozed then
+				return
+			end
+		end
+		dock.attention.clear("reminder")
+		return
+	end
+	if attention_style == "none" then
+		return
+	end
+	local style = attention_style
+	if style == "flick" then
+		flicked = { n = flicked.n + 1, at = os.time() }
+		-- The flick is the page's: the dock only glows while hidden. Without
+		-- the page, the item hops.
+		style = face and "glow" or "bounce"
+	end
+	dock.attention({ key = "reminder", style = style, color = o.ev.source.color, pulses = 1 })
+	dock.redraw()
+end
+
+local function drop_reminder(key)
+	if reminders[key] then
+		reminders[key] = nil
+		dock.banner.close(key)
+	end
+end
+
+-- Shows the alarms that are due, closes the reminders of events that are
+-- over or gone, and wakes again for the next.
+local function scan()
+	if scan_timer then
+		scan_timer:cancel()
+		scan_timer = nil
+	end
+	local now, t = os.time(), today()
+	local on, next_at, latest = reminding(), nil, nil
+	local function soon(at)
+		next_at = math.min(next_at or at, at)
+	end
+	local count = 0
+	for _ in pairs(reminders) do
+		count = count + 1
+	end
+	local seen, done = {}, {}
+	for _, list in pairs(query(t - 1, t + LOOKAHEAD)) do
+		for _, o in ipairs(list) do
+			-- A multi-day occurrence is on each of its days.
+			if o.ev.alarms and not done[o] then
+				done[o] = true
+				local start, stop = bounds(o)
+				for i, a in ipairs(o.ev.alarms) do
+					local key = reminder_key(o, i)
+					seen[key] = true
+					if reminders[key] then
+						reminders[key].o = o -- the events may have been rebuilt
+					end
+					local at = alarm_time(o, a)
+					if on and stop > now and not fired[key] and not (a.ack and a.ack >= at) then
+						if at > now then
+							soon(at)
+						elseif (now < start or now - at <= GRACE) and count < MAX_REMINDERS then
+							fired[key] = stop
+							reminders[key] = { o = o }
+							count = count + 1
+							dock.banner.show({ key = key, timeout = 0 })
+							if not latest or at > latest.at then
+								latest = { o = o, at = at }
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	for key, r in pairs(reminders) do
+		local _, stop = bounds(r.o)
+		if not seen[key] or stop <= now then
+			drop_reminder(key)
+		elseif r.snoozed and r.snoozed <= now then
+			r.snoozed = nil
+			dock.banner.show({ key = key, timeout = 0 })
+			latest = latest or { o = r.o }
+			soon(stop)
+		else
+			soon(r.snoozed or stop)
+		end
+	end
+	for key, stop in pairs(fired) do
+		if stop <= now then
+			fired[key] = nil
+		end
+	end
+	attend(latest and latest.o)
+	if next_at then
+		local ms = math.floor(math.min(6 * 3600, math.max(1, next_at - now)) * 1000) + 200
+		scan_timer = dock.timer(ms, scan)
+	end
+end
+
+rescan = function()
+	if not rescan_timer then
+		rescan_timer = dock.timer(500, function()
+			rescan_timer = nil
+			scan()
+		end)
+	end
+end
+
+-- How soon occurrence `o` is, as its reminder says.
+local function how_soon(o, now)
+	local ev, t = o.ev, today()
+	local d = ev.allday and o.s or day_of(o.s)
+	local lead
+	if not ev.allday and o.s <= now then
+		lead = "Now"
+	elseif not ev.allday and o.s - now < 3600 then
+		lead = string.format("In %d min", math.max(1, math.ceil((o.s - now) / 60)))
+	elseif d <= t then
+		lead = "Today"
+	elseif d == t + 1 then
+		lead = "Tomorrow"
+	else
+		lead = fdate("%A %e %B", day_start(d))
+	end
+	return lead .. " · " .. when_on(o, math.max(d, t))
+end
+
+local function is_meeting(link)
+	for _, p in ipairs(MEETINGS) do
+		if link:match("^https?://[^/]*" .. p) then
+			return true
+		end
+	end
+	return false
+end
+
+local function reminder_card(key, o)
+	local ev = o.ev
+	local link = link_of(ev)
+	-- Acted on: it has been seen.
+	local function done()
+		drop_reminder(key)
+		attend(nil)
+	end
+	local buttons = {
+		gap = 6,
+		width = "100%",
+		ui.button({
+			key = "snooze",
+			icon = "alarm-symbolic",
+			label = string.format("Snooze %d min", snooze),
+			grow = 1,
+			on_click = function()
+				local r = reminders[key]
+				if r then
+					r.snoozed = os.time() + snooze * 60
+					dock.banner.close(key)
+					attend(nil)
+					scan()
+				end
+			end,
+		}),
+	}
+	if calendar_argv then
+		buttons[#buttons + 1] = ui.button({
+			key = "calendar",
+			icon = "x-office-calendar-symbolic",
+			tooltip = "Show in Calendar",
+			on_click = function()
+				run_for("calendar", calendar_argv, o)
+				done()
+			end,
+		})
+	end
+	if open_argv or link then
+		buttons[#buttons + 1] = ui.button({
+			key = "open",
+			label = link and is_meeting(link) and "Join" or "Open",
+			icon = "send-to-symbolic",
+			variant = "filled",
+			tooltip = link,
+			grow = 1,
+			on_click = function()
+				open_event(o)
+				done()
+			end,
+		})
+	end
+	return ui.col({
+		gap = 8,
+		width = "100%",
+		ui.row({
+			gap = 6,
+			width = "100%",
+			ui.icon({ "x-office-calendar-symbolic", size = 16, color = theme.muted }),
+			ui.text({ ev.source.name, style = "caption", max_lines = 1, grow = 1 }),
+		}),
+		ui.row({
+			gap = 8,
+			align = "stretch",
+			width = "100%",
+			ui.box({ width = 3, radius = 2, background = ev.source.color }),
+			ui.col({
+				gap = 2,
+				grow = 1,
+				min_width = 0,
+				ui.text({ ev.title, weight = "bold", max_lines = 2 }),
+				ui.text({ how_soon(o, os.time()), style = "caption", color = theme.muted, max_lines = 1 }),
+				ev.location and ui.text({ ev.location, style = "caption", color = theme.muted, max_lines = 2 }) or nil,
+			}),
+		}),
+		ui.row(buttons),
+	})
+end
+
+function P.banner(key)
+	local r = reminders[key]
+	if r and not r.snoozed then
+		return reminder_card(key, r.o)
+	end
+end
+
+-- Dismissed, or pushed out by too many banners: it has been seen.
+function P.on_banner_closed(key)
+	reminders[key] = nil
+	attend(nil)
 end
 
 -- What the label and icon depend on besides the events: the day, the next
@@ -1990,10 +2495,11 @@ local function current_signature()
 end
 
 local function tick()
+	scan()
 	local sig = current_signature()
-	-- Redraw when something shown changed, and every minute while the popup
-	-- is open so past events fade.
-	if sig ~= signature or is_open then
+	-- Redraw when something shown changed, every minute while the popup is
+	-- open so past events fade, and while reminders say how soon.
+	if sig ~= signature or is_open or next(reminders) then
 		signature = sig
 		dock.redraw()
 	end
@@ -2047,6 +2553,16 @@ function P.setup(opts)
 	if type(opts.popup) == "boolean" then
 		show_popup = opts.popup
 	end
+	if opts.reminders == true or opts.reminders == false or opts.reminders == "auto" then
+		remind = opts.reminders
+	end
+	if type(opts.snooze) == "number" then
+		snooze = math.max(1, math.min(240, math.floor(opts.snooze)))
+	end
+	local styles = { flick = true, bounce = true, pulse = true, badge = true, none = true }
+	if styles[opts.attention] then
+		attention_style = opts.attention
+	end
 	if opts.open ~= nil then
 		open_argv = argv_option(opts.open)
 	end
@@ -2071,6 +2587,22 @@ function P.setup(opts)
 	end
 
 	connect()
+	if remind == "auto" then
+		-- evolution-alarm-notify shows the reminders already when it runs.
+		bus:watch_names(ALARM_NOTIFY, function(name, owner)
+			if name == ALARM_NOTIFY then
+				alarm_daemon = owner ~= nil
+				rescan()
+			end
+		end)
+		local DBUS = "org.freedesktop.DBus"
+		call(DBUS, "/org/freedesktop/DBus", DBUS, "NameHasOwner", "s", { ALARM_NOTIFY }, function(ret)
+			if alarm_daemon == nil then
+				alarm_daemon = ret ~= nil and ret[1] == true
+			end
+			rescan()
+		end)
+	end
 	dock.every(30 * 1000, tick)
 end
 

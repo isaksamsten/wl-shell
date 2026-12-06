@@ -33,8 +33,8 @@ use resvg::tiny_skia::{
 use super::canvas::{self, pixmap_of};
 use super::layout::{self, Bounds, Laid, Rect};
 use super::tree::{
-    BoxVariant, ButtonVariant, Color, Fit, Kind, Live, Node, TextAlign, TextStyle, Theme,
-    ThemeColor,
+    BoxVariant, ButtonVariant, Color, Fit, IconShadow, Kind, Live, Node, TextAlign, TextStyle,
+    Theme, ThemeColor,
 };
 use super::{markup, time};
 use crate::image::Image;
@@ -99,10 +99,13 @@ pub struct Request {
     pub radius: f32,
     /// Live and animated nodes (outside scroll areas) are left out of
     /// the image and listed in `Rendered::live`, so the host can paint
-    /// them on their own as they move (`Request::part`).
+    /// them on their own as they move (`Request::part`). So are the still
+    /// leaves painted after one and over it: the host layers the parts in
+    /// their order over the image, so a stack keeps its order.
     pub apart: bool,
-    /// With `apart`: only animated canvases are left out (a dock tile,
-    /// whose canvases play as frame sheets; the rest is painted still).
+    /// With `apart`: only animated canvases (and leaves over them) are
+    /// left out (a dock tile, whose canvases play as frame sheets; the
+    /// rest is painted still).
     pub sheets_only: bool,
 }
 
@@ -678,6 +681,65 @@ fn blurred(src: &Pixmap, w: u32, h: u32, sigma: f32) -> Option<Pixmap> {
     Some(out)
 }
 
+/// `sh` under `src` as `draw_pixmap` would draw it into `r`: its shape's
+/// alpha, blurred, moved and filled with the shadow's color. `s` is the
+/// scale; the shadow is in logical pixels.
+#[allow(clippy::too_many_arguments)]
+fn draw_shadow(
+    pm: &mut Pixmap,
+    src: &Pixmap,
+    r: (f32, f32, f32, f32),
+    fit: Fit,
+    radius: f32,
+    opacity: f32,
+    sh: &IconShadow,
+    s: f32,
+) {
+    if sh.color & 0xff == 0 || r.2 <= 0.0 || r.3 <= 0.0 {
+        return;
+    }
+    let pad = (sh.pad() as f32 * s).ceil();
+    let (w, h) = (
+        (r.2 + 2.0 * pad).ceil() as u32,
+        (r.3 + 2.0 * pad).ceil() as u32,
+    );
+    let Some(mut shape) = Pixmap::new(w, h) else {
+        return;
+    };
+    draw_pixmap(&mut shape, src, (pad, pad, r.2, r.3), fit, radius, 1.0);
+    let (wu, hu) = (w as usize, h as usize);
+    let mut alpha: Vec<f32> = (shape.data().as_chunks::<4>().0.iter())
+        .map(|px| px[3] as f32 / 255.0)
+        .collect();
+    for r in crate::shadow::box_radii(sh.softness as f64 / 2.0 * s as f64) {
+        crate::shadow::box_blur(&mut alpha, wu, hu, r, true);
+        crate::shadow::box_blur(&mut alpha, wu, hu, r, false);
+    }
+    let [cr, cg, cb, ca] = sh.color.to_be_bytes().map(|c| c as f32 / 255.0);
+    let color = [cr * ca, cg * ca, cb * ca, ca];
+    for (px, a) in shape
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(alpha)
+    {
+        for k in 0..4 {
+            px[k] = (color[k] * a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let paint = PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    let at = Transform::from_translate(
+        r.0 - pad + sh.offset.0 as f32 * s,
+        r.1 - pad + sh.offset.1 as f32 * s,
+    );
+    pm.draw_pixmap(0, 0, shape.as_ref(), &paint, at, None);
+}
+
 // -- the painter -----------------------------------------------------------
 
 struct Painter<'a> {
@@ -826,7 +888,11 @@ impl Painter<'_> {
             true => matches!(n.kind, Kind::Canvas { anim: Some(_), .. }),
             false => n.kind.moves() || matches!(n.kind, Kind::Time { .. } if n.children.is_empty()),
         };
-        if self.apart && self.scrolled == 0 && moves {
+        // A still leaf over one left out goes on a layer of its own too,
+        // above it: painted into the image, it would end up under it.
+        let over =
+            n.children.is_empty() && (self.live.iter()).any(|p| intersect(p.rect, rect).is_some());
+        if self.apart && self.scrolled == 0 && (moves || over) {
             self.live.push(LivePart {
                 index: i,
                 rect,
@@ -946,7 +1012,12 @@ impl Painter<'_> {
                     fade(theme.get(ThemeColor::Muted), alpha),
                 );
             }
-            Kind::Icon { name, color, .. } => {
+            Kind::Icon {
+                name,
+                color,
+                shadow,
+                ..
+            } => {
                 let px = r.2.max(r.3).round().max(1.0) as u32;
                 let tint = match color {
                     Some(c) => Some(self.rgba(*c)),
@@ -955,15 +1026,21 @@ impl Painter<'_> {
                 if let Some(img) = self.res.icon(name, px)
                     && let Some(src) = pixmap_of(&img, tint)
                 {
+                    if let Some(sh) = shadow {
+                        draw_shadow(pm, &src, r, Fit::Contain, 0.0, alpha, sh, s);
+                    }
                     draw_pixmap(pm, &src, r, Fit::Contain, 0.0, alpha);
                 }
             }
-            Kind::AppIcon { app, .. } => {
+            Kind::AppIcon { app, shadow, .. } => {
                 let px = r.2.min(r.3).round().max(1.0) as u32;
                 let app = app.as_deref().or(self.app);
                 if let Some(img) = app.and_then(|a| self.res.app_icon(a, px))
                     && let Some(src) = pixmap_of(&img, None)
                 {
+                    if let Some(sh) = shadow {
+                        draw_shadow(pm, &src, r, Fit::Contain, 0.0, alpha, sh, s);
+                    }
                     draw_pixmap(pm, &src, r, Fit::Contain, 0.0, alpha);
                 }
             }
@@ -974,6 +1051,7 @@ impl Painter<'_> {
                 radius,
                 blur,
                 opacity,
+                shadow,
             } => {
                 let mut tint = None;
                 let img = pixels.clone().or_else(|| {
@@ -993,10 +1071,18 @@ impl Painter<'_> {
                     Some(src) if *blur > 0.0 => {
                         let (w, h) = (r.2.ceil() as u32, r.3.ceil() as u32);
                         if let Some(b) = blurred(&src, w.max(1), h.max(1), blur * s / 2.0) {
+                            if let Some(sh) = shadow {
+                                draw_shadow(pm, &b, r, Fit::Fill, radius * s, a, sh, s);
+                            }
                             draw_pixmap(pm, &b, r, Fit::Fill, radius * s, a);
                         }
                     }
-                    Some(src) => draw_pixmap(pm, &src, r, *fit, radius * s, a),
+                    Some(src) => {
+                        if let Some(sh) = shadow {
+                            draw_shadow(pm, &src, r, *fit, radius * s, a, sh, s);
+                        }
+                        draw_pixmap(pm, &src, r, *fit, radius * s, a)
+                    }
                     None => {}
                 }
             }

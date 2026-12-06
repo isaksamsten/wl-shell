@@ -6,6 +6,7 @@ use super::canvas::Cmd;
 use std::sync::Arc;
 
 use crate::image::Image;
+pub use crate::shadow::IconShadow;
 
 /// A color a theme names, so a plugin looks native in light and dark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -564,11 +565,14 @@ pub enum Kind {
         size: Option<f32>,
         /// Recolors it (symbolic icons are, with the text's color).
         color: Option<Color>,
+        /// Drawn under its shape, so it reads on any background.
+        shadow: Option<IconShadow>,
     },
     /// An app's icon, as the dock draws it; None: the widget's app.
     AppIcon {
         app: Option<String>,
         size: Option<f32>,
+        shadow: Option<IconShadow>,
     },
     Image {
         /// A file path, a file or HTTP(S) URL, or an icon name.
@@ -579,6 +583,7 @@ pub enum Kind {
         /// Gaussian blur radius, logical pixels.
         blur: f32,
         opacity: f32,
+        shadow: Option<IconShadow>,
     },
     /// Vector drawing in viewbox units, scaled to the node's box.
     /// `commands` is what shows when it doesn't move: an animated one's
