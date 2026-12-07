@@ -1168,8 +1168,9 @@ clicks belong to the app, so its popup opens on hover anyway.
 No label shows while a popup is open. The popup is shown in a speech bubble
 pointing at the item, like the menu. When the pointer moves from one open
 popup to another widget, the next popup opens at once. The dock handles
-hover and pressed looks, slider drags and scrolling itself. It calls the
-plugin's handlers as described in [Interaction](#interaction).
+hover and pressed looks, slider drags, scrolling and typing itself. It
+calls the plugin's handlers as described in [Interaction](#interaction). A
+popup with an input can take the keyboard, see [Text input](#text-input).
 
 ### Launcher actions
 
@@ -1400,6 +1401,7 @@ color`. A tree may have at most 5000 nodes and be at most 64 levels deep.
 | `ui.slider{}`          | `value`, `min` (0), `max` (1), `enabled`, `live`, `on_change`, `on_commit`                                                                                                                                                                        |
 | `ui.toggle{}`          | `value` (boolean), `enabled`, `on_change`                                                                                                                                                                                                         |
 | `ui.progress{}`        | `value`, `max` (1), `live`                                                                                                                                                                                                                        |
+| `ui.input{}`           | A one-line text field. `value`, `placeholder`, `secret` (bullets, never copied), `enabled`, `autofocus`, `on_change`, `on_submit`. See [Text input](#text-input)                                                                                   |
 
 Values for the layout props:
 
@@ -1474,6 +1476,8 @@ Interactive nodes respond in popups, banners and areas.
 | `slider` | `on_change(value)` | While dragging, at most 30 times a second |
 | `slider` | `on_commit(value)` | On release                                |
 | `toggle` | `on_change(on)`    | When flipped                              |
+| `input`  | `on_change(text)`  | As it is typed, at most 30 times a second |
+| `input`  | `on_submit(text)`  | On Enter                                  |
 
 Any node can have an `on_click`, which makes it clickable.
 
@@ -1523,6 +1527,43 @@ ui.slider{ key = 'seek', value = p.position, max = p.length,
   live = p.playing and { rate = p.rate, at = p.at } or nil,
   on_commit = function(v) p:set_position(v) end }
 ```
+
+#### Text input
+
+`ui.input{}` is a one-line text field. The dock does the editing, so typing
+never waits for the plugin: a click puts the caret (a double click selects a
+word, a drag selects), and the usual keys work: the arrows (by words with
+Ctrl, selecting with Shift), Home, End, Backspace and Delete (a word with
+Ctrl), Ctrl+A, Ctrl+U, and Ctrl+C, Ctrl+X and Ctrl+V with the clipboard.
+`on_change(text)` hears the text as it changes, at most 30 times a second
+(the last change always arrives), and `on_submit(text)` hears Enter. An
+input without `on_submit` leaves Enter to the buttons' shortcuts.
+
+```lua
+local draft = ''
+ui.input{ key = 'todo', value = draft, placeholder = 'Add a task…',
+  on_change = function(s) draft = s end,
+  on_submit = function(s) add(s); draft = ''; dock.redraw() end }
+```
+
+`value` replaces what was typed only when it differs from the value the
+plugin gave last, and isn't what `on_change` was just told. So a redraw
+from a timer never clobbers the text, keeping the draft in `on_change` (as
+above) is safe, and setting it to `''` after a submit clears the input.
+
+Inputs take keys where the dock has the keyboard:
+
+- In a widget's popup. A popup that opens on click (`popup_on = 'click'`)
+  grabs the keyboard when its tree has an input. A hover popup takes it
+  with the first click into an input: it opens again in place, grabbing,
+  with the caret where the click was. Either way, it then stays open when
+  the pointer leaves it, and closes on a click elsewhere or Escape.
+- In a panel area, and in a prompt once it has the keyboard (a click on
+  it, or `wl-dock area --focus`).
+
+With `autofocus = true`, an input takes the caret when its popup or area
+gets the keyboard and no input has it. `secret = true` shows bullets and
+never puts the text on the clipboard. Banners don't take keys.
 
 ### Canvas
 

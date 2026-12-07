@@ -19,10 +19,12 @@ pub mod paint;
 mod time;
 pub mod tree;
 
-pub use anim::{render_sheet, Player, Sheet};
+pub use anim::{Player, Sheet, render_sheet};
 pub use canvas::{Cap, Cmd, ImageSource, Ink, Seg};
 pub use layout::{Bounds, Laid, Rect};
-pub use paint::{render, Hit, LivePart, NoResources, Rendered, Request, Resources, State};
+pub use paint::{
+    Caret, FieldInfo, Hit, LivePart, NoResources, Rendered, Request, Resources, State, render,
+};
 pub use time::unix_now;
 pub use tree::{
     Align, Border, BoxVariant, ButtonVariant, Color, Drive, Easing, Edges, Fit, Frames, Handlers,

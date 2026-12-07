@@ -25,7 +25,8 @@
 //! `focus` (`wl-dock area --focus`), and only its own rect takes clicks.
 //! A prompt's buttons are disarmed for `arm` after it settles: painted
 //! disabled, taking no clicks, so a click meant for something else
-//! doesn't land on Allow.
+//! doesn't land on Allow. Its inputs take keys while it has the keyboard
+//! (`set_keyboard`, `key`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
-use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -57,7 +58,7 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 use crate::app::WlDock;
 use crate::areas::AreaId;
 use crate::config::Position;
-use crate::treeview::{TreeStyle, TreeView};
+use crate::treeview::{TreeKey, TreeStyle, TreeView};
 use crate::view::{DockPlace, Handover};
 
 type Qh = QueueHandle<Shell<WlDock>>;
@@ -513,7 +514,8 @@ impl AreaView {
         arm.into_iter().chain(tree).min()
     }
 
-    pub fn tick(&mut self) {
+    /// The timer; returns what the tree tells the plugin.
+    pub fn tick(&mut self) -> Vec<(String, PopupEvent)> {
         self.arm_timer = false;
         if !self.armed && self.armed_at.is_some_and(|at| at <= Instant::now()) {
             self.armed = true;
@@ -521,6 +523,33 @@ impl AreaView {
         }
         self.tree.tick();
         self.render();
+        self.tree.take_events()
+    }
+
+    /// What keys told the plugin since the last call.
+    pub fn take_events(&mut self) -> Vec<(String, PopupEvent)> {
+        self.tree.take_events()
+    }
+
+    /// Its surface got or lost the keyboard.
+    pub fn set_keyboard(&mut self, keyboard: bool) {
+        self.tree.set_keyboard(keyboard && !self.closing);
+    }
+
+    /// A key, while it has the keyboard: its focused input's, if it takes
+    /// it.
+    pub fn key(&mut self, event: &KeyEvent, mods: Modifiers) -> TreeKey {
+        if self.closing || self.target.is_none() {
+            return TreeKey::Ignored;
+        }
+        self.tree.key(event, mods)
+    }
+
+    /// The clipboard's text, for its focused input.
+    pub fn paste(&mut self, text: &str) {
+        if !self.closing {
+            self.tree.paste(text);
+        }
     }
 
     // -- input ---------------------------------------------------------------

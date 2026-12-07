@@ -1263,3 +1263,82 @@ fn values_from_the_host() {
     assert!(accent(&half, 30) && !accent(&half, 60));
     assert_eq!(alpha_at(&half, 60), alpha_at(&start, 80));
 }
+
+fn input(key: &str, value: &str, placeholder: Option<&str>, secret: bool, enabled: bool) -> Node {
+    with(
+        Node::new(Kind::Input {
+            value: value.into(),
+            placeholder: placeholder.map(Into::into),
+            secret,
+            enabled,
+            autofocus: false,
+        }),
+        |n| n.key = Some(key.into()),
+    )
+}
+
+#[test]
+fn inputs() {
+    let tree = || {
+        col(
+            8.0,
+            vec![
+                input("empty", "", Some("Add a task…"), false, true),
+                input("text", "Buy stamps", None, false, true),
+                input("secret", "hunter2", None, true, true),
+                input("off", "Disabled", None, false, false),
+            ],
+        )
+    };
+    both("inputs", tree());
+    let r = popup(tree(), 1);
+    // A line of body text and a button's padding tall, at least as wide
+    // as the default.
+    let h = ui::layout::input_height(&Theme::default());
+    let hits: Vec<_> = r.hits.iter().filter(|h| h.kind == "input").collect();
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|i| i.rect.h == h && i.rect.w >= 160.0));
+    assert!(hits.iter().all(|i| i.press));
+    assert!(!hits[3].enabled);
+    // Where carets go, in the text's bytes (a secret's bullets too).
+    let field = |k: &str| r.fields.iter().find(|f| f.key == k).unwrap();
+    let ends = |k: &str| field(k).edges.last().unwrap().0;
+    assert_eq!(ends("text"), "Buy stamps".len());
+    assert_eq!(ends("secret"), "hunter2".len());
+    assert_eq!(field("empty").edges, [(0, 0.0)]);
+    let text = field("text");
+    let pad = ui::layout::input_padding(&Theme::default()).0;
+    assert_eq!(text.index_at(0.0, pad), 0);
+    assert_eq!(text.index_at(400.0, pad), "Buy stamps".len());
+
+    // The focused input is left out, and scrolls to show the caret.
+    let long = "a long line that does not fit in the field at all";
+    let one = sized(input("q", long, None, false, true), 120.0, h);
+    let req = Request {
+        apart: true,
+        state: State {
+            inputs: vec![("q".into(), format!("{long}!"))],
+            focus: Some(ui::Caret {
+                key: "q".into(),
+                caret: long.len() + 1,
+                anchor: 2,
+                scroll: 0.0,
+                shown: true,
+            }),
+            ..State::default()
+        },
+        ..Request::new(Arc::new(one), ui::Bounds::Exact(120.0, h), 2, theme())
+    };
+    let mut t = Text::new();
+    let base = ui::render(&req, &mut t, &mut Fake);
+    assert_eq!(base.live.len(), 1);
+    assert!(base.fields.is_empty());
+    let part = ui::render(&req.part(&base.live[0]), &mut t, &mut Fake);
+    let f = &part.fields[0];
+    // The host's text, not the value; scrolled so its end shows.
+    assert_eq!(f.edges.last().unwrap().0, long.len() + 1);
+    assert!(f.scroll > 100.0, "{}", f.scroll);
+    assert!(part.image.data.iter().any(|&b| b != 0));
+    // Its accent border, selection and caret.
+    golden("input_focused@2", &part.image);
+}

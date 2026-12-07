@@ -225,6 +225,10 @@ pub enum PopupEvent {
     Commit(f64),
     Link(std::sync::Arc<str>),
     Swipe(Swipe),
+    /// An input's text changed (its `on_change`).
+    Text(std::sync::Arc<str>),
+    /// Enter on an input (its `on_submit`), with its text.
+    Submit(std::sync::Arc<str>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

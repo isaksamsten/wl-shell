@@ -2262,6 +2262,35 @@ mod tests {
                 ..
             })
         ));
+        // Its input: typing tells `on_change` (no redraw), Enter
+        // `on_submit`, which clears it and counts the note.
+        let note = |t: &Node| {
+            (t.walk().into_iter())
+                .find(|n| n.key.as_deref() == Some("note"))
+                .cloned()
+                .expect("an input")
+        };
+        let input = note(&stepped);
+        assert!(input.handlers.change && input.handlers.submit);
+        assert!(matches!(&input.kind, Kind::Input { value, .. } if value.is_empty()));
+        let tell = |w: &mut Widgets, event: PopupEvent| {
+            let kind = RequestKind::Interaction {
+                key: "note".into(),
+                event,
+            };
+            w.notify("demo", kind);
+        };
+        tell(&mut w, PopupEvent::Text("Buy st".into()));
+        tell(&mut w, PopupEvent::Submit("Buy stamps".into()));
+        let added = loop {
+            let tree = popup(&mut w);
+            let counted = (tree.walk().into_iter())
+                .any(|n| matches!(&n.kind, Kind::Text { text, .. } if text == "1 note"));
+            if counted {
+                break tree;
+            }
+        };
+        assert!(matches!(&note(&added).kind, Kind::Input { value, .. } if value.is_empty()));
     }
 
     /// The bundled clock, through the runtime and back into the labels.

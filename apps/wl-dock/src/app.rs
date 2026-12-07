@@ -140,6 +140,16 @@
 //! on click, else calls its `on_click`, else opens or closes its popup.
 //! While a popup is open, no label shows.
 //!
+//! Plugins' inputs (`ui.input`) are edited by the tree views. A popup
+//! opened by a click whose tree has an input grabs with that click; a
+//! hover popup is promoted (opened again grabbing) by a press into an
+//! input. A grabbing popup has the keyboard and stays open as the
+//! pointer leaves; Escape or a click elsewhere closes it. Keys go to the
+//! focused input of the popup or area that has the keyboard, then to its
+//! buttons' shortcuts; what the inputs tell their plugins (on keys, on
+//! the throttle's timer) is sent after each (`widget_events`,
+//! `area_events`).
+//!
 //! Plugins' banners (bannerview.rs) show on a surface per output that
 //! shows them (`[banners] output`): the focused one's (a surface the
 //! compositor places), every dock's, or the matching ones'. Their
@@ -219,6 +229,7 @@ use crate::search::Search;
 use crate::sources::SourceKey;
 use crate::strip::{self, Key};
 use crate::trash;
+use crate::treeview::{self, TreeKey};
 use crate::view::{DockView, MenuEvent, Offer, Style};
 use crate::websuggest;
 use crate::widgets::{self, Asker, Effect, ItemRun, Widgets};
@@ -803,6 +814,9 @@ pub struct WlDock {
     /// The item whose widget's popup was open when the button went down
     /// on the dock: clicking it closes the popup for good.
     widget_was_open: Option<String>,
+    /// The item whose widget's popup a click opens, and the press's
+    /// serial: the popup grabs with it if its tree has an input.
+    widget_click: Option<(String, u32)>,
     /// The hovered item whose widget had no popup to show (`popup()`
     /// was nil): it shows its label, and isn't asked again until the
     /// pointer moves to another item.
@@ -914,6 +928,7 @@ impl WlDock {
             widget_target: None,
             widget_epoch: 0,
             widget_was_open: None,
+            widget_click: None,
             widget_declined: None,
             widget_pins: Vec::new(),
             widget_grace: 0,
@@ -1173,9 +1188,30 @@ impl WlDock {
             && key == app
         {
             if let Some(tree) = tree
-                && let Some(dock) = self.dock_mut(&output)
+                && self.dock_mut(&output).is_some()
             {
-                dock.paint_widget(&app, tree)
+                // Opened by a click, a popup with an input grabs; then
+                // it is the only grabbing popup.
+                let opening = !(self.docks.iter())
+                    .any(|d| d.output == output && d.widget_item() == Some(app.as_str()));
+                let serial = (self.widget_click.as_ref())
+                    .filter(|(k, _)| *k == app)
+                    .map(|(_, serial)| *serial);
+                let grab = match (serial, core.input.seat()) {
+                    (Some(serial), Some(seat)) if opening && treeview::takes_text(&tree) => {
+                        Some((seat.clone(), serial))
+                    }
+                    _ => None,
+                };
+                if grab.is_some() {
+                    for dock in &mut self.docks {
+                        dock.drop_strip(core);
+                        dock.drop_menu(core);
+                    }
+                }
+                if let Some(dock) = self.dock_mut(&output) {
+                    dock.paint_widget(&app, tree, grab);
+                }
             } else {
                 // Nothing to show: the label shows instead, and hovering
                 // on doesn't ask again.
@@ -1193,16 +1229,7 @@ impl WlDock {
             self.rebuild(core, None);
         }
         if let Some(text) = clipboard {
-            let data = ([
-                "text/plain;charset=utf-8",
-                "text/plain",
-                "UTF8_STRING",
-                "STRING",
-            ])
-            .map(|mime| (mime.to_string(), text.clone().into_bytes()));
-            if let Err(e) = core.set_selection(data.into()) {
-                warn!("a widget's copy: {e}");
-            }
+            Self::set_clipboard(core, &text);
         }
         if let Some((app, title)) = raise {
             self.raise(core, &app, title.as_deref());
@@ -1518,6 +1545,92 @@ impl WlDock {
             }
             _ => area.close(None),
         }
+        self.area_events();
+    }
+
+    /// Tell the area's plugin what its inputs heard from keys and the
+    /// timer.
+    fn area_events(&mut self) {
+        let Some(area) = &mut self.area else { return };
+        let (instance, key) = area.id.clone();
+        for (node, ev) in area.take_events() {
+            let view = View::Area(key.clone());
+            self.widgets.view_event(&instance, view, node, ev, None);
+        }
+    }
+
+    /// Tell the widget popups' plugins what their inputs heard from keys
+    /// and the timer.
+    fn widget_events(&mut self) {
+        for dock in &mut self.docks {
+            for (app, key, ev) in dock.widget_events() {
+                self.widgets.popup_event(&app, key, ev, None);
+            }
+        }
+    }
+
+    /// Put `text` on the clipboard.
+    fn set_clipboard(core: &mut Core<Self>, text: &str) {
+        let data = ([
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+        ])
+        .map(|mime| (mime.to_string(), text.as_bytes().to_vec()));
+        if let Err(e) = core.set_selection(data.into()) {
+            warn!("copying: {e}");
+        }
+    }
+
+    /// Read the clipboard's text into the focused input of the area (if
+    /// `area` is its serial) or of the widget popup with ID `popup`,
+    /// should it still be open.
+    fn paste_input(&mut self, core: &mut Core<Self>, area: Option<u64>, popup: Option<u64>) {
+        let offered = core.selection_mime_types();
+        let Some(mime) = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+            .into_iter()
+            .find(|mime| offered.iter().any(|s| s == mime))
+        else {
+            return;
+        };
+        let read = core.read_selection(mime, move |app: &mut Self, _, bytes| {
+            let Ok(text) = String::from_utf8(bytes) else {
+                return;
+            };
+            if let Some(serial) = area
+                && let Some(a) = app.area.as_mut().filter(|a| a.serial == serial)
+            {
+                a.paste(&text);
+                app.area_events();
+            }
+            if let Some(id) = popup {
+                for dock in &mut app.docks {
+                    dock.widget_paste(id, &text);
+                }
+                app.widget_events();
+            }
+        });
+        if let Err(e) = read {
+            warn!("pasting: {e}");
+        }
+    }
+
+    /// What a key did to an input: copy, paste, or tell the plugin.
+    fn tree_key(
+        &mut self,
+        core: &mut Core<Self>,
+        out: TreeKey,
+        area: Option<u64>,
+        popup: Option<u64>,
+    ) {
+        match out {
+            TreeKey::Copy(text) => Self::set_clipboard(core, &text),
+            TreeKey::Paste => self.paste_input(core, area, popup),
+            TreeKey::Taken | TreeKey::Ignored => {}
+        }
+        self.area_events();
+        self.widget_events();
     }
 
     /// Drop the area at once; its dock gets its panel back.
@@ -4628,7 +4741,7 @@ impl WlDock {
             Click::OpenFolder => {
                 return self.list_folder(item, output, Some(pressed.serial), None);
             }
-            Click::Widget => self.click_widget(output, item),
+            Click::Widget => self.click_widget(output, item, serial),
             Click::Nothing => {}
         }
         self.release_keyboard(output);
@@ -4639,7 +4752,7 @@ impl WlDock {
     /// it), unless the plugin takes the click (`on_click("left")`, when
     /// its popup doesn't open on click). Either way, hovering it doesn't
     /// open the popup again until the pointer moves to another item.
-    fn click_widget(&mut self, output: &WlOutput, item: &Item) {
+    fn click_widget(&mut self, output: &WlOutput, item: &Item, serial: u32) {
         let key = &item.app_id;
         let was_open = self.widget_was_open.take().as_ref() == Some(key);
         self.widget_epoch = self.widget_epoch.wrapping_add(1);
@@ -4649,6 +4762,8 @@ impl WlDock {
             let kind = wl_shell_lua::RequestKind::Click("left".into());
             self.widgets.notify(key, kind);
         } else if !was_open && self.widgets.supports_popup(key) {
+            // With an input, it grabs with this click.
+            self.widget_click = Some((key.clone(), serial));
             self.widgets.select_popup(Some(key));
         }
         self.sync_label_hold();
@@ -4674,11 +4789,20 @@ impl WlDock {
     fn hide_widget(&mut self, core: &Core<Self>) {
         self.widget_epoch = self.widget_epoch.wrapping_add(1);
         self.widget_target = None;
+        self.widget_click = None;
         self.widgets.select_popup(None);
         for d in &mut self.docks {
             d.close_widget(core);
         }
+        // A change its inputs hadn't told yet.
+        self.widget_events();
         self.sync_label_hold();
+    }
+
+    /// Whether a widget's popup grabs: it stays open until a click
+    /// elsewhere or Escape.
+    fn widget_grabbing(&self) -> bool {
+        self.docks.iter().any(DockView::widget_grabbing)
     }
 
     /// Hold back the label of the item whose popup opens on hover (and
@@ -4699,7 +4823,7 @@ impl WlDock {
     /// unless it comes back to either soon (from the icon to the popup).
     fn leave_widget(&mut self, core: &Core<Self>) {
         self.widget_declined = None;
-        if self.widget_target.is_none() {
+        if self.widget_target.is_none() || self.widget_grabbing() {
             return;
         }
         let grace = self.widget_grace;
@@ -4716,6 +4840,9 @@ impl WlDock {
     /// a click stays open over items without a hover popup.
     fn hover_widget(&mut self, core: &Core<Self>, output: &WlOutput) {
         self.widget_grace = self.widget_grace.wrapping_add(1);
+        if self.widget_grabbing() {
+            return;
+        }
         let hovered = self.hovered_item(output).map(|i| i.app_id);
         if self.widget_declined != hovered {
             self.widget_declined = None;
@@ -5700,6 +5827,7 @@ impl WlDock {
                     if let Some(d) = s.dock_mut(&output) {
                         d.widget_tick(id);
                     }
+                    s.widget_events();
                     s.schedule_ticks(core);
                 });
             }
@@ -5738,7 +5866,12 @@ impl WlDock {
             let serial = area.serial;
             let _ = core.timer(due, move |s: &mut Self, core| {
                 if let Some(a) = s.area.as_mut().filter(|a| a.serial == serial) {
-                    a.tick();
+                    let events = a.tick();
+                    let (instance, key) = a.id.clone();
+                    for (node, ev) in events {
+                        let view = View::Area(key.clone());
+                        s.widgets.view_event(&instance, view, node, ev, None);
+                    }
                 }
                 s.schedule_ticks(core);
             });
@@ -5765,6 +5898,16 @@ impl Program for WlDock {
         self.rebuild(core, Some(handle));
     }
 
+    /// An area or a widget's popup with the keyboard shows its caret.
+    fn keyboard_enter(&mut self, _: &mut Core<Self>, surface: &WlSurface) {
+        if let Some(area) = (self.area.as_mut()).filter(|a| a.surface() == surface) {
+            area.set_keyboard(true);
+        }
+        for dock in &mut self.docks {
+            dock.widget_keyboard(surface, true);
+        }
+    }
+
     fn keyboard_leave(&mut self, core: &mut Core<Self>, surface: &WlSurface) {
         // Without the keyboard, the mode can't see the release.
         if self
@@ -5773,6 +5916,12 @@ impl Program for WlDock {
             .is_some_and(|k| k.view.surface() == surface)
         {
             self.cancel_keys(core);
+        }
+        if let Some(area) = (self.area.as_mut()).filter(|a| a.surface() == surface) {
+            area.set_keyboard(false);
+        }
+        for dock in &mut self.docks {
+            dock.widget_keyboard(surface, false);
         }
     }
 
@@ -6075,6 +6224,10 @@ impl Program for WlDock {
         if self.docks.iter().any(|d| d.has_widget_popup(popup)) {
             return self.hide_widget(core);
         }
+        // One a promoted popup replaced: it goes.
+        if let Some(d) = (self.docks.iter_mut()).find(|d| d.has_old_widget_popup(popup)) {
+            return d.drop_old_widget_popup();
+        }
         if let Some(dock) = self.docks.iter_mut().find(|d| d.has_popup(popup)) {
             dock.popup_done(core, popup);
         }
@@ -6097,15 +6250,26 @@ impl Program for WlDock {
         if (self.launcher.as_ref()).is_some_and(|l| !l.closing() && Some(l.surface()) == focus) {
             return self.launcher_key(core, event, repeat);
         }
-        // A focused area: Escape closes it; shortcuts never repeat or
-        // fire while the compositor still gives the keyboard to another app.
+        // A focused area: its focused input takes the keys it edits with;
+        // else Escape closes it, and shortcuts never repeat or fire while
+        // the compositor still gives the keyboard to another app.
+        let mods = core.input.modifiers;
+        if let Some(area) =
+            (self.area.as_mut()).filter(|a| !a.closing() && Some(a.surface()) == focus)
+        {
+            let serial = area.serial;
+            match area.key(event, mods) {
+                TreeKey::Ignored => {}
+                out => return self.tree_key(core, out, Some(serial), None),
+            }
+        }
         if let Some(area) = self
             .area
             .as_ref()
             .filter(|a| !a.closing() && Some(a.surface()) == focus)
         {
             if !repeat {
-                if let Some((node, ev)) = area.shortcut(event.keysym, core.input.modifiers) {
+                if let Some((node, ev)) = area.shortcut(event.keysym, mods) {
                     let (instance, key) = area.id.clone();
                     let activation = crate::activation_token::for_event(core, area.surface(), &ev);
                     self.widgets
@@ -6113,6 +6277,28 @@ impl Program for WlDock {
                 } else if Key::from_sym(event.keysym) == Some(Key::Close) {
                     self.dismiss_area(core);
                 }
+            }
+            return;
+        }
+        // A widget's popup with the keyboard (it grabbed): its inputs,
+        // then its buttons' shortcuts; Escape closes it.
+        if let Some(focus) = focus.cloned()
+            && let Some(dock) = (self.docks.iter_mut()).find(|d| d.has_widget_surface(&focus))
+        {
+            let Some((popup, out)) = dock.widget_key(event, mods) else {
+                return;
+            };
+            if out != TreeKey::Ignored {
+                return self.tree_key(core, out, None, Some(popup));
+            }
+            if repeat {
+                return;
+            }
+            if let Some((app, node, ev)) = dock.widget_shortcut(event.keysym, mods) {
+                let activation = crate::activation_token::for_event(core, &focus, &ev);
+                self.widgets.popup_event(&app, node, ev, activation);
+            } else if Key::from_sym(event.keysym) == Some(Key::Close) {
+                self.hide_widget(core);
             }
             return;
         }
@@ -6208,12 +6394,30 @@ impl Program for WlDock {
             return self.banner_pointer(core, i, event);
         }
         if let Some(d) = (self.docks.iter_mut()).find(|d| d.has_widget_surface(&event.surface)) {
-            if let Some((app, key, ev)) = d.widget_pointer(event) {
+            let on_input = d.widget_press_on_input(event);
+            let event_out = d.widget_pointer(event);
+            // A press into a field of a popup that doesn't grab opens it
+            // again grabbing, in its place: the only grabbing popup.
+            let serial = match event.kind {
+                PointerEventKind::Press { serial, .. } => Some(serial),
+                _ => None,
+            };
+            if on_input
+                && !d.widget_grabbing()
+                && let (Some(serial), Some(seat)) = (serial, core.input.seat())
+            {
+                d.promote_widget((seat.clone(), serial));
+                for dock in &mut self.docks {
+                    dock.drop_strip(core);
+                    dock.drop_menu(core);
+                }
+            }
+            if let Some((app, key, ev)) = event_out {
                 let activation = crate::activation_token::for_event(core, &event.surface, &ev);
                 self.widgets.popup_event(&app, key, ev, activation);
             }
             // On the popup, it stays; off it, it closes unless the
-            // pointer comes back (to it or the dock) soon.
+            // pointer comes back (to it or the dock) soon, or it grabs.
             self.widget_grace = self.widget_grace.wrapping_add(1);
             if matches!(event.kind, PointerEventKind::Leave { .. }) {
                 self.leave_widget(core);

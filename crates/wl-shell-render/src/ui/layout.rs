@@ -12,7 +12,9 @@
 //! - A spacer takes what is left along its parent; a divider is 1 px
 //!   across its parent.
 //! - Sliders are 20 px tall and stretch along a column (else 120 px
-//!   wide); toggles are 36 x 20; progress bars 6 px tall.
+//!   wide); toggles are 36 x 20; progress bars 6 px tall; inputs a line
+//!   of body text and a button's padding tall, stretching along a column
+//!   (at least 160 px wide; else 160 px wide).
 //! - Buttons and cards get the theme's padding, badges a small one.
 
 use taffy::prelude::*;
@@ -67,6 +69,18 @@ pub type MeasureText<'a> = dyn FnMut(&Node, Option<f32>) -> (f32, f32) + 'a;
 pub const SLIDER_HEIGHT: f32 = 20.0;
 pub const TOGGLE_SIZE: (f32, f32) = (36.0, 20.0);
 pub const PROGRESS_HEIGHT: f32 = 6.0;
+/// The narrowest an input is laid out, unless sized.
+pub const INPUT_WIDTH: f32 = 160.0;
+
+/// An input's padding, across and down.
+pub fn input_padding(theme: &Theme) -> (f32, f32) {
+    (theme.spacing, theme.spacing * 0.75)
+}
+
+/// An input's height: one line of body text and its padding.
+pub fn input_height(theme: &Theme) -> f32 {
+    super::paint::line_height(theme.font_size.max(1.0)) + 2.0 * input_padding(theme).1
+}
 
 fn len(l: tree::Length) -> Dimension {
     match l {
@@ -253,6 +267,14 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
             s.min_size.width = LengthPercentageAuto::length(40.0);
             if row_parent {
                 s.size.width = Dimension::length(120.0);
+            }
+            s.flex_shrink = 0.0;
+        }
+        Kind::Input { .. } => {
+            s.size.height = Dimension::length(input_height(theme));
+            match row_parent {
+                true => s.size.width = Dimension::length(INPUT_WIDTH),
+                false => s.min_size.width = LengthPercentageAuto::length(INPUT_WIDTH),
             }
             s.flex_shrink = 0.0;
         }

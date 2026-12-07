@@ -20,6 +20,15 @@ local function play()
   dock.redraw()
 end
 local function seek(v) position, at = v, os.time(); dock.redraw() end
+-- Notes typed into the input: the draft is kept without a redraw (the
+-- dock edits the text), and Enter adds it and clears the input.
+local draft, notes = '', 0
+local function typed(s) draft = s end
+local function add(s)
+  if s ~= '' then notes = notes + 1 end
+  draft = ''
+  dock.redraw()
+end
 -- A spinner that turns on its own: frames sampled once, played by the dock.
 local function spinner(size)
   return ui.canvas{key='spin', frames=24, loop=1.2, width=size, height=size,
@@ -58,6 +67,12 @@ local function popup()
     },
     ui.progress{key='busy', indeterminate=true},
     ui.progress{key='eased', value=ring, transition=300},
+    ui.row{gap=8, align='center',
+      ui.input{key='note', grow=1, value=draft, placeholder='Add a note…',
+        on_change=typed, on_submit=add},
+      ui.text{notes == 1 and '1 note' or notes .. ' notes', style='muted'},
+    },
+    ui.input{key='secret', secret=true, placeholder='Password', enabled=enabled},
     ui.scroll{key='list',height=70,ui.col(list)}
   }
 end

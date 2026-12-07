@@ -127,7 +127,8 @@ use wayland_client::{
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-use smithay_client_toolkit::seat::pointer::PointerEvent;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
+use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::xdg::popup::Popup;
 use wl_shell_core::capture::{Capture, CaptureEvent, CaptureId};
 use wl_shell_core::globals::{Globals, Ignore};
@@ -167,6 +168,7 @@ use crate::stack;
 use crate::strip::{self, Key};
 use crate::stripview::{Place, StripInput, StripStyle, StripView};
 use crate::trash;
+use crate::treeview::TreeKey;
 use crate::widgets::{TileBase, WidgetIcon};
 use crate::widgetview::WidgetView;
 use crate::zoom;
@@ -1520,12 +1522,24 @@ impl DockView {
         for (i, subs) in self.slot_subs.iter_mut().enumerate() {
             let at = self.anim_at.get(i).copied().flatten();
             let anim = (self.slots.get(i)).and_then(|s| self.tile_anims.get(&s.item.app_id));
-            play_tile(&mut subs.anims, subs.icon.surface(), anim.zip(at), now, &new_sub);
+            play_tile(
+                &mut subs.anims,
+                subs.icon.surface(),
+                anim.zip(at),
+                now,
+                &new_sub,
+            );
         }
         // The lifted icon's, over it.
         let lifted = (self.drag_anim_at.as_ref())
             .and_then(|(app, r, alpha)| Some((self.tile_anims.get(app)?, (*r, *alpha))));
-        play_tile(&mut self.drag_anims, self.drag_sub.surface(), lifted, now, &new_sub);
+        play_tile(
+            &mut self.drag_anims,
+            self.drag_sub.surface(),
+            lifted,
+            now,
+            &new_sub,
+        );
     }
 
     /// The pointer left the tile of `old` for that of `new` (apps): their
@@ -3760,8 +3774,9 @@ impl DockView {
         }
     }
 
-    /// Show `tree` in `app`'s widget's popup, opening it if it isn't.
-    pub fn paint_widget(&mut self, app: &str, tree: Arc<ui::Node>) {
+    /// Show `tree` in `app`'s widget's popup, opening it if it isn't
+    /// (grabbing with `grab`, if given).
+    pub fn paint_widget(&mut self, app: &str, tree: Arc<ui::Node>, grab: Option<(WlSeat, u32)>) {
         if let Some(w) = self
             .widget
             .as_mut()
@@ -3787,6 +3802,7 @@ impl DockView {
             icon,
             self.scale,
             self.style.animations,
+            grab,
         );
         match widget {
             Ok(w) => {
@@ -3840,6 +3856,90 @@ impl DockView {
 
     pub fn has_widget_popup(&self, popup: &Popup) -> bool {
         self.widget.as_ref().is_some_and(|w| w.is(popup))
+    }
+
+    /// Whether `popup` is one the widget's popup replaced (it went
+    /// grabbing), which may go.
+    pub fn has_old_widget_popup(&self, popup: &Popup) -> bool {
+        self.widget.as_ref().is_some_and(|w| w.is_old(popup))
+    }
+
+    pub fn drop_old_widget_popup(&mut self) {
+        if let Some(w) = &mut self.widget {
+            w.drop_old();
+        }
+    }
+
+    /// Whether the widget's popup grabs (and so stays open as the
+    /// pointer leaves).
+    pub fn widget_grabbing(&self) -> bool {
+        self.widget
+            .as_ref()
+            .is_some_and(|w| w.grabbing() && !w.closing())
+    }
+
+    /// Whether a pointer event on the widget's popup is a press on an
+    /// input that takes text.
+    pub fn widget_press_on_input(&self, e: &PointerEvent) -> bool {
+        matches!(
+            e.kind,
+            PointerEventKind::Press {
+                button: BTN_LEFT,
+                ..
+            }
+        ) && (self.widget.as_ref()).is_some_and(|w| !w.closing() && w.input_at(e.position))
+    }
+
+    /// Open the widget's popup again grabbing, with `grab` (a press
+    /// on an input in it).
+    pub fn promote_widget(&mut self, grab: (WlSeat, u32)) {
+        if let Some(w) = &mut self.widget {
+            w.promote(grab);
+        }
+    }
+
+    /// The widget's popup's surface got or lost the keyboard.
+    pub fn widget_keyboard(&mut self, surface: &WlSurface, keyboard: bool) {
+        if let Some(w) = &mut self.widget {
+            w.set_keyboard(surface, keyboard);
+        }
+    }
+
+    /// A key on the widget's popup: its ID and what the key did.
+    pub fn widget_key(&mut self, event: &KeyEvent, mods: Modifiers) -> Option<(u64, TreeKey)> {
+        let w = self.widget.as_mut()?;
+        Some((w.id, w.key(event, mods)))
+    }
+
+    /// A shortcut of a button on the widget's popup: its app, the
+    /// button's key and the click.
+    pub fn widget_shortcut(
+        &self,
+        sym: Keysym,
+        mods: Modifiers,
+    ) -> Option<(String, String, PopupEvent)> {
+        let w = self.widget.as_ref()?;
+        let (key, ev) = w.shortcut(sym, mods)?;
+        Some((w.app.clone(), key, ev))
+    }
+
+    /// The clipboard's text, for the widget's popup `id`'s focused input.
+    pub fn widget_paste(&mut self, id: u64, text: &str) {
+        if let Some(w) = self.widget.as_mut().filter(|w| w.id == id) {
+            w.paste(text);
+        }
+    }
+
+    /// What the widget's popup's inputs told its plugin from keys and the
+    /// timer: its app, the node's key and the event.
+    pub fn widget_events(&mut self) -> Vec<(String, String, PopupEvent)> {
+        let Some(w) = &mut self.widget else {
+            return Vec::new();
+        };
+        let app = w.app.clone();
+        (w.take_events().into_iter())
+            .map(|(key, ev)| (app.clone(), key, ev))
+            .collect()
     }
 
     pub fn has_widget_surface(&self, surface: &WlSurface) -> bool {

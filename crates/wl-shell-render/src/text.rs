@@ -434,7 +434,7 @@ pub struct FieldImage {
 
 /// Where a caret can be on a shaped line: (byte index, x in buffer
 /// pixels), in order, the end included.
-fn caret_edges(buffer: &Buffer) -> Vec<(usize, f32)> {
+pub(crate) fn caret_edges(buffer: &Buffer) -> Vec<(usize, f32)> {
     let mut out = Vec::new();
     let mut end = (0, 0.0);
     for run in buffer.layout_runs() {

@@ -14,18 +14,26 @@
 //! the tree and its live layers (`TreeView`). A popup whose tree changes
 //! size is moved (xdg_popup v3), or opened again. Its input region is the
 //! bubble, not its shadow.
+//!
+//! A popup opens grabbing (with the serial of the click that opened it)
+//! when its tree has an input; it then has the keyboard, and stays open
+//! when the pointer leaves it. A grab must be asked for before a popup
+//! maps, so a hover popup is promoted on a press into an input
+//! (`promote`): a grabbing popup opens in its place with the tree in the
+//! same state, already open, and the old one goes once the new one shows.
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use smithay_client_toolkit::compositor::Region;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::xdg::{XdgPositioner, popup::Popup};
 use wayland_client::{
     Proxy, QueueHandle,
-    protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
@@ -45,7 +53,7 @@ use crate::app::WlDock;
 use crate::config::Position;
 use crate::menu::{self, Metrics, Place};
 use crate::menuview::MenuStyle;
-use crate::treeview::{self, TreeStyle, TreeView};
+use crate::treeview::{self, TreeKey, TreeStyle, TreeView};
 
 type Qh = QueueHandle<Shell<WlDock>>;
 
@@ -80,6 +88,11 @@ pub struct WidgetView {
     // Field order is drop order: the tree's subsurfaces before the popup.
     tree: TreeView,
     surface: Option<Surface>,
+    /// The popup this one replaces (`promote`), shown until this one
+    /// is; its tree's subsurfaces go first.
+    old: Option<(TreeView, Surface)>,
+    /// The grab it opens with: a seat and an input event's serial.
+    grab: Option<(WlSeat, u32)>,
     /// The bubble shown, and the one asked for.
     bubble: Option<(Bubble, WlBuffer)>,
     bubble_wanted: Option<(u64, Bubble)>,
@@ -126,6 +139,7 @@ impl WidgetView {
         icon: Rect,
         scale: i32,
         animations: bool,
+        grab: Option<(WlSeat, u32)>,
     ) -> Result<Self, String> {
         let transparent = cache::color_buffer(&g, 0, qh).map_err(|e| e.to_string())?;
         let no_input = Region::new(&g.compositor).map_err(|e| e.to_string())?;
@@ -144,6 +158,8 @@ impl WidgetView {
         Ok(Self {
             tree,
             surface: None,
+            old: None,
+            grab,
             bubble: None,
             bubble_wanted: None,
             stale: Vec::new(),
@@ -169,10 +185,97 @@ impl WidgetView {
         self.surface.as_ref().is_some_and(|s| s.popup == *popup)
     }
 
+    /// Whether `popup` is the one it replaces (`promote`).
+    pub fn is_old(&self, popup: &Popup) -> bool {
+        self.old.as_ref().is_some_and(|(_, s)| s.popup == *popup)
+    }
+
+    /// The one it replaces is gone: drop it.
+    pub fn drop_old(&mut self) {
+        if let Some((mut tree, surface)) = self.old.take() {
+            tree.detach();
+            drop(tree);
+            drop(surface);
+        }
+    }
+
     pub fn has_surface(&self, surface: &WlSurface) -> bool {
         self.surface
             .as_ref()
             .is_some_and(|s| s.popup.wl_surface() == surface)
+    }
+
+    /// Whether it grabs: it has the keyboard, and stays open when the
+    /// pointer leaves.
+    pub fn grabbing(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    /// Whether (`x`, `y`) on its surface is on an input that takes text.
+    pub fn input_at(&self, (x, y): (f64, f64)) -> bool {
+        let Some((cx, cy)) = self.content_origin() else {
+            return false;
+        };
+        self.tree.input_at((x - cx) as f32, (y - cy) as f32)
+    }
+
+    /// Open again in its place, grabbing with `grab` (a press on an
+    /// input): the tree is painted again in the same state, and the
+    /// popup shows already open, over the old one, which then goes.
+    pub fn promote(&mut self, grab: (WlSeat, u32)) {
+        if self.grab.is_some() || self.closing || self.old.is_some() {
+            return;
+        }
+        let Some(surface) = self.surface.take() else {
+            return;
+        };
+        let tree = match self.tree.fork() {
+            Ok(tree) => tree,
+            Err(e) => {
+                self.surface = Some(surface);
+                return warn!("cannot promote the widget's popup: {e}");
+            }
+        };
+        let mut old = std::mem::replace(&mut self.tree, tree);
+        // The new tree tells the plugin from now on.
+        old.freeze();
+        self.old = Some((old, surface));
+        self.grab = Some(grab);
+    }
+
+    /// Its surface got or lost the keyboard.
+    pub fn set_keyboard(&mut self, surface: &WlSurface, keyboard: bool) {
+        if self.has_surface(surface) {
+            self.tree.set_keyboard(keyboard && !self.closing);
+        }
+    }
+
+    /// A key, while it has the keyboard.
+    pub fn key(&mut self, event: &KeyEvent, mods: Modifiers) -> TreeKey {
+        match self.closing {
+            true => TreeKey::Ignored,
+            false => self.tree.key(event, mods),
+        }
+    }
+
+    /// A button's shortcut, while it has the keyboard.
+    pub fn shortcut(&self, sym: Keysym, mods: Modifiers) -> Option<(String, PopupEvent)> {
+        match self.closing {
+            true => None,
+            false => self.tree.shortcut(sym, mods),
+        }
+    }
+
+    /// The clipboard's text, for its focused input.
+    pub fn paste(&mut self, text: &str) {
+        if !self.closing {
+            self.tree.paste(text);
+        }
+    }
+
+    /// What its inputs told the plugin from keys and the timer.
+    pub fn take_events(&mut self) -> Vec<(String, PopupEvent)> {
+        self.tree.take_events()
     }
 
     pub fn closing(&self) -> bool {
@@ -192,6 +295,8 @@ impl WidgetView {
         }
         self.closing = true;
         self.tree.freeze();
+        // One it was replacing goes at once.
+        self.drop_old();
         let mut fade = Spring::new(self.open.value, CLOSE_RESPONSE);
         fade.retarget(0.0);
         self.open = fade;
@@ -382,7 +487,8 @@ impl WidgetView {
         let Some(positioner) = self.positioner(&place) else {
             return self.close();
         };
-        let popup = match popup::layer_popup(&self.g, &self.layer, &positioner, None, &self.qh) {
+        let grab = self.grab.as_ref().map(|(seat, serial)| (seat, *serial));
+        let popup = match popup::layer_popup(&self.g, &self.layer, &positioner, grab, &self.qh) {
             Ok(popup) => popup,
             Err(e) => {
                 warn!("cannot show the widget's popup: {e}");
@@ -401,7 +507,11 @@ impl WidgetView {
         });
         // The tree goes over the bubble.
         self.tree.attach(&parent);
-        self.request_bubble(self.bubble_for(place.body, None));
+        // Opened again (promoted, or without xdg_popup v3), its bubble is
+        // there: the configure points its tail.
+        if self.bubble.is_none() {
+            self.request_bubble(self.bubble_for(place.body, None));
+        }
     }
 
     /// The tree was painted again: if its size changed, move the popup
@@ -503,9 +613,12 @@ impl WidgetView {
     /// are there. The first time, it starts opening.
     pub fn render(&mut self) {
         let configured = self.surface.as_ref().is_some_and(|s| s.at.is_some());
+        // Promoted: only once all of it is painted, so it shows as the
+        // old one did.
         let drawn = self.tree.size().is_some()
             && self.bubble.is_some()
-            && (self.shown || self.bubble_wanted.is_none());
+            && (self.shown || self.bubble_wanted.is_none())
+            && (self.old.is_none() || self.tree.ready());
         if !configured || !drawn {
             return;
         }
@@ -535,6 +648,8 @@ impl WidgetView {
         let surface = s.popup.wl_surface().clone();
         self.tree.present(origin, &xf, alpha);
         surface.commit();
+        // It shows: one it replaces goes.
+        self.drop_old();
         self.tree.flush();
         for buffer in self.stale.drain(..) {
             buffer.destroy();
@@ -545,6 +660,7 @@ impl WidgetView {
 impl Drop for WidgetView {
     fn drop(&mut self) {
         // The tree's subsurfaces and the popup go first.
+        self.drop_old();
         self.tree.detach();
         self.surface = None;
         if let Some((_, buffer)) = self.bubble.take() {

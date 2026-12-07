@@ -7,8 +7,9 @@
 //! props are validated (an error names the node, `col[2].text: ...`),
 //! `nil` children are skipped (`cond and ui.x{} or nil`), a canvas's
 //! `draw(c)` is run to record its commands, and handlers (`on_click`,
-//! `on_change`, `on_commit`) are kept in the state's registry by the
-//! node's key (given, or its path), so only keys leave the thread.
+//! `on_change`, `on_commit`, `on_submit`) are kept in the state's
+//! registry by the node's key (given, or its path), so only keys leave
+//! the thread.
 //!
 //! `dock.theme` holds the theme's color names (`dock.theme.accent ==
 //! 'accent'`): colors are resolved when the tree is painted, so a theme
@@ -23,9 +24,10 @@ use wl_shell_render::ui::canvas::MAX_COMMANDS;
 pub use wl_shell_render::ui::*;
 
 /// The constructors, by kind.
-pub const KINDS: [&str; 19] = [
+pub const KINDS: [&str; 20] = [
     "col", "row", "grid", "stack", "box", "scroll", "spacer", "divider", "text", "icon",
     "app_icon", "image", "canvas", "button", "slider", "toggle", "progress", "code", "time",
+    "input",
 ];
 
 /// The most nodes a tree may have, and how deep it may be.
@@ -456,12 +458,22 @@ impl<'a> Builder<'a> {
         node.reveal = p.bool("reveal")?.unwrap_or(false);
         // Handlers, kept by key.
         let mut found = Vec::new();
-        for field in ["on_click", "on_change", "on_commit", "on_link", "swipe"] {
+        for field in [
+            "on_click",
+            "on_change",
+            "on_commit",
+            "on_link",
+            "swipe",
+            "on_submit",
+        ] {
             match p.get(field)? {
                 Value::Nil => {}
                 Value::Function(f) => {
                     if field == "on_link" && !matches!(node.kind, Kind::Text { markup: true, .. }) {
                         return Err(p.err(field, "requires text with markup = true"));
+                    }
+                    if field == "on_submit" && !matches!(node.kind, Kind::Input { .. }) {
+                        return Err(p.err(field, "only an input has it"));
                     }
                     found.push((field, f));
                 }
@@ -488,6 +500,7 @@ impl<'a> Builder<'a> {
                     "on_commit" => node.handlers.commit = true,
                     "on_link" => node.handlers.link = true,
                     "swipe" => node.handlers.swipe = true,
+                    "on_submit" => node.handlers.submit = true,
                     _ => unreachable!(),
                 }
             }
@@ -691,6 +704,21 @@ impl<'a> Builder<'a> {
                 indeterminate: p.bool("indeterminate")?.unwrap_or(false),
                 transition: transition(p)?,
             },
+            "input" => {
+                // One line: control characters (line breaks) as spaces.
+                let line = |s: String| -> String {
+                    (s.chars().take(MAX_TEXT))
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect()
+                };
+                Kind::Input {
+                    value: p.string("value")?.map(line).unwrap_or_default(),
+                    placeholder: p.string("placeholder")?.map(line),
+                    secret: p.bool("secret")?.unwrap_or(false),
+                    enabled: p.bool("enabled")?.unwrap_or(true),
+                    autofocus: p.bool("autofocus")?.unwrap_or(false),
+                }
+            }
             k => return Err(format!("{}: no such node {k:?}", p.path)),
         })
     }
@@ -1451,6 +1479,45 @@ mod tests {
             )
             .contains("in all")
         );
+    }
+
+    #[test]
+    fn inputs() {
+        let (_lua, tree, handlers) = build(
+            "local ui = dock.ui
+             return ui.col{
+               ui.input{ key = 'todo', value = 'a\\nb', placeholder = 'Add a task…',
+                 autofocus = true, on_change = function(s) end, on_submit = function(s) end },
+               ui.input{ secret = true, enabled = false },
+             }",
+        );
+        let tree = tree.unwrap().unwrap();
+        let todo = &tree.children[0];
+        assert_eq!(
+            todo.kind,
+            Kind::Input {
+                value: "a b".into(),
+                placeholder: Some("Add a task…".into()),
+                secret: false,
+                enabled: true,
+                autofocus: true,
+            }
+        );
+        assert!(todo.handlers.change && todo.handlers.submit);
+        assert!(handlers.raw_get::<Table>("todo").is_ok());
+        // Interactive: it gets a key without one.
+        let secret = &tree.children[1];
+        assert_eq!(secret.key.as_deref(), Some("#1.2"));
+        assert!(matches!(
+            secret.kind,
+            Kind::Input {
+                secret: true,
+                enabled: false,
+                ..
+            }
+        ));
+        let err = build("return dock.ui.button{ on_submit = function() end }").1;
+        assert!(err.unwrap_err().contains("only an input"));
     }
 
     #[test]

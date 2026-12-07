@@ -126,11 +126,11 @@ use crate::drawer::{self, Drawer};
 use crate::drawerview::{self, Lines};
 use crate::files;
 use crate::images;
-use crate::input::Field as FilterField;
 use crate::markdown::{self, Content};
 use crate::papers::{Papers, Sheet};
 use crate::row::{self, Available, Button, Mode};
 use crate::shelf::{self, Scroll};
+use wl_shell_ui::field::Field as FilterField;
 
 /// The text's distance from a sheet's body's sides, and from its top.
 const PAD_X: f64 = 12.0;

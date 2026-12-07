@@ -9,10 +9,12 @@
 //!   are placed on subsurfaces.
 //! - [`card`]: window preview cards: a capture's frames, and the card's
 //!   subsurfaces with its shadow.
+//! - [`field`]: a one-line text field's text, caret, selection and keys.
 
 pub mod anim;
 pub mod cache;
 pub mod card;
+pub mod field;
 pub mod geom;
 pub mod shapes;
 pub mod sub;

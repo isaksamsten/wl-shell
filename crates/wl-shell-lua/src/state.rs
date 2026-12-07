@@ -616,7 +616,8 @@ impl State {
             Commit(_) => "on_commit",
             Link(_) => "on_link",
             Swipe(_) => "swipe",
-            _ => "on_change",
+            Submit(_) => "on_submit",
+            Toggle(_) | Change(_) | Text(_) => "on_change",
         };
         self.enter(name, || {
             let all: Table = self.lua.named_registry_value(HANDLERS)?;
@@ -638,6 +639,7 @@ impl State {
                 Change(v) | Commit(v) => f.call::<()>(v),
                 Link(url) => f.call::<()>(url.as_ref()),
                 Swipe(dir) => f.call::<()>(dir.name()),
+                Text(s) | Submit(s) => f.call::<()>(s.as_ref()),
             };
             self.lua.remove_app_data::<crate::channel::Activation>();
             result

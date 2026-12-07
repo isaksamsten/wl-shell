@@ -27,6 +27,20 @@
 //!
 //! Disarmed (`set_armed(false)`, a prompt's buttons right after it
 //! opens), its buttons are painted disabled and take no clicks.
+//!
+//! Inputs are edited here, never waiting for the plugin: a click puts
+//! the caret in one (a double click selects a word, a drag selects),
+//! and once the surface has the keyboard (`set_keyboard`) keys edit it
+//! (`key`; `wl_shell_ui::field`), the caret blinks, and an `autofocus`
+//! input takes the caret if none has it. The focused input is a live
+//! layer, so typing and blinking repaint only it. A new tree's `value`
+//! replaces what was typed only when it differs from the value given
+//! last and isn't an echo of what `on_change` was told, so a plugin
+//! that keeps its draft (or redraws on a timer) never clobbers the text,
+//! and one that sets it to `''` after `on_submit` clears it. `on_change`
+//! hears the text at most every `CHANGE_EVERY` (the last change always
+//! goes, from the timer), `on_submit` hears Enter. What the timer or the
+//! keys tell the plugin waits in `take_events`.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,7 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
-use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
@@ -46,6 +60,7 @@ use wl_shell_lua::channel::{PopupEvent, Swipe};
 use wl_shell_render::ui::{self, Kind};
 use wl_shell_render::worker::Assets;
 use wl_shell_ui::cache;
+use wl_shell_ui::field::{Field, FieldKey};
 use wl_shell_ui::{Rect, Sub};
 
 use crate::anim::{self, Pacer, Sheets};
@@ -63,6 +78,56 @@ const WHEEL_STEP: f32 = 32.0;
 const BTN_LEFT: u32 = 0x110;
 const ROW_SWIPE: f32 = 40.0;
 
+/// The caret's blink: shown, then hidden, this long each, seconds; it
+/// stops (shown) after `BLINK_FOR` without typing.
+const BLINK: f64 = 0.53;
+const BLINK_FOR: f64 = 15.0;
+/// Two presses this close on an input are a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// An input's text as typed here.
+#[derive(Clone)]
+struct Typed {
+    key: String,
+    /// The value the plugin gave last.
+    given: String,
+    field: Field,
+    /// Texts `on_change` was told, which the plugin may give back as
+    /// its value.
+    sent: Vec<String>,
+}
+
+impl Typed {
+    /// The plugin gives `value`: it replaces the text if it is news.
+    fn give(&mut self, value: &str) {
+        if value == self.given {
+            return;
+        }
+        self.given = value.to_string();
+        if value == self.field.text {
+            self.sent.clear();
+        } else if let Some(i) = self.sent.iter().position(|s| s == value) {
+            // An echo of what was typed: what came after it stays.
+            self.sent.drain(..=i);
+        } else {
+            self.field.set_text(value);
+            self.sent.clear();
+        }
+    }
+}
+
+/// What a key did, for the owner.
+#[derive(Debug, PartialEq)]
+pub enum TreeKey {
+    /// Not an input's: the owner's (shortcuts, Escape).
+    Ignored,
+    /// An input took it.
+    Taken,
+    /// Put this on the clipboard.
+    Copy(String),
+    /// Read the clipboard and `paste` it.
+    Paste,
+}
 /// Tags of tree requests, unique in the process.
 pub fn next_tag() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1 << 52);
@@ -175,6 +240,27 @@ pub struct TreeView {
     player: ui::Player,
     /// The animated canvases, and their frame sheets.
     sheets: Sheets<WlBuffer>,
+
+    /// The inputs' texts, in tree order.
+    typed: Vec<Typed>,
+    /// Where carets go in the inputs, as last painted.
+    fields: Vec<ui::FieldInfo>,
+    /// The surface has the keyboard.
+    keyboard: bool,
+    /// An `autofocus` input took the caret once.
+    autofocused: bool,
+    /// When the caret last moved (it blinks from then).
+    blink_from: f64,
+    /// The input whose last change `on_change` hasn't heard yet, and
+    /// when it last heard one.
+    unsent: Option<String>,
+    text_sent: Option<Instant>,
+    /// The input a press is selecting in.
+    selecting: Option<String>,
+    /// The last press on an input, for double clicks.
+    last_press: Option<(Instant, String)>,
+    /// What to tell the plugin, from keys and the timer.
+    outbox: Vec<(String, PopupEvent)>,
 }
 
 impl TreeView {
@@ -188,8 +274,22 @@ impl TreeView {
         style: TreeStyle,
         scale: i32,
     ) -> Result<Self, String> {
+        let mut t = Self::unpainted(g, assets, qh, tree, style, scale)?;
+        t.sync_typed();
+        t.paint();
+        Ok(t)
+    }
+
+    fn unpainted(
+        g: Rc<Globals>,
+        assets: Rc<Assets>,
+        qh: &Qh,
+        tree: Arc<ui::Node>,
+        style: TreeStyle,
+        scale: i32,
+    ) -> Result<Self, String> {
         let no_input = Region::new(&g.compositor).map_err(|e| e.to_string())?;
-        let mut t = Self {
+        Ok(Self {
             layers: None,
             content: None,
             wanted: None,
@@ -211,9 +311,17 @@ impl TreeView {
             last_change: None,
             pacer: Pacer::default(),
             sheets: Sheets::default(),
-        };
-        t.paint();
-        Ok(t)
+            typed: Vec::new(),
+            fields: Vec::new(),
+            keyboard: false,
+            autofocused: false,
+            blink_from: 0.0,
+            unsent: None,
+            text_sent: None,
+            selecting: None,
+            last_press: None,
+            outbox: Vec::new(),
+        })
     }
 
     /// Its logical size, once painted.
@@ -221,10 +329,21 @@ impl TreeView {
         self.content.as_ref().map(|c| c.size)
     }
 
+    /// Whether it is painted, its live layers too, and none is being
+    /// painted again.
+    pub fn ready(&self) -> bool {
+        self.content.is_some()
+            && self.wanted.is_none()
+            && (self.layers.iter())
+                .flat_map(|l| &l.lives)
+                .all(|l| l.buffer.is_some())
+    }
+
     /// The plugin drew a new tree.
     pub fn set_tree(&mut self, tree: Arc<ui::Node>) {
         if self.tree != tree {
             self.tree = tree;
+            self.sync_typed();
             self.paint();
         }
     }
@@ -260,9 +379,378 @@ impl TreeView {
         }
     }
 
-    /// Closing: no more paints, and no input.
+    /// Closing: no more paints, and no input. A change `on_change`
+    /// hasn't heard yet waits in `take_events`.
     pub fn freeze(&mut self) {
+        if let Some(key) = self.unsent.take() {
+            self.send_text(&key, Instant::now());
+        }
         self.frozen = true;
+    }
+
+    // -- inputs --------------------------------------------------------------
+
+    /// What keys and the timer told the plugin since the last call.
+    pub fn take_events(&mut self) -> Vec<(String, PopupEvent)> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Whether (`x`, `y`) is on an input that takes text.
+    pub fn input_at(&self, x: f32, y: f32) -> bool {
+        (self.content.as_ref()).is_some_and(|c| {
+            (c.hits.iter().rev())
+                .find(|h| h.rect.contains(x, y))
+                .is_some_and(|h| h.kind == "input" && h.enabled)
+        })
+    }
+
+    /// A view of the same tree in the same state, painted at once (for a
+    /// popup opened again in this one's place).
+    pub fn fork(&self) -> Result<Self, String> {
+        let mut t = Self::unpainted(
+            self.g.clone(),
+            self.assets.clone(),
+            &self.qh,
+            self.tree.clone(),
+            self.style.clone(),
+            self.scale,
+        )?;
+        t.armed = self.armed;
+        t.adopt(self);
+        if t.wanted.is_none() {
+            t.paint();
+        }
+        Ok(t)
+    }
+
+    /// Take over `other`'s inputs, caret, scroll offsets and hover (a
+    /// popup opened again in its place).
+    pub fn adopt(&mut self, other: &TreeView) {
+        let before = self.state.clone();
+        self.typed = other.typed.clone();
+        self.fields = other.fields.clone();
+        self.autofocused = other.autofocused;
+        self.blink_from = other.blink_from;
+        self.unsent = other.unsent.clone();
+        self.text_sent = other.text_sent;
+        self.state = ui::State {
+            pressed: None,
+            sliders: Vec::new(),
+            ..other.state.clone()
+        };
+        self.sync_typed();
+        if before != self.state {
+            self.paint();
+        }
+    }
+
+    /// The surface got or lost the keyboard: the caret shows (and an
+    /// `autofocus` input takes it), or hides.
+    pub fn set_keyboard(&mut self, keyboard: bool) {
+        if keyboard == self.keyboard {
+            return;
+        }
+        let before = self.state.clone();
+        self.keyboard = keyboard;
+        self.blink_from = anim::now();
+        self.sync_typed();
+        self.repaint(&before);
+    }
+
+    /// The value of the tree's inputs, against what was typed: keep the
+    /// typed text unless the plugin gives a new one; forget inputs that
+    /// are gone, and the caret if its input is gone or disabled.
+    fn sync_typed(&mut self) {
+        let mut typed = Vec::new();
+        let mut enabled = Vec::new();
+        let mut first = None;
+        for n in self.tree.walk() {
+            let (
+                Kind::Input {
+                    value,
+                    enabled: on,
+                    autofocus,
+                    ..
+                },
+                Some(key),
+            ) = (&n.kind, &n.key)
+            else {
+                continue;
+            };
+            let mut t = match self.typed.iter().position(|t| &t.key == key) {
+                Some(i) => self.typed.swap_remove(i),
+                None => Typed {
+                    key: key.clone(),
+                    given: value.clone(),
+                    field: Field::new(value),
+                    sent: Vec::new(),
+                },
+            };
+            t.give(value);
+            typed.push(t);
+            if *on {
+                enabled.push(key.clone());
+                if *autofocus && first.is_none() {
+                    first = Some(key.clone());
+                }
+            }
+        }
+        self.typed = typed;
+        let focus = (self.state.focus.as_ref()).map(|c| c.key.clone());
+        let mut focus = focus.filter(|k| enabled.contains(k));
+        if focus.is_none() && self.keyboard && !self.autofocused && !self.frozen {
+            focus = first;
+            self.autofocused |= focus.is_some();
+        }
+        if focus.is_none()
+            && let Some(key) = self.unsent.take()
+        {
+            self.send_text(&key, Instant::now());
+        }
+        self.sync_fields(focus);
+    }
+
+    /// The inputs' texts and the caret (in input `focus`) into the
+    /// state.
+    fn sync_fields(&mut self, focus: Option<String>) {
+        self.state.inputs = (self.typed.iter())
+            .map(|t| (t.key.clone(), t.field.text.clone()))
+            .collect();
+        let now = anim::now();
+        let shown = self.caret_shown(now);
+        self.state.focus = focus.and_then(|key| {
+            let t = self.typed.iter().find(|t| t.key == key)?;
+            let scroll = (self.state.focus.as_ref())
+                .filter(|c| c.key == key)
+                .map_or(0.0, |c| c.scroll);
+            Some(ui::Caret {
+                caret: t.field.caret,
+                anchor: t.field.anchor(),
+                scroll,
+                shown,
+                key,
+            })
+        });
+    }
+
+    fn focus_key(&self) -> Option<String> {
+        self.state.focus.as_ref().map(|c| c.key.clone())
+    }
+
+    /// Whether the caret shows at `now`: it blinks while the surface
+    /// has the keyboard, for `BLINK_FOR` after it last moved.
+    fn caret_shown(&self, now: f64) -> bool {
+        let t = now - self.blink_from;
+        self.keyboard && (t >= BLINK_FOR || (t / BLINK).floor() as i64 % 2 == 0)
+    }
+
+    /// When the caret blinks next, if it does.
+    fn blink_due(&self, now: f64) -> Option<f64> {
+        let t = now - self.blink_from;
+        (self.keyboard && self.state.focus.is_some() && t < BLINK_FOR)
+            .then(|| ((t / BLINK).floor() + 1.0) * BLINK - t)
+    }
+
+    /// The caret moved or the text changed: show it, steady for a blink.
+    fn caret_moved(&mut self) {
+        self.blink_from = anim::now();
+        let focus = self.focus_key();
+        self.sync_fields(focus);
+    }
+
+    fn typed_mut(&mut self, key: &str) -> Option<&mut Typed> {
+        self.typed.iter_mut().find(|t| t.key == key)
+    }
+
+    /// Node `key`'s handlers.
+    fn handlers(&self, key: &str) -> ui::Handlers {
+        (self.tree.walk().into_iter())
+            .find(|n| n.key.as_deref() == Some(key))
+            .map(|n| n.handlers)
+            .unwrap_or_default()
+    }
+
+    fn secret(&self, key: &str) -> bool {
+        (self.tree.walk().into_iter()).any(|n| {
+            n.key.as_deref() == Some(key) && matches!(n.kind, Kind::Input { secret: true, .. })
+        })
+    }
+
+    /// Input `key`'s text changed: `on_change` hears it, at most every
+    /// `CHANGE_EVERY` (else from the timer).
+    fn text_changed(&mut self, key: &str) {
+        if !self.handlers(key).change {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(other) = self.unsent.take_if(|k| k != key) {
+            self.send_text(&other, now);
+        }
+        match self.text_sent {
+            Some(t) if now - t < CHANGE_EVERY => self.unsent = Some(key.to_string()),
+            _ => self.send_text(key, now),
+        }
+    }
+
+    /// Tell input `key`'s `on_change` its text.
+    fn send_text(&mut self, key: &str, now: Instant) {
+        if self.unsent.as_deref() == Some(key) {
+            self.unsent = None;
+        }
+        self.text_sent = Some(now);
+        let Some(t) = self.typed_mut(key) else { return };
+        let text = t.field.text.clone();
+        t.sent.push(text.clone());
+        if t.sent.len() > 64 {
+            t.sent.remove(0);
+        }
+        (self.outbox).push((key.to_string(), PopupEvent::Text(text.into())));
+    }
+
+    /// A key, while the surface has the keyboard: the focused input's.
+    pub fn key(&mut self, event: &KeyEvent, mods: Modifiers) -> TreeKey {
+        if self.frozen {
+            return TreeKey::Ignored;
+        }
+        let Some(key) = self.focus_key() else {
+            return TreeKey::Ignored;
+        };
+        let before = self.state.clone();
+        let out = self.edit(&key, event, mods);
+        if before != self.state {
+            self.repaint(&before);
+        }
+        out
+    }
+
+    fn edit(&mut self, key: &str, event: &KeyEvent, mods: Modifiers) -> TreeKey {
+        let sym = event.keysym;
+        if matches!(sym, Keysym::Return | Keysym::KP_Enter) {
+            if !self.handlers(key).submit || mods.ctrl || mods.alt {
+                return TreeKey::Ignored;
+            }
+            if self.unsent.as_deref() == Some(key) {
+                self.send_text(key, Instant::now());
+            }
+            let Some(t) = self.typed_mut(key) else {
+                return TreeKey::Ignored;
+            };
+            // What the plugin gives from now on is news.
+            t.sent.clear();
+            let text = t.field.text.clone();
+            (self.outbox).push((key.to_string(), PopupEvent::Submit(text.into())));
+            return TreeKey::Taken;
+        }
+        let ctrl_copy = matches!(sym, Keysym::c | Keysym::C | Keysym::x | Keysym::X);
+        if mods.ctrl && ctrl_copy && self.secret(key) {
+            // A secret never leaves.
+            return TreeKey::Taken;
+        }
+        let Some(t) = self.typed_mut(key) else {
+            return TreeKey::Ignored;
+        };
+        let utf8 = event.utf8.as_deref();
+        let out = t.field.key(sym, mods.ctrl, mods.shift, mods.alt, utf8);
+        match out {
+            FieldKey::Ignored => return TreeKey::Ignored,
+            FieldKey::Paste => return TreeKey::Paste,
+            _ => {}
+        }
+        self.caret_moved();
+        match out {
+            FieldKey::Edited => {
+                self.text_changed(key);
+                TreeKey::Taken
+            }
+            FieldKey::Cut(s) => {
+                self.text_changed(key);
+                TreeKey::Copy(s)
+            }
+            FieldKey::Copy(s) => TreeKey::Copy(s),
+            _ => TreeKey::Taken,
+        }
+    }
+
+    /// The clipboard's `text`, for the focused input (on one line).
+    pub fn paste(&mut self, text: &str) {
+        let Some(key) = self.focus_key().filter(|_| !self.frozen) else {
+            return;
+        };
+        let line: String = (text.chars())
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(4096)
+            .collect();
+        let line = line.trim_end();
+        let before = self.state.clone();
+        let Some(t) = self.typed_mut(&key).filter(|_| !line.is_empty()) else {
+            return;
+        };
+        t.field.insert(line);
+        self.caret_moved();
+        self.text_changed(&key);
+        self.repaint(&before);
+    }
+
+    /// A press at `x` (from input `key`'s left edge, `rect`) puts the
+    /// caret there (Shift: selects to there; a double click: the word).
+    fn press_input(&mut self, key: &str, x: f32, shift: bool) {
+        let pad = ui::layout::input_padding(&self.style.theme).0;
+        let at = (self.fields.iter())
+            .find(|f| f.key == key)
+            .map(|f| f.index_at(x, pad));
+        let now = Instant::now();
+        let double =
+            (self.last_press.as_ref()).is_some_and(|(t, k)| k == key && now - *t < DOUBLE_CLICK);
+        self.last_press = Some((now, key.to_string()));
+        if self.focus_key().as_deref() != Some(key)
+            && let Some(other) = self.unsent.take()
+        {
+            self.send_text(&other, Instant::now());
+        }
+        let Some(t) = self.typed_mut(key) else { return };
+        let at = at.unwrap_or(t.field.text.len());
+        match (double, shift) {
+            (true, _) => t.field.select_word(at),
+            (false, true) => t.field.drag_to(at),
+            (false, false) => t.field.set_caret(at),
+        }
+        self.selecting = Some(key.to_string());
+        self.blink_from = anim::now();
+        self.sync_fields(Some(key.to_string()));
+    }
+
+    /// A drag from a press on input `key`, now at `x` from its left edge:
+    /// it selects to there.
+    fn drag_input(&mut self, key: &str, x: f32) {
+        let pad = ui::layout::input_padding(&self.style.theme).0;
+        let Some(at) = (self.fields.iter())
+            .find(|f| f.key == key)
+            .map(|f| f.index_at(x, pad))
+        else {
+            return;
+        };
+        if let Some(t) = self.typed_mut(key)
+            && t.field.caret != at
+        {
+            t.field.drag_to(at);
+            self.caret_moved();
+        }
+    }
+
+    /// Keep where carets go in what was just painted; the focused
+    /// input's scroll is what was painted.
+    fn fields_painted(&mut self, fields: &[ui::FieldInfo]) {
+        for f in fields {
+            match self.fields.iter_mut().find(|g| g.key == f.key) {
+                Some(g) => *g = f.clone(),
+                None => self.fields.push(f.clone()),
+            }
+            if let Some(c) = self.state.focus.as_mut().filter(|c| c.key == f.key) {
+                c.scroll = f.scroll;
+            }
+        }
+        let keys: Vec<&str> = self.typed.iter().map(|t| t.key.as_str()).collect();
+        self.fields.retain(|f| keys.contains(&f.key.as_str()));
     }
 
     /// Put its subsurfaces on `parent` (above what is there), if they
@@ -388,7 +876,9 @@ impl TreeView {
             }
             Err(e) => warn!("tree buffer: {e}"),
         }
-        if std::mem::take(&mut l.again) {
+        let again = std::mem::take(&mut l.again);
+        self.fields_painted(&r.fields);
+        if again {
             self.paint_live(i);
         }
         Some(false)
@@ -413,6 +903,7 @@ impl TreeView {
         if let Some(old) = self.content.replace(painted) {
             self.stale.push(old.buffer);
         }
+        self.fields_painted(&r.fields);
         // Keep what revealing scrolled to, unless the wheel moved the area
         // since; and which nodes asked, so they scroll only once.
         for (key, offset) in &r.scroll {
@@ -535,7 +1026,7 @@ impl TreeView {
         live.into_iter().chain(anim).reduce(f64::min)
     }
 
-    /// Whether anything on it moves.
+    /// Whether anything on it moves (the caret's blink included).
     fn moves(&self, now: f64) -> bool {
         let lives = (self.layers.iter()).flat_map(|l| &l.lives);
         (lives.into_iter()).any(|l| self.live_due(l, now).is_some())
@@ -543,6 +1034,15 @@ impl TreeView {
                 .sheets
                 .due(&self.player, now, anim::POPUP_FPS)
                 .is_some()
+            || self.blink_due(now).is_some()
+            || self.unsent.is_some()
+    }
+
+    /// When the text change `on_change` hasn't heard is due, seconds.
+    fn unsent_due(&self) -> Option<f64> {
+        self.unsent.as_ref()?;
+        let since = self.text_sent.map_or(CHANGE_EVERY, |t| t.elapsed());
+        Some(CHANGE_EVERY.saturating_sub(since).as_secs_f64())
     }
 
     /// If the live layers or animated canvases move and none is being
@@ -571,7 +1071,8 @@ impl TreeView {
             .chain(layers.lives.iter().filter_map(|l| l.time_due))
             .min()
             .map(|at| (at as f64 - now).clamp(0.001, 1.0));
-        let due = due.into_iter().chain(time).reduce(f64::min);
+        let inputs = self.blink_due(now).into_iter().chain(self.unsent_due());
+        let due = due.into_iter().chain(time).chain(inputs).reduce(f64::min);
         self.pacer.arm(due)
     }
 
@@ -603,6 +1104,20 @@ impl TreeView {
             if moves {
                 self.paint_live(i);
             }
+        }
+        // The caret blinks; a change `on_change` hasn't heard goes.
+        let before = self.state.clone();
+        let shown = self.caret_shown(now);
+        if let Some(c) = self.state.focus.as_mut() {
+            c.shown = shown;
+        }
+        if self.unsent_due().is_some_and(|d| d <= 0.0)
+            && let Some(key) = self.unsent.take()
+        {
+            self.send_text(&key, Instant::now());
+        }
+        if before != self.state {
+            self.repaint(&before);
         }
     }
 
@@ -693,11 +1208,57 @@ impl TreeView {
             return None;
         }
         let before = self.state.clone();
-        let action = self.input(kind, x, y);
+        let action = match self.pointer_input(kind, x, y) {
+            true => None,
+            false => self.input(kind, x, y),
+        };
         if before != self.state {
             self.repaint(&before);
         }
         action
+    }
+
+    /// A press on an input puts the caret there, and a drag from it
+    /// selects; true if an input took the event.
+    fn pointer_input(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> bool {
+        let Some(c) = self.content.as_ref() else {
+            return false;
+        };
+        let on = (c.hits.iter().rev())
+            .find(|h| h.press && h.rect.contains(x, y))
+            .filter(|h| h.kind == "input" && h.enabled)
+            .map(|h| (h.key.clone(), h.rect.x));
+        let selecting = (self.selecting.as_ref())
+            .and_then(|k| c.hits.iter().find(|h| &h.key == k && h.kind == "input"))
+            .map(|h| (h.key.clone(), h.rect.x));
+        match kind {
+            PointerEventKind::Motion { .. } => match selecting {
+                Some((key, left)) => {
+                    self.drag_input(&key, x - left);
+                    true
+                }
+                None => false,
+            },
+            PointerEventKind::Release {
+                button: BTN_LEFT, ..
+            } if self.selecting.is_some() => {
+                self.selecting = None;
+                true
+            }
+            PointerEventKind::Press {
+                button: BTN_LEFT, ..
+            } => match on {
+                Some((key, left)) => {
+                    self.state.pressed = None;
+                    self.pressed_link = None;
+                    self.swipe = None;
+                    self.press_input(&key, x - left, false);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
     }
 
     fn input(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> Option<(String, PopupEvent)> {
@@ -816,6 +1377,7 @@ impl TreeView {
                 }
             }
             Kind::Toggle { value, .. } if release && over => PopupEvent::Toggle(!value),
+            Kind::Input { .. } => return None,
             _ if release && over => PopupEvent::Click,
             _ => return None,
         };
@@ -848,11 +1410,24 @@ impl TreeView {
             let keys = before.sliders.iter().chain(&after.sliders);
             touched.extend(keys.map(|(k, _)| Some(k.clone())));
         }
+        // A caret moving within its input repaints that; one going to
+        // another input (or none) the tree, which leaves the focused one
+        // out.
+        let focus_key = |s: &ui::State| s.focus.as_ref().map(|c| c.key.clone());
+        let refocused = focus_key(before) != focus_key(after);
+        if before.focus != after.focus {
+            touched.push(focus_key(after));
+        }
+        if before.inputs != after.inputs {
+            let changed = (after.inputs.iter()).filter(|i| !before.inputs.contains(i));
+            touched.extend(changed.map(|(k, _)| Some(k.clone())));
+        }
         let lives: Vec<Option<String>> = (self.layers.iter())
             .flat_map(|l| &l.lives)
             .map(|l| l.key().map(str::to_owned))
             .collect();
         let whole = before.scroll != after.scroll
+            || refocused
             || (touched.iter()).any(|k| k.is_some() && !lives.contains(k));
         if whole {
             // The live layers follow once it's in.
@@ -981,6 +1556,11 @@ fn shortcut_matches(s: &str, sym: Keysym, mods: Modifiers) -> bool {
         || xkbcommon::xkb::keysym_from_name(name, xkbcommon::xkb::KEYSYM_NO_FLAGS) == sym
 }
 
+/// Whether `tree` has an input that takes text.
+pub fn takes_text(tree: &ui::Node) -> bool {
+    (tree.walk().into_iter()).any(|n| matches!(n.kind, Kind::Input { enabled: true, .. }))
+}
+
 /// `n` with its buttons disabled.
 pub fn disarm(n: &ui::Node) -> ui::Node {
     let mut n = n.clone();
@@ -1042,6 +1622,34 @@ mod tests {
             transition: 0.0,
         };
         assert_eq!(interval(&still, 1), None);
+    }
+
+    #[test]
+    fn values_replace_the_typed_text_only_when_they_are_news() {
+        let mut t = Typed {
+            key: "note".into(),
+            given: String::new(),
+            field: Field::new(""),
+            sent: Vec::new(),
+        };
+        // Typing; `on_change` hears "Bu", then "Buy".
+        t.field.insert("Buy");
+        t.sent = vec!["Bu".into(), "Buy".into()];
+        t.field.insert(" st");
+        // A redraw with the old value (a timer) changes nothing.
+        t.give("");
+        assert_eq!(t.field.text, "Buy st");
+        // The plugin keeps its draft: an echo, even a late one.
+        t.give("Bu");
+        assert_eq!((t.field.text.as_str(), t.sent.len()), ("Buy st", 1));
+        t.give("Buy");
+        assert_eq!(t.field.text, "Buy st");
+        assert!(t.sent.is_empty());
+        // Its own value replaces the text: cleared after a submit.
+        t.give("");
+        assert_eq!((t.field.text.as_str(), t.field.caret), ("", 0));
+        t.give("Hello");
+        assert_eq!((t.field.text.as_str(), t.field.caret), ("Hello", 5));
     }
 
     #[test]

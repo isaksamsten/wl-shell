@@ -18,6 +18,14 @@
 //!   that starts asking to be revealed (`Node::reveal`, not in
 //!   `State::revealed`) moves the offset of the innermost area it is in
 //!   as little as shows it whole (its top, if it is taller than the area).
+//! - An input is an inset field with its text (`State::inputs`, else its
+//!   value; bullets if secret), or its placeholder, muted, while empty.
+//!   The focused one (`State::focus`) has an accent border, its
+//!   selection, and its caret while that shows; it is scrolled sideways
+//!   to keep the caret in sight, and is left out of an image painted
+//!   `apart` (a live part), so typing repaints only it. Where a caret can
+//!   go in each input painted is in `Rendered::fields`, for the host's
+//!   clicks.
 //!
 //! The result is an image and, per node the host tracks (interactive
 //! ones, and keyed ones with a `hover` look), its key and rect.
@@ -82,6 +90,49 @@ pub struct State {
     pub values: Vec<(String, f64)>,
     /// For live values (`Live::at`'s clock); 0: show them as given.
     pub now: f64,
+    /// The inputs' texts as the host has them, by key (else their
+    /// values show).
+    pub inputs: Vec<(String, String)>,
+    /// The input with the caret.
+    pub focus: Option<Caret>,
+}
+
+/// The caret in an input: where it is, what is selected, and how far
+/// the input is scrolled sideways.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Caret {
+    pub key: String,
+    /// Byte indices of its text: the caret, and the selection's other
+    /// end (the caret's, if nothing is selected).
+    pub caret: usize,
+    pub anchor: usize,
+    /// Logical pixels: the last `FieldInfo::scroll`.
+    pub scroll: f32,
+    /// The caret is drawn (it blinks).
+    pub shown: bool,
+}
+
+/// Where a caret can go in an input, as painted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldInfo {
+    pub key: String,
+    /// How far its text is scrolled sideways, logical pixels.
+    pub scroll: f32,
+    /// Byte indices of its text and their x, logical pixels from the
+    /// text's start (unscrolled), in order, its end included. The text
+    /// starts `layout::input_padding().0` into the input's rect.
+    pub edges: Vec<(usize, f32)>,
+}
+
+impl FieldInfo {
+    /// The byte index nearest `x`, logical pixels from the input's left
+    /// edge, with the text `pad` in.
+    pub fn index_at(&self, x: f32, pad: f32) -> usize {
+        let at = x - pad + self.scroll;
+        (self.edges.iter())
+            .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
+            .map_or(0, |e| e.0)
+    }
 }
 
 /// What to paint.
@@ -191,6 +242,8 @@ pub struct Rendered {
     pub revealed: Vec<String>,
     /// Unix second when the first visible timestamp needs updating.
     pub time_due: Option<i64>,
+    /// The inputs painted, in tree order.
+    pub fields: Vec<FieldInfo>,
 }
 
 /// Lay `req.tree` out and paint it.
@@ -231,6 +284,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         scroll: Vec::new(),
         wall: std::cell::OnceCell::new(),
         time_due: None,
+        fields: Vec::new(),
         visible: Rect {
             x: 0.0,
             y: 0.0,
@@ -265,6 +319,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         scroll,
         revealed,
         time_due: p.time_due,
+        fields: std::mem::take(&mut p.fields),
     }
 }
 
@@ -294,7 +349,7 @@ fn text_spec(theme: &Theme, n: &Node) -> Option<(f32, u16, Option<u32>)> {
 }
 
 /// One line's height for a font size.
-fn line_height(size: f32) -> f32 {
+pub(super) fn line_height(size: f32) -> f32 {
     (size * 1.3).ceil()
 }
 
@@ -763,6 +818,7 @@ struct Painter<'a> {
     scroll: Vec<(String, f32)>,
     wall: std::cell::OnceCell<jiff::ZonedDateTime>,
     time_due: Option<i64>,
+    fields: Vec<FieldInfo>,
     visible: Rect,
 }
 
@@ -790,6 +846,146 @@ impl Painter<'_> {
         (self.state.values.iter())
             .find(|(k, _)| k == key)
             .map(|(_, v)| *v)
+    }
+
+    /// The caret, if `n` is the input that has it.
+    fn caret_of(&self, n: &Node) -> Option<&Caret> {
+        let c = self.state.focus.as_ref()?;
+        (matches!(n.kind, Kind::Input { enabled: true, .. }) && n.key.as_ref() == Some(&c.key))
+            .then_some(c)
+    }
+
+    fn focused(&self, n: &Node) -> bool {
+        self.caret_of(n).is_some()
+    }
+
+    /// Paint input `n` in `r` (pixels; `rect`, logical), its corners
+    /// `rad` round, over its background: its text and, if it has the
+    /// caret, its selection, caret and accent border.
+    #[allow(clippy::too_many_arguments)]
+    fn input(
+        &mut self,
+        pm: &mut Pixmap,
+        n: &Node,
+        rect: Rect,
+        r: (f32, f32, f32, f32),
+        rad: f32,
+        fg: u32,
+        alpha: f32,
+    ) {
+        let Kind::Input {
+            value,
+            placeholder,
+            secret,
+            ..
+        } = &n.kind
+        else {
+            return;
+        };
+        let (s, theme) = (self.s, self.theme);
+        let caret = self.caret_of(n).cloned();
+        let key = n.key.as_deref();
+        let text = (self.state.inputs.iter())
+            .find(|(k, _)| Some(k.as_str()) == key)
+            .map_or(value.as_str(), |(_, t)| t.as_str());
+        let (shown, starts) = shown_text(text, *secret);
+        let size = theme.font_size.max(1.0) * s;
+        let line_h = line_height(size);
+        let buffer = shape(
+            self.text,
+            &shown,
+            &theme.font,
+            size,
+            400,
+            None,
+            TextAlign::Start,
+            None,
+        );
+        // Where a caret can go, in the text's bytes, logical pixels.
+        let edges: Vec<(usize, f32)> = (crate::text::caret_edges(&buffer).into_iter())
+            .map(|(i, x)| (real_index(&starts, i, text.len()), x / s))
+            .collect();
+        let (pad, _) = layout::input_padding(theme);
+        let room = (rect.w - 2.0 * pad - 1.0).max(0.0);
+        let text_w = edges.last().map_or(0.0, |e| e.1);
+        let scroll = match &caret {
+            Some(c) => {
+                let cx = x_at(&edges, c.caret);
+                c.scroll.min(cx).max(cx - room)
+            }
+            None => 0.0,
+        }
+        .clamp(0.0, (text_w - room).max(0.0));
+        if let Some(key) = key {
+            self.fields.push(FieldInfo {
+                key: key.to_string(),
+                scroll,
+                edges: edges.clone(),
+            });
+        }
+        // The text is cut to the field, inside its padding.
+        let (ix, iw) = ((r.0 + pad * s).round(), (r.2 - 2.0 * pad * s).ceil());
+        let Some(mut layer) = Pixmap::new(iw.max(1.0) as u32, r.3.ceil().max(1.0) as u32) else {
+            return;
+        };
+        let x0 = -scroll * s;
+        let y0 = ((r.3 - line_h) / 2.0).round();
+        if let Some(c) = &caret
+            && c.anchor != c.caret
+        {
+            let (a, b) = (x_at(&edges, c.anchor), x_at(&edges, c.caret));
+            let sel = (x0 + a.min(b) * s, y0, (a - b).abs() * s, line_h);
+            let tint = (theme.get(ThemeColor::Accent) & !0xff) | 0x66;
+            fill_rounded(&mut layer, sel, 0.0, fade(tint, alpha));
+        }
+        let (b, x, rgba) = match placeholder {
+            Some(p) if text.is_empty() => {
+                let b = shape(
+                    self.text,
+                    p,
+                    &theme.font,
+                    size,
+                    400,
+                    None,
+                    TextAlign::Start,
+                    None,
+                );
+                (b, 0.0, theme.get(ThemeColor::Muted))
+            }
+            _ => (buffer, x0, fg),
+        };
+        // cosmic-text draws glyphs without their color's alpha: drawn
+        // opaque on a layer of their own, which brings the alpha.
+        if let Some(mut glyphs) = Pixmap::new(layer.width(), layer.height()) {
+            draw_text(self.text, &mut glyphs, &b, x, y0, rgba | 0xff);
+            let paint = PixmapPaint {
+                opacity: (rgba & 0xff) as f32 / 255.0 * alpha,
+                ..PixmapPaint::default()
+            };
+            layer.draw_pixmap(0, 0, glyphs.as_ref(), &paint, Transform::identity(), None);
+        }
+        if let Some(c) = &caret
+            && c.shown
+        {
+            let x = (x0 + x_at(&edges, c.caret) * s).round();
+            let bar = (x, y0, s.round().max(1.0), line_h);
+            fill_rounded(&mut layer, bar, 0.0, fade(fg, alpha));
+        }
+        pm.draw_pixmap(
+            ix as i32,
+            r.1.round() as i32,
+            layer.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        if caret.is_some() {
+            let accent = fade(theme.get(ThemeColor::Accent), alpha);
+            stroke_rounded(pm, r, rad, 1.5 * s, accent);
+        } else if n.look.border.is_none() {
+            let border = fade(theme.get(ThemeColor::Border), alpha);
+            stroke_rounded(pm, r, rad, s, border);
+        }
     }
 
     /// Scroll area `i`'s (`rect`) offset `offset`, moved to show the
@@ -854,7 +1050,8 @@ impl Painter<'_> {
         let enabled = match n.kind {
             Kind::Button { enabled, .. }
             | Kind::Slider { enabled, .. }
-            | Kind::Toggle { enabled, .. } => enabled,
+            | Kind::Toggle { enabled, .. }
+            | Kind::Input { enabled, .. } => enabled,
             _ => true,
         };
         if live
@@ -879,14 +1076,21 @@ impl Painter<'_> {
                 press: n.handlers.click
                     || matches!(
                         n.kind,
-                        Kind::Button { .. } | Kind::Slider { .. } | Kind::Toggle { .. }
+                        Kind::Button { .. }
+                            | Kind::Slider { .. }
+                            | Kind::Toggle { .. }
+                            | Kind::Input { .. }
                     ),
             });
         }
         // Painted on its own by the host, as it moves.
         let moves = match self.sheets_only {
             true => matches!(n.kind, Kind::Canvas { anim: Some(_), .. }),
-            false => n.kind.moves() || matches!(n.kind, Kind::Time { .. } if n.children.is_empty()),
+            false => {
+                n.kind.moves()
+                    || matches!(n.kind, Kind::Time { .. } if n.children.is_empty())
+                    || self.focused(n)
+            }
         };
         // A still leaf over one left out goes on a layer of its own too,
         // above it: painted into the image, it would end up under it.
@@ -939,6 +1143,10 @@ impl Painter<'_> {
                 if filled {
                     fg = theme.get(ThemeColor::AccentText);
                 }
+            }
+            Kind::Input { .. } => {
+                background = background.or(Some(theme.get(ThemeColor::Inset)));
+                radius = radius.or(Some(theme.radius * 0.75 * s));
             }
             _ => {}
         }
@@ -1193,6 +1401,7 @@ impl Painter<'_> {
                     }
                 }
             }
+            Kind::Input { .. } => self.input(pm, n, rect, r, rad, fg, alpha),
             _ => {}
         }
         // The children; a scroll area's on a layer of their own, cut to
@@ -1328,6 +1537,39 @@ fn clip(pm: &Pixmap, r: (f32, f32, f32, f32)) -> Option<Mask> {
     let path = crate::doc::rounded(r.0, r.1, r.2, r.3, 0.0)?;
     mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
     Some(mask)
+}
+
+/// An input's `text` as shown: on one line (control characters as
+/// spaces), or bullets if `secret`; and per char shown, where it starts
+/// in what is shown and in `text`.
+fn shown_text(text: &str, secret: bool) -> (String, Vec<(usize, usize)>) {
+    let mut shown = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(text.len() + 1);
+    for (i, c) in text.char_indices() {
+        starts.push((shown.len(), i));
+        shown.push(match c {
+            _ if secret => '•',
+            c if c.is_control() => ' ',
+            c => c,
+        });
+    }
+    (shown, starts)
+}
+
+/// Byte `i` of a shown text in the text it shows (`len` long).
+fn real_index(starts: &[(usize, usize)], i: usize, len: usize) -> usize {
+    match starts.binary_search_by_key(&i, |s| s.0) {
+        Ok(k) => starts[k].1,
+        Err(k) => starts.get(k).map_or(len, |s| s.1),
+    }
+}
+
+/// The x of a caret at byte `at` (`edges` from `FieldInfo`).
+fn x_at(edges: &[(usize, f32)], at: usize) -> f32 {
+    (edges.iter())
+        .find(|e| e.0 >= at)
+        .or(edges.last())
+        .map_or(0.0, |e| e.1)
 }
 
 /// `v` between `min` and `max`, 0 to 1.

@@ -506,11 +506,12 @@ pub struct Handlers {
     pub commit: bool,
     pub link: bool,
     pub swipe: bool,
+    pub submit: bool,
 }
 
 impl Handlers {
     pub fn any(&self) -> bool {
-        self.click || self.change || self.commit || self.link || self.swipe
+        self.click || self.change || self.commit || self.link || self.swipe || self.submit
     }
 }
 
@@ -627,6 +628,18 @@ pub enum Kind {
         /// Ms a new value takes to ease in.
         transition: f32,
     },
+    /// A one-line text field. The host edits its text: `value` replaces
+    /// what is typed only when it differs from the value given last.
+    Input {
+        value: String,
+        /// Shown, muted, while it is empty.
+        placeholder: Option<String>,
+        /// Drawn as bullets, and never copied.
+        secret: bool,
+        enabled: bool,
+        /// Takes the caret when its surface gets the keyboard.
+        autofocus: bool,
+    },
 }
 
 impl Kind {
@@ -651,6 +664,7 @@ impl Kind {
             Kind::Slider { .. } => "slider",
             Kind::Toggle { .. } => "toggle",
             Kind::Progress { .. } => "progress",
+            Kind::Input { .. } => "input",
         }
     }
 
@@ -659,7 +673,11 @@ impl Kind {
     pub fn interactive(&self) -> bool {
         matches!(
             self,
-            Kind::Button { .. } | Kind::Slider { .. } | Kind::Toggle { .. } | Kind::Scroll
+            Kind::Button { .. }
+                | Kind::Slider { .. }
+                | Kind::Toggle { .. }
+                | Kind::Scroll
+                | Kind::Input { .. }
         )
     }
 
