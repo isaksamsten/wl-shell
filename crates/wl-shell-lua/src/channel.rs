@@ -56,14 +56,18 @@ impl Axis {
 }
 
 /// The tile `icon(tile)` draws for: the magnified size in logical pixels
-/// (`span` long along the dock), and the output's scale.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// (`span` long along the dock), the output's scale, and, for a plugin
+/// drawn per output (`per_output = true`), which output it is on.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     pub w: f64,
     pub h: f64,
     pub span: crate::caps::Span,
     pub axis: Axis,
     pub scale: i32,
+    /// The output's connector name (`DP-1`), else the dock's name for
+    /// it; None for a plugin with one icon for every dock.
+    pub output: Option<String>,
 }
 
 /// What is asked. Widgets ask for their label, icon and popup and tell

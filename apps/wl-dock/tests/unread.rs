@@ -89,6 +89,7 @@ impl Plugin {
             span: wl_shell_lua::Span::Normal,
             axis: Axis::Horizontal,
             scale: 1,
+            output: None,
         };
         let ticket = self.rt.request("u", RequestKind::Icon(tile), WAIT).unwrap();
         let end = Instant::now() + WAIT;

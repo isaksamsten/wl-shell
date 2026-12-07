@@ -285,6 +285,7 @@ impl Plugin {
             span: wl_shell_lua::Span::Normal,
             axis: wl_shell_lua::Axis::Horizontal,
             scale: 1,
+            output: None,
         };
         match self.answer(RequestKind::Icon(tile)) {
             Reply::Icon(Some(tree)) => Stack::of(&tree),

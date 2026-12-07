@@ -435,6 +435,7 @@ impl State {
             t.set("span", tile.span.name())?;
             t.set("axis", tile.axis.name())?;
             t.set("scale", tile.scale)?;
+            t.set("output", tile.output.as_deref())?;
             let v = icon.call::<Value>(t)?;
             let mut builder = Builder::new(&self.lua)?;
             let tree = builder.root(v).map_err(mlua::Error::runtime)?;

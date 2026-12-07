@@ -232,7 +232,7 @@ use crate::trash;
 use crate::treeview::{self, TreeKey};
 use crate::view::{DockView, MenuEvent, Offer, Style};
 use crate::websuggest;
-use crate::widgets::{self, Asker, Effect, ItemRun, Widgets};
+use crate::widgets::{self, Asker, DockTile, Effect, ItemRun, Widgets};
 use crate::windowsearch;
 
 /// How long the launcher (or the activate surface) waits for the
@@ -1694,15 +1694,17 @@ impl WlDock {
         client.answer(Reply::Done);
     }
 
-    /// Give the docks the widgets' icons.
+    /// Give the docks the widgets' icons: every widget's, and per-output
+    /// widgets' own for each dock.
     fn show_widget_icons(&mut self) {
         for dock in &mut self.docks {
-            dock.set_widget_icons(self.widgets.icons());
+            dock.set_widget_icons(&self.widgets.icons_on(&dock.name));
         }
     }
 
     /// The tile widgets draw their icons for: the first dock's, at the
-    /// largest scale of any.
+    /// largest scale of any; and each dock's own, with its output's
+    /// name, for per-output widgets.
     fn sync_widget_tile(&mut self) {
         let base = self.docks.first().map(|d| {
             let mut base = d.tile_base();
@@ -1713,6 +1715,14 @@ impl WlDock {
             base
         });
         self.widgets.set_tile(base);
+        let docks = (self.docks.iter())
+            .map(|d| DockTile {
+                dock: d.name.clone(),
+                output: d.connector.clone().unwrap_or_else(|| d.name.clone()),
+                base: d.tile_base(),
+            })
+            .collect();
+        self.widgets.set_docks(docks);
     }
 
     /// Give the docks the widgets' labels.
@@ -4403,7 +4413,7 @@ impl WlDock {
                             self.launching.iter().map(|l| l.app_id.clone()).collect();
                         dock.set_launching(&apps);
                         dock.set_widget_names(self.widgets.labels());
-                        dock.set_widget_icons(self.widgets.icons());
+                        dock.set_widget_icons(&self.widgets.icons_on(&dock.name));
                         dock.set_attentions(&self.widgets.attentions());
                         self.docks.push(dock);
                     }

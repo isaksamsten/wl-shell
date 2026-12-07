@@ -321,6 +321,7 @@ impl Plugins {
             span,
             axis: Axis::Horizontal,
             scale: 1,
+            output: None,
         };
         match self.request(id, RequestKind::Icon(tile)) {
             Ok(Reply::Icon(tree)) => tree,

@@ -1125,13 +1125,14 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 
 The plugin table also takes these keys:
 
-| Key        | Meaning                                                                                                                                                                                                                                     |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `span`     | The tile's length along the dock: `'normal'` (square, the default), `'wide'` (1.5 icons) or `'extra-wide'` (2 icons), or per dock direction `{ horizontal = 'extra-wide', vertical = 'normal' }`. Change it at run time with `dock.span()`. |
-| `popup_on` | What opens the popup: `'hover'` (default) or `'click'`. See [`popup()`](#popup). On an app's item the popup always opens on hover.                                                                                                          |
-| `api`      | The API version the plugin was written for. If given, it must be `1`.                                                                                                                                                                       |
-| `topics`   | The message topics it takes (letters, digits, `.`, `-` and `_`), with a `[plugin.<name>]` table. See [Messages](#messages).                                                                                                                 |
-| `services` | The D-Bus names it owns with `bus:own`, with a `[plugin.<name>]` table. See [D-Bus services](#d-bus-services).                                                                                                                              |
+| Key          | Meaning                                                                                                                                                                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `span`       | The tile's length along the dock: `'normal'` (square, the default), `'wide'` (1.5 icons) or `'extra-wide'` (2 icons), or per dock direction `{ horizontal = 'extra-wide', vertical = 'normal' }`. Change it at run time with `dock.span()`. |
+| `popup_on`   | What opens the popup: `'hover'` (default) or `'click'`. See [`popup()`](#popup). On an app's item the popup always opens on hover.                                                                                                          |
+| `per_output` | `true`: `icon(tile)` is asked once for each dock, with that dock's tile and `tile.output`, and each dock shows its own tree. See [`icon(tile)`](#icontile).                                                                                 |
+| `api`        | The API version the plugin was written for. If given, it must be `1`.                                                                                                                                                                       |
+| `topics`     | The message topics it takes (letters, digits, `.`, `-` and `_`), with a `[plugin.<name>]` table. See [Messages](#messages).                                                                                                                 |
+| `services`   | The D-Bus names it owns with `bus:own`, with a `[plugin.<name>]` table. See [D-Bus services](#d-bus-services).                                                                                                                              |
 
 `actions` adds [launcher actions](#launcher-actions), and `sources`
 [launcher sources](#launcher-sources).
@@ -1140,18 +1141,35 @@ The plugin table also takes these keys:
 
 `tile` describes the space the icon gets:
 
-| Field   | Meaning                                                           |
-| ------- | ----------------------------------------------------------------- |
-| `w`,`h` | The magnified size, in logical pixels (`w` is longer with a span) |
-| `span`  | The tile's span: `'normal'`, `'wide'` or `'extra-wide'`           |
-| `axis`  | `'horizontal'` (bottom dock) or `'vertical'` (side dock)          |
-| `scale` | The output's scale factor                                         |
+| Field    | Meaning                                                                                                                  |
+| -------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `w`,`h`  | The magnified size, in logical pixels (`w` is longer with a span)                                                        |
+| `span`   | The tile's span: `'normal'`, `'wide'` or `'extra-wide'`                                                                  |
+| `axis`   | `'horizontal'` (bottom dock) or `'vertical'` (side dock)                                                                 |
+| `scale`  | The output's scale factor                                                                                                |
+| `output` | With `per_output = true`: the dock's output, by its connector name (`'DP-1'`, as niri and sway call it); otherwise `nil` |
 
 The dock lays the tree out again for each dock's size when it paints, so one
 tree works on every output. Use `tile` for proportions, such as a corner
 radius of `math.min(tile.w, tile.h) * 0.2`, not for absolute sizes. Icon
 trees are only drawn: clicks on an item go to the item, so handlers in an
 icon tree are never called.
+
+A plugin that shows something different on each monitor, such as that
+monitor's workspaces, sets `per_output = true`. Then `icon(tile)` is called
+once for every dock, after each `dock.redraw()` and whenever the docks
+change, with that dock's own tile and its `output`. Each dock shows the tree
+it got. Keep each call cheap: it runs once per monitor.
+
+```lua
+return {
+  per_output = true,
+  icon = function(tile)
+    local ws = active[tile.output]   -- kept up to date from the compositor's IPC
+    return ui.text{ ws and ws.name or '?', style = 'title', align = 'center' }
+  end,
+}
+```
 
 #### `popup()`
 

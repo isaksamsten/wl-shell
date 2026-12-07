@@ -24,7 +24,10 @@
 //!
 //! The tile `icon(tile)` gets is the first dock's, magnified, at the
 //! largest scale of any dock: the tree is laid out again for each dock's
-//! own size when it is painted, so one tree serves them all.
+//! own size when it is painted, so one tree serves them all. A plugin
+//! with `per_output = true` is asked once per dock instead, with that
+//! dock's tile and its output's name (`tile.output`), and each dock
+//! shows its own tree (`icons_on`).
 //!
 //! An app's widget knows the app by its names (`dock.app`): its ID and
 //! configured name from the start, and the desktop entry it matched (and
@@ -82,7 +85,7 @@ use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
     AppInfo, Attention, Axis, Choice, Event, InstanceSpec, Item, Message, MessageReply, Pending,
     PopupOn, Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl,
-    Span, Spans, Tile, Topic, View,
+    Span, Spans, Ticket, Tile, Topic, View,
 };
 use wl_shell_render::icons::AppEntry;
 
@@ -150,6 +153,23 @@ pub fn instance_key(instance: &str) -> Option<String> {
         ("app", app) => Some(app.to_string()),
         ("widget", name) => Some(dock::widget_key(name)),
         _ => None,
+    }
+}
+
+/// The tile an icon `span` long is drawn for on `base`, on `output`.
+fn tile_for(span: Span, base: &TileBase, output: Option<String>) -> Tile {
+    let long = base.size * span.icons();
+    let (w, h) = match base.axis {
+        Axis::Horizontal => (long, base.size),
+        Axis::Vertical => (base.size, long),
+    };
+    Tile {
+        w,
+        h,
+        span,
+        axis: base.axis,
+        scale: base.scale,
+        output,
     }
 }
 
@@ -411,6 +431,15 @@ pub struct TileBase {
     pub scale: i32,
 }
 
+/// A dock that per-output widgets draw an icon for: its name (unique
+/// among the docks), the output name plugins get, and its tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockTile {
+    pub dock: String,
+    pub output: String,
+    pub base: TileBase,
+}
+
 /// A widget's icon: its tree, and a version that changes with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WidgetIcon {
@@ -439,6 +468,14 @@ pub struct Widgets {
     labels: BTreeMap<String, String>,
     /// Their icons, by their items' keys.
     icons: BTreeMap<String, WidgetIcon>,
+    /// The icons of per-output widgets, by dock name, then item key.
+    icons_on: BTreeMap<String, BTreeMap<String, WidgetIcon>>,
+    /// The docks per-output widgets draw for.
+    docks: Vec<DockTile>,
+    /// The open per-output icon requests, by (instance, dock), and
+    /// which (instance, dock) each request is for.
+    icon_tickets: HashMap<(String, String), Ticket>,
+    icon_asks: HashMap<RequestId, (String, String)>,
     /// Their spans, by their items' keys (the ones that aren't normal).
     spans: BTreeMap<String, Spans>,
     versions: u64,
@@ -499,11 +536,38 @@ impl Widgets {
         let kept = |i: &str| ids.iter().any(|id| id == i);
         self.registry.retain(kept);
         self.pending.retain(kept);
-        let before = (self.labels.len(), self.icons.len(), self.spans.len());
+        let before = (
+            self.labels.len(),
+            self.icons.len(),
+            self.spans.len(),
+            self.on_count(),
+        );
         self.labels.retain(|key, _| kept(&key_instance(key)));
         self.icons.retain(|key, _| kept(&key_instance(key)));
         self.spans.retain(|key, _| kept(&key_instance(key)));
-        before != (self.labels.len(), self.icons.len(), self.spans.len())
+        for icons in self.icons_on.values_mut() {
+            icons.retain(|key, _| kept(&key_instance(key)));
+        }
+        self.icon_tickets.retain(|(instance, _), t| {
+            let k = kept(instance);
+            if !k {
+                t.cancel();
+            }
+            k
+        });
+        self.icon_asks.retain(|_, (instance, _)| kept(instance));
+        before
+            != (
+                self.labels.len(),
+                self.icons.len(),
+                self.spans.len(),
+                self.on_count(),
+            )
+    }
+
+    /// How many per-output icons there are, on every dock.
+    fn on_count(&self) -> usize {
+        self.icons_on.values().map(|i| i.len()).sum()
     }
 
     /// The file at `path` changed.
@@ -526,7 +590,8 @@ impl Widgets {
     /// (with new versions, so they are painted again); true if any are.
     pub fn image_arrived(&mut self, src: &str) -> bool {
         let mut any = false;
-        for icon in self.icons.values_mut() {
+        let on = self.icons_on.values_mut().flat_map(|i| i.values_mut());
+        for icon in self.icons.values_mut().chain(on) {
             if icon.tree.shows_image(src) {
                 self.versions += 1;
                 icon.version = self.versions;
@@ -541,9 +606,20 @@ impl Widgets {
         &self.labels
     }
 
-    /// The widgets' icons, by their items' keys.
+    /// The widgets' icons, by their items' keys (but per-output ones).
+    #[cfg(test)]
     pub fn icons(&self) -> &BTreeMap<String, WidgetIcon> {
         &self.icons
+    }
+
+    /// The icons the dock `dock` shows, by their items' keys: every
+    /// widget's, with per-output widgets' own trees for it.
+    pub fn icons_on(&self, dock: &str) -> BTreeMap<String, WidgetIcon> {
+        let mut icons = self.icons.clone();
+        if let Some(own) = self.icons_on.get(dock) {
+            icons.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        icons
     }
 
     /// The span of the tile of the item `key` on a dock along `axis`.
@@ -554,14 +630,15 @@ impl Widgets {
         })
     }
 
-    /// The docks' tile changed: icons are asked for again.
+    /// The docks' tile changed: icons (but per-output ones) are asked for
+    /// again.
     pub fn set_tile(&mut self, tile: Option<TileBase>) {
         if tile == self.tile {
             return;
         }
         self.tile = tile;
         let instances: Vec<String> = (self.registry.widgets())
-            .filter(|(_, w)| w.icon)
+            .filter(|(_, w)| w.icon && !w.per_output)
             .map(|(i, _)| i.to_string())
             .collect();
         for instance in instances {
@@ -569,34 +646,114 @@ impl Widgets {
         }
     }
 
-    /// Ask `instance` for its icon, if it has one and there is a tile.
-    fn ask_icon(&mut self, instance: &str) {
-        let wants = self.registry.widget(instance).is_some_and(|w| w.icon);
-        let (Some(key), Some(base), true) = (instance_key(instance), self.tile, wants) else {
+    /// The docks per-output widgets draw for changed: those widgets'
+    /// icons are asked for again, and gone docks' are dropped.
+    pub fn set_docks(&mut self, docks: Vec<DockTile>) {
+        if docks == self.docks {
             return;
-        };
-        let span = self.span(&key, base.axis);
-        let long = base.size * span.icons();
-        let (w, h) = match base.axis {
-            Axis::Horizontal => (long, base.size),
-            Axis::Vertical => (base.size, long),
-        };
-        let tile = Tile {
-            w,
-            h,
-            span,
-            axis: base.axis,
-            scale: base.scale,
-        };
-        if let Some(runtime) = &self.runtime
-            && let Some(ticket) = runtime.request(instance, RequestKind::Icon(tile), ICON_TIMEOUT)
-        {
-            self.pending.insert(instance, ticket);
+        }
+        self.docks = docks;
+        let docks = &self.docks;
+        let there = |dock: &str| docks.iter().any(|d| d.dock == dock);
+        self.icons_on.retain(|dock, _| there(dock));
+        self.icon_tickets.retain(|(_, dock), t| {
+            let k = there(dock);
+            if !k {
+                t.cancel();
+            }
+            k
+        });
+        self.icon_asks.retain(|_, (_, dock)| there(dock));
+        let instances: Vec<String> = (self.registry.widgets())
+            .filter(|(_, w)| w.icon && w.per_output)
+            .map(|(i, _)| i.to_string())
+            .collect();
+        for instance in instances {
+            self.ask_icon(&instance);
         }
     }
 
+    /// Ask `instance` for its icon, if it has one and there is a tile:
+    /// once, or once per dock if it is drawn per output.
+    fn ask_icon(&mut self, instance: &str) {
+        let Some(w) = self.registry.widget(instance) else {
+            return;
+        };
+        let per_output = w.per_output;
+        let Some(key) = instance_key(instance).filter(|_| w.icon) else {
+            return;
+        };
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        if !per_output {
+            let Some(base) = &self.tile else {
+                return;
+            };
+            let tile = tile_for(self.span(&key, base.axis), base, None);
+            if let Some(ticket) = runtime.request(instance, RequestKind::Icon(tile), ICON_TIMEOUT) {
+                self.pending.insert(instance, ticket);
+            }
+            return;
+        }
+        for d in &self.docks {
+            let tile = tile_for(
+                self.span(&key, d.base.axis),
+                &d.base,
+                Some(d.output.clone()),
+            );
+            let Some(ticket) = runtime.request(instance, RequestKind::Icon(tile), ICON_TIMEOUT)
+            else {
+                continue;
+            };
+            let at = (instance.to_string(), d.dock.clone());
+            self.icon_asks.insert(ticket.id, at.clone());
+            // A newer request supersedes the last.
+            if let Some(old) = self.icon_tickets.insert(at, ticket) {
+                old.cancel();
+                self.icon_asks.remove(&old.id);
+            }
+        }
+    }
+
+    /// Set (or with None, drop) the icon of per-output `instance`'s item
+    /// on the dock `dock`; true if it changed.
+    fn set_icon_on(&mut self, instance: &str, dock: &str, tree: Option<Arc<Node>>) -> bool {
+        let Some(key) = instance_key(instance) else {
+            return false;
+        };
+        let icons = self.icons_on.entry(dock.to_string()).or_default();
+        match tree {
+            Some(t) if icons.get(&key).is_some_and(|i| i.tree == t) => false,
+            Some(tree) => {
+                self.versions += 1;
+                let version = self.versions;
+                icons.insert(key, WidgetIcon { version, tree });
+                true
+            }
+            None => icons.remove(&key).is_some(),
+        }
+    }
+
+    /// Drop the icons of `instance`'s item of the kind it no longer
+    /// draws: per output (if `per_output` is false) or shared; true if
+    /// any went.
+    fn drop_other_icons(&mut self, instance: &str, per_output: bool) -> bool {
+        let Some(key) = instance_key(instance) else {
+            return false;
+        };
+        if per_output {
+            return self.icons.remove(&key).is_some();
+        }
+        let mut any = false;
+        for icons in self.icons_on.values_mut() {
+            any |= icons.remove(&key).is_some();
+        }
+        any
+    }
+
     /// Set (or with None, drop) the icon of `instance`'s item; true if it
-    /// changed.
+    /// changed. None also drops its per-output icons.
     fn set_icon(&mut self, instance: &str, tree: Option<Arc<Node>>) -> bool {
         let Some(key) = instance_key(instance) else {
             return false;
@@ -609,7 +766,13 @@ impl Widgets {
                 self.icons.insert(key, WidgetIcon { version, tree });
                 true
             }
-            None => self.icons.remove(&key).is_some(),
+            None => {
+                let mut any = self.icons.remove(&key).is_some();
+                for icons in self.icons_on.values_mut() {
+                    any |= icons.remove(&key).is_some();
+                }
+                any
+            }
         }
     }
 
@@ -983,6 +1146,9 @@ impl Widgets {
                 // A reloaded plugin may have no label or icon anymore.
                 fx.labels = !widget.label && self.set_label(&instance, None);
                 fx.icons = !widget.icon && self.set_icon(&instance, None);
+                // Drawn per output or not since it reloaded: the other
+                // kind's icons go.
+                fx.icons |= self.drop_other_icons(&instance, widget.per_output);
                 self.sources_changed(&instance, &mut fx);
             }
             Event::Failed { instance, .. } => {
@@ -1016,6 +1182,22 @@ impl Widgets {
             }
             Event::Answer(answer) => {
                 let id = answer.id;
+                // A per-output icon: for one dock, if it is still the
+                // latest asked for there and on time.
+                if let Some(at) = self.icon_asks.remove(&id) {
+                    let current = (self.icon_tickets.get(&at))
+                        .is_some_and(|t| t.id == id && Instant::now() <= t.deadline);
+                    if current {
+                        self.icon_tickets.remove(&at);
+                        let tree = match answer.result {
+                            Ok(Reply::Icon(tree)) => tree,
+                            // The app's own icon, while it fails.
+                            _ => None,
+                        };
+                        fx.icons = self.set_icon_on(&at.0, &at.1, tree);
+                    }
+                    return fx;
+                }
                 if let Some((instance, view, until)) = self.trees.remove(&id) {
                     if Instant::now() <= until {
                         self.tree_arrived(&instance, view, answer.result, &mut fx);
@@ -3059,10 +3241,11 @@ mod tests {
             span: Span::ExtraWide,
             axis: Axis::Horizontal,
             scale: 1,
+            output: None,
         };
         let tree = Arc::new(Node::text("x"));
         let answer = |w: &mut Widgets, tree: Option<Arc<Node>>| {
-            let (req, ticket) = Request::new(RequestKind::Icon(tile), ICON_TIMEOUT);
+            let (req, ticket) = Request::new(RequestKind::Icon(tile.clone()), ICON_TIMEOUT);
             w.pending.insert("app:a", ticket);
             w.event(Event::Answer(Answer {
                 instance: "app:a".into(),
@@ -3093,6 +3276,94 @@ mod tests {
         assert!(fx.icons && fx.spans);
         assert!(w.icons().is_empty());
         assert_eq!(w.span("a", Axis::Horizontal), Span::Normal);
+    }
+
+    /// A plugin with `per_output = true` is asked for an icon per dock,
+    /// with each one's output, and each dock shows its own.
+    #[test]
+    fn per_output_icons() {
+        let dir = std::env::temp_dir().join(format!("wl-dock-per-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ws.lua"),
+            "return { per_output = true,
+                      icon = function(tile) return dock.ui.text{ tile.output .. ' ' .. tile.w } end }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("one.lua"),
+            "return { icon = function(tile) return dock.ui.text{ tostring(tile.output) } end }",
+        )
+        .unwrap();
+        let c = parse(&format!(
+            "[widget.ws]\nplugin = 'ws'\n[plugin.ws]\npath = '{0}/ws.lua'\n\
+             [widget.one]\nplugin = 'one'\n[plugin.one]\npath = '{0}/one.lua'\n",
+            dir.display()
+        ));
+        let (send, recv) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let mut w = Widgets::default();
+        w.start(move |e| {
+            let _ = send.lock().unwrap().send(e);
+        })
+        .unwrap();
+        let base = |size| TileBase {
+            size,
+            axis: Axis::Horizontal,
+            scale: 1,
+        };
+        w.set_tile(Some(base(48.0)));
+        w.set_docks(vec![
+            DockTile {
+                dock: "a".into(),
+                output: "DP-1".into(),
+                base: base(48.0),
+            },
+            DockTile {
+                dock: "b".into(),
+                output: "HDMI-A-1".into(),
+                base: base(64.0),
+            },
+        ]);
+        w.configure(specs(&c, None, &["ws".to_string(), "one".to_string()]));
+        let (ws, one) = (dock::widget_key("ws"), dock::widget_key("one"));
+        let text = |w: &Widgets, dock: &str, key: &str| {
+            (w.icons_on(dock).get(key)).and_then(|i| match &i.tree.kind {
+                wl_shell_lua::ui::Kind::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
+            while !done(w) {
+                let e = recv.recv_timeout(end - Instant::now()).expect("in time");
+                if let Event::Failed { instance, error } = &e {
+                    panic!("{instance}: {error}");
+                }
+                w.event(e);
+            }
+        };
+        until(&mut w, &|w| {
+            text(w, "a", &ws).is_some()
+                && text(w, "b", &ws).is_some()
+                && text(w, "a", &one).is_some()
+        });
+        assert_eq!(text(&w, "a", &ws).as_deref(), Some("DP-1 48.0"));
+        assert_eq!(text(&w, "b", &ws).as_deref(), Some("HDMI-A-1 64.0"));
+        // Not per output: one tree for every dock, with no output.
+        assert_eq!(text(&w, "a", &one).as_deref(), Some("nil"));
+        assert_eq!(text(&w, "b", &one), text(&w, "a", &one));
+        assert!(!w.icons().contains_key(&ws));
+        // A dock goes: its icons go with it.
+        w.set_docks(vec![DockTile {
+            dock: "b".into(),
+            output: "HDMI-A-1".into(),
+            base: base(64.0),
+        }]);
+        assert!(text(&w, "a", &ws).is_none());
+        until(&mut w, &|w| w.icon_tickets.is_empty());
+        assert_eq!(text(&w, "b", &ws).as_deref(), Some("HDMI-A-1 64.0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The bundled clock's face, through the runtime, painted as the

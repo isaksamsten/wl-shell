@@ -3,8 +3,8 @@
 //!
 //! A plugin file returns one table. Widget hooks (`icon`, `label`,
 //! `popup`, `on_open`, `on_close`, `on_click`) sit at its top level or
-//! under `widget`, next to `span` and `popup_on`; `setup` at the top
-//! level (or under `widget`).
+//! under `widget`, next to `span`, `popup_on` and `per_output`; `setup`
+//! at the top level (or under `widget`).
 //! `actions` and `sources` are lists of tables for the launcher. An
 //! action has an `id`, a `name`, an `icon`, a `when` filter (see
 //! `subject.rs`), a `run(s, choice)` function and, optionally,
@@ -40,6 +40,9 @@ pub struct WidgetCaps {
     /// What opens the popup of a standalone widget (an app's always
     /// opens on hover, since a click is the app's).
     pub popup_on: PopupOn,
+    /// `per_output = true`: `icon(tile)` is asked once per dock, with
+    /// `tile.output`, and each dock shows its own tree.
+    pub per_output: bool,
 }
 
 /// What opens a widget's popup: `popup_on = 'hover' | 'click'`.
@@ -202,6 +205,11 @@ impl Capabilities {
             on_click: is_fn(&widget, "on_click"),
             span: span(&widget.get::<Value>("span").map_err(e)?)?,
             popup_on: popup_on(&widget.get::<Value>("popup_on").map_err(e)?)?,
+            per_output: match widget.get::<Value>("per_output").map_err(e)? {
+                Value::Nil => false,
+                Value::Boolean(b) => b,
+                v => return Err(format!("per_output: expected a boolean, got {}", show(&v))),
+            },
         };
         let any = caps.icon || caps.label || caps.popup || caps.on_click;
         let actions = list(plugin, "actions", |t| {
@@ -560,6 +568,16 @@ mod tests {
         assert_eq!(c.widget.unwrap().popup_on, PopupOn::Click);
         let e = caps("return { popup = function() end, popup_on = 'press' }").unwrap_err();
         assert!(e.contains("popup_on"), "{e}");
+    }
+
+    #[test]
+    fn per_output() {
+        let c = caps("return { icon = function() end }").unwrap();
+        assert!(!c.widget.unwrap().per_output);
+        let c = caps("return { widget = { icon = function() end, per_output = true } }").unwrap();
+        assert!(c.widget.unwrap().per_output);
+        let e = caps("return { icon = function() end, per_output = 'yes' }").unwrap_err();
+        assert!(e.contains("per_output"), "{e}");
     }
 
     #[test]
