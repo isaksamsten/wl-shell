@@ -1,5 +1,6 @@
--- Control: a control center on a dock tile. The tile shows the network,
--- Bluetooth, the volume and the battery at a glance. Hovering it shows
+-- Control: a control center on a dock tile. The tile is a small copy of
+-- the panel: the network, Bluetooth and the battery drawn to their
+-- levels, over the volume and brightness sliders. Hovering it shows
 -- quick toggles (Wi-Fi, Bluetooth, do not disturb, dark style, night
 -- light, keep awake, the power mode, the microphone, airplane mode, and
 -- your own) with the volume and brightness sliders. A click opens a
@@ -626,8 +627,9 @@ local function signal_icon(s)
 	return "network-wireless-signal-none-symbolic"
 end
 
--- What the network is: { icon, text, wifi (a Wi-Fi device exists) }, or
--- nil without NetworkManager.
+-- What the network is: { icon, text, wifi (a Wi-Fi device exists), kind
+-- (`wired`, `unplugged`, `off`, `wifi`, `connecting` or `offline`),
+-- strength (0 to 100, on Wi-Fi) }, or nil without NetworkManager.
 local function net_status()
 	if not net.up then
 		return nil
@@ -635,25 +637,37 @@ local function net_status()
 	local prim = net.actives[net.primary or ""]
 	local d = wifi_device()
 	if prim and prim.type == "802-3-ethernet" then
-		return { icon = "network-wired-symbolic", text = "Wired", wifi = d ~= nil }
+		return { icon = "network-wired-symbolic", text = "Wired", wifi = d ~= nil, kind = "wired" }
 	end
 	if d then
 		if not net.wifi or not net.hw then
-			return { icon = "network-wireless-disabled-symbolic", text = "Off", wifi = true }
+			return { icon = "network-wireless-disabled-symbolic", text = "Off", wifi = true, kind = "off" }
 		elseif d.state == K.ST_ACTIVATED then
 			local a = net.aps[d.ap or ""]
-			return { icon = signal_icon(a and a.strength or 0), text = a and a.ssid or "Connected", wifi = true }
+			local s = a and a.strength or 0
+			return {
+				icon = signal_icon(s),
+				text = a and a.ssid or "Connected",
+				wifi = true,
+				kind = "wifi",
+				strength = s,
+			}
 		elseif d.state and d.state >= K.ST_PREPARE and d.state < K.ST_ACTIVATED then
-			return { icon = "network-wireless-acquiring-symbolic", text = "Connecting…", wifi = true }
+			return {
+				icon = "network-wireless-acquiring-symbolic",
+				text = "Connecting…",
+				wifi = true,
+				kind = "connecting",
+			}
 		end
-		return { icon = "network-wireless-offline-symbolic", text = "Not connected", wifi = true }
+		return { icon = "network-wireless-offline-symbolic", text = "Not connected", wifi = true, kind = "offline" }
 	end
 	for _, dev in pairs(net.devices) do
 		if dev.type == K.DEV_ETHERNET and dev.state == K.ST_ACTIVATED then
-			return { icon = "network-wired-symbolic", text = "Wired" }
+			return { icon = "network-wired-symbolic", text = "Wired", kind = "wired" }
 		end
 	end
-	return { icon = "network-wired-disconnected-symbolic", text = "Offline" }
+	return { icon = "network-wired-disconnected-symbolic", text = "Offline", kind = "unplugged" }
 end
 
 local function wifi_set(on)
@@ -2368,58 +2382,382 @@ end
 
 -- -- trees: the tile and the label ------------------------------------------------
 
--- The status icons: network, Bluetooth, volume, battery.
-local function glyphs()
-	local g = {}
-	local s = net_status()
-	if s then
-		g[#g + 1] = s.icon
-	end
+-- The tile is a small copy of the panel: the network, Bluetooth and the
+-- battery drawn to their levels, and under them the volume and
+-- brightness bars. When a level changes, it slides there; while Wi-Fi
+-- connects or Bluetooth looks for devices, they pulse. Its glyphs are
+-- drawn on a 24 by 24 grid. (One table: a chunk has at most 200 locals.)
+--
+-- The canvas keeps one key, so the dock shows its old frames while it
+-- paints new ones (a new key would show nothing meanwhile: a flicker).
+-- A slide eases `t` from where it is (`t0`) to the end farther from it
+-- (`target`, 0 or 1), and the frames map that stretch
+-- onto the levels `from` to `to`. Eased in and out, its first moments,
+-- still on the old frames, barely move.
+local Tile = {
+	RED = "#e01b24",
+	ORANGE = "#ff7800",
+	GREEN = "#2ec27e",
+	KEY = "control:tile",
+	SLIDE = 0.35, -- seconds
+	FRAMES = 40,
+	LEVELS = { "vol", "light", "bat", "signal" },
+	key = nil, -- the levels, as text, to notice a change
+	from = nil,
+	to = nil,
+	t0 = 0,
+	target = 1,
+	at = 0,
+}
+
+-- What the tile shows; `levels` are 0 to 1.
+function Tile.state()
+	local s = { net = net_status() }
 	if bt_has() then
-		g[#g + 1] = bt_powered() and "bluetooth-active-symbolic" or "bluetooth-disabled-symbolic"
+		s.bt = { on = bt_powered(), devices = #bt_connected(), searching = bt_searching() }
 	end
+	s.airplane = s.net and s.net.kind == "off" and not (s.bt and s.bt.on)
 	local out = default_node(K.SINK)
-	if out then
-		g[#g + 1] = volume_icon(level(out), out.mute, false)
-	end
+	s.mute = out and out.mute
 	if bat_present() then
-		g[#g + 1] = bat_icon()
+		s.charging = bat.State == K.CHARGING
+		s.full = bat.State == K.FULL
 	end
-	if #g == 0 then
-		g[1] = "emblem-system-symbolic"
+	s.levels = {
+		vol = out and clamp(level(out) / opts.max_volume, 0, 1) or nil,
+		light = light.device and light_level() or nil,
+		bat = bat_present() and clamp(bat.Percentage / 100, 0, 1) or nil,
+		signal = s.net and s.net.strength and clamp(s.net.strength / 100, 0, 1) or nil,
+	}
+	s.pulse = (s.net and s.net.kind == "connecting") or (s.bt and s.bt.on and s.bt.searching) or false
+	return s
+end
+
+function Tile.mix(a, b, p)
+	if a == nil or b == nil then
+		return b
 	end
-	return g
+	return a + (b - a) * p
+end
+
+-- The levels `from` to `to` at `p` (0 to 1).
+function Tile.between(from, to, p)
+	local out = {}
+	for _, k in ipairs(Tile.LEVELS) do
+		out[k] = Tile.mix(from[k], to[k], p)
+	end
+	return out
+end
+
+-- The dock's `in-out` easing.
+function Tile.ease(p)
+	p = clamp(p, 0, 1)
+	if p < 0.5 then
+		return 4 * p * p * p
+	end
+	local q = -2 * p + 2
+	return 1 - q * q * q / 2
+end
+
+-- The levels the frame at `t` shows.
+function Tile.levels_at(t)
+	local span = Tile.target - Tile.t0
+	local p = span == 0 and 1 or clamp((t - Tile.t0) / span, 0, 1)
+	return Tile.between(Tile.from, Tile.to, p)
+end
+
+-- The `t` the dock shows now, as near as we can tell.
+function Tile.shown()
+	local p = (dock.now() - Tile.at) / Tile.SLIDE
+	return Tile.t0 + (Tile.target - Tile.t0) * Tile.ease(p)
+end
+
+-- A new slide, from where the tile is, when `levels` changed.
+function Tile.track(levels)
+	local parts = {}
+	for _, k in ipairs(Tile.LEVELS) do
+		parts[#parts + 1] = levels[k] and tostring(math.floor(levels[k] * 1000 + 0.5)) or "-"
+	end
+	local key = table.concat(parts, ":")
+	if key == Tile.key then
+		return
+	end
+	Tile.key = key
+	if not Tile.to then
+		-- The first: shown at once, at rest.
+		Tile.from, Tile.to, Tile.t0, Tile.target = levels, levels, 0, 1
+		return
+	end
+	local t = Tile.shown()
+	Tile.from = Tile.levels_at(t)
+	Tile.to, Tile.t0, Tile.at = levels, t, dock.now()
+	Tile.target = t < 0.5 and 1 or 0
+end
+
+-- Draw `fn(c)` on the 24 grid, `size` square, centred at (`cx`, `cy`).
+function Tile.place(c, cx, cy, size, fn)
+	c:save()
+	c:translate(cx - size / 2, cy - size / 2)
+	c:scale(size / 24)
+	fn(c)
+	c:restore()
+end
+
+-- A slash across a glyph that is off.
+function Tile.slash(c)
+	c:line({ x1 = 4, y1 = 4, x2 = 20, y2 = 20, stroke = theme.surface, width = 5, cap = "round" })
+	c:line({ x1 = 4, y1 = 4, x2 = 20, y2 = 20, stroke = theme.muted, width = 2.4, cap = "round" })
+end
+
+-- Wi-Fi: the arcs lit to the signal; while connecting (`pulse`), lit
+-- in turn.
+function Tile.wifi(c, kind, signal, pulse)
+	local lit = 0
+	if kind == "wifi" then
+		signal = signal or 0
+		lit = signal >= 0.8 and 3 or signal >= 0.55 and 2 or signal >= 0.3 and 1 or 0
+	elseif kind == "connecting" and pulse then
+		lit = math.floor(pulse * 4) % 4
+	end
+	local on = kind == "wifi" or kind == "connecting"
+	local ink = kind == "connecting" and theme.accent or theme.text
+	for i = 1, 3 do
+		c:arc({
+			x = 12,
+			y = 19,
+			r = 1 + 5 * i,
+			from = -3 * math.pi / 4,
+			to = -math.pi / 4,
+			stroke = i <= lit and ink or theme.track,
+			width = 2.6,
+			cap = "round",
+		})
+	end
+	c:circle({ x = 12, y = 19, r = 2.2, fill = on and ink or theme.muted })
+	if kind == "off" then
+		Tile.slash(c)
+	end
+end
+
+-- A wired network: a box above two, joined.
+function Tile.wired(c, plugged)
+	local ink = plugged and theme.text or theme.muted
+	c:rect({ x = 8.5, y = 2.5, w = 7, h = 6, radius = 1.5, fill = ink })
+	c:path({ d = "M 12 8.5 L 12 12.5 M 5 16 L 5 12.5 L 19 12.5 L 19 16", stroke = ink, width = 2, cap = "round" })
+	c:rect({ x = 1.5, y = 15.5, w = 7, h = 6, radius = 1.5, fill = ink })
+	c:rect({ x = 15.5, y = 15.5, w = 7, h = 6, radius = 1.5, fill = ink })
+	if not plugged then
+		Tile.slash(c)
+	end
+end
+
+function Tile.plane(c)
+	c:path({
+		d = "M 21 16 L 21 14 L 13 9 L 13 3.5 Q 11.5 0.5 10 3.5 L 10 9 L 2 14 L 2 16 L 10 13.5 L 10 19 "
+			.. "L 8 20.5 L 8 22 L 11.5 21 L 15 22 L 15 20.5 L 13 19 L 13 13.5 Z",
+		fill = theme.accent,
+	})
+end
+
+-- Bluetooth: the rune, with a dot for each connected device; while
+-- looking for devices (`pulse`), three dots lit in turn.
+function Tile.bluetooth(c, b, pulse)
+	local ink = b.on and theme.text or theme.muted
+	c:path({ d = "M 4 7.5 L 14 16.5 L 9 21 L 9 3 L 14 7.5 L 4 16.5", stroke = ink, width = 2.2, cap = "round" })
+	if not b.on then
+		Tile.slash(c)
+		return
+	end
+	local n = math.min(b.devices, 3)
+	local lit
+	if b.searching and pulse then
+		n, lit = 3, math.floor(pulse * 3) % 3 + 1
+	end
+	for i = 1, n do
+		local on = lit == nil or lit == i
+		c:circle({ x = 20.5, y = 12 + (i - (n + 1) / 2) * 6, r = 1.9, fill = on and theme.accent or theme.track })
+	end
+end
+
+-- The battery, filled to `v`: green charging or full, orange when low,
+-- red when nearly empty; a bolt while charging.
+function Tile.battery(c, v, s)
+	local ink, fill = theme.text, theme.text
+	if s.charging or s.full then
+		fill = Tile.GREEN
+	elseif v <= 0.15 then
+		ink, fill = Tile.RED, Tile.RED
+	elseif v <= 0.3 then
+		fill = Tile.ORANGE
+	end
+	c:rect({ x = 1.5, y = 6.5, w = 19, h = 11, radius = 3, stroke = ink, width = 1.8 })
+	c:rect({ x = 21, y = 9.5, w = 2, h = 5, radius = 1, fill = ink })
+	if v > 0 then
+		c:rect({ x = 3.3, y = 8.3, w = math.max(1.5, 15.4 * v), h = 7.4, radius = 1.4, fill = fill })
+	end
+	if s.charging then
+		c:path({
+			d = "M 13 3.5 L 7 13 L 11 13 L 9.5 20.5 L 15.5 11 L 11.5 11 Z",
+			fill = theme.text,
+			stroke = theme.surface,
+			width = 1.2,
+		})
+	end
+end
+
+function Tile.speaker(c, muted, ink)
+	c:path({ d = "M 2 9 L 6 9 L 11 4.5 L 11 19.5 L 6 15 L 2 15 Z", fill = ink })
+	if muted then
+		c:path({ d = "M 15 9 L 21 15 M 21 9 L 15 15", stroke = ink, width = 2, cap = "round" })
+	else
+		for _, r in ipairs({ 5, 9.5 }) do
+			c:arc({
+				x = 12,
+				y = 12,
+				r = r,
+				from = -math.pi / 4,
+				to = math.pi / 4,
+				stroke = ink,
+				width = 2,
+				cap = "round",
+			})
+		end
+	end
+end
+
+function Tile.sun(c, _, ink)
+	c:circle({ x = 12, y = 12, r = 4.5, fill = ink })
+	for i = 0, 7 do
+		local a = i * math.pi / 4
+		local x, y = math.cos(a), math.sin(a)
+		c:line({
+			x1 = 12 + 7.5 * x,
+			y1 = 12 + 7.5 * y,
+			x2 = 12 + 10.5 * x,
+			y2 = 12 + 10.5 * y,
+			stroke = ink,
+			width = 2,
+			cap = "round",
+		})
+	end
+end
+
+-- A level bar from `x0` to `x1`, `h` high, centred at height `y`: a
+-- capsule filled from the left to `v`, with `glyph(c, dim, ink)` in the
+-- fill's round start and a faint sheen along its top.
+function Tile.bar(c, x0, x1, y, h, v, glyph, dim)
+	local top, r = y - h / 2, h / 2
+	c:rect({ x = x0, y = top, w = x1 - x0, h = h, radius = r, fill = theme.track })
+	local fw = h + (x1 - x0 - h) * clamp(v, 0, 1)
+	c:rect({ x = x0, y = top, w = fw, h = h, radius = r, fill = dim and theme.muted or theme.accent })
+	if fw > h + 2 then
+		c:rect({
+			x = x0 + r * 0.6,
+			y = top + h * 0.12,
+			w = fw - r * 1.2,
+			h = h * 0.32,
+			radius = h * 0.16,
+			fill = "#ffffff26",
+		})
+	end
+	Tile.place(c, x0 + r, y, h * 0.8, function(g)
+		glyph(g, dim, dim and theme.surface or theme.accent_text)
+	end)
+end
+
+-- `draw(c, t)` of the tile `w` wide in state `s`: `t` slides the levels
+-- (see `Tile.levels_at`), or with `s.pulse` it is the pulse.
+function Tile.draw(s, w, wide)
+	return function(c, t)
+		local pulse = s.pulse and t or nil
+		local v = s.pulse and s.levels or Tile.levels_at(t or Tile.target)
+		local g = {}
+		if s.airplane then
+			g[#g + 1] = Tile.plane
+		elseif s.net then
+			local kind = s.net.kind
+			if kind == "wired" or kind == "unplugged" then
+				g[#g + 1] = function(cc)
+					Tile.wired(cc, kind == "wired")
+				end
+			else
+				g[#g + 1] = function(cc)
+					Tile.wifi(cc, kind, v.signal, pulse)
+				end
+			end
+		end
+		if s.bt then
+			g[#g + 1] = function(cc)
+				Tile.bluetooth(cc, s.bt, pulse)
+			end
+		end
+		if v.bat then
+			g[#g + 1] = function(cc)
+				Tile.battery(cc, v.bat, s)
+			end
+		end
+		local bars = {}
+		if v.vol then
+			bars[#bars + 1] = { v.vol, Tile.speaker, s.mute }
+		end
+		if v.light then
+			bars[#bars + 1] = { v.light, Tile.sun, false }
+		end
+
+		c:rect({ x = 4, y = 4, w = w - 8, h = 92, radius = 24, fill = theme.surface, stroke = theme.border })
+		if #g == 0 and #bars == 0 then
+			c:image({ icon = "emblem-system-symbolic", x = 28, y = 28, w = 44, h = 44 })
+			return
+		end
+		local function row(x0, x1, y, size, gap)
+			for i, fn in ipairs(g) do
+				Tile.place(c, (x0 + x1) / 2 + (i - (#g + 1) / 2) * (size + gap), y, size, fn)
+			end
+		end
+		local function stack(ys, h)
+			for i, b in ipairs(bars) do
+				Tile.bar(c, 14, w - 14, ys[i], h, b[1], b[2], b[3])
+			end
+		end
+		local two = #bars == 2
+		-- The glyphs in a row; the level bars under them, as wide as the tile.
+		if #bars == 0 then
+			row(4, w - 4, 50, 30, wide and 10 or 4)
+		elseif #g == 0 then
+			stack(two and { 39, 61 } or { 50 }, two and 14 or 17)
+		else
+			row(4, w - 4, two and 33 or 38, 24, wide and 10 or 2)
+			stack(two and { 63, 79 } or { 70 }, two and 11 or 13)
+		end
+	end
 end
 
 function P.icon(t)
-	local g = glyphs()
+	local s = Tile.state()
+	Tile.track(s.levels)
 	local wide = t.axis == "horizontal" and t.span ~= "normal" and t.h > 0
 	local w = wide and math.floor(100 * t.w / t.h + 0.5) or 100
+	if s.pulse then
+		-- No slide while pulsing; the levels are where they are going.
+		Tile.from, Tile.t0 = Tile.to, 1 - Tile.target
+		return ui.canvas({
+			viewbox = { w, 100 },
+			key = Tile.KEY,
+			frames = 24,
+			loop = 1.2,
+			draw = Tile.draw(s, w, wide),
+		})
+	end
+	-- Always animated, so it stays on its own layer and keeps its frames
+	-- between slides.
 	return ui.canvas({
 		viewbox = { w, 100 },
-		draw = function(c)
-			c:rect({ x = 4, y = 4, w = w - 8, h = 92, radius = 24, fill = theme.surface, stroke = theme.border })
-			local n = math.min(#g, 4)
-			if wide then
-				-- A row of them.
-				local size = 30
-				local gap = (w - 8 - n * size) / (n + 1)
-				for i = 1, n do
-					c:image({ icon = g[i], x = 4 + gap * i + size * (i - 1), y = 35, w = size, h = size })
-				end
-			elseif n == 1 then
-				c:image({ icon = g[1], x = 28, y = 28, w = 44, h = 44 })
-			elseif n == 2 then
-				c:image({ icon = g[1], x = 17, y = 34, w = 30, h = 30 })
-				c:image({ icon = g[2], x = 53, y = 34, w = 30, h = 30 })
-			else
-				-- Two by two; three leave the last corner empty.
-				local at = { { 19, 19 }, { 53, 19 }, { 19, 53 }, { 53, 53 } }
-				for i = 1, n do
-					c:image({ icon = g[i], x = at[i][1], y = at[i][2], w = 28, h = 28 })
-				end
-			end
-		end,
+		key = Tile.KEY,
+		frames = Tile.FRAMES,
+		value = Tile.target,
+		transition = math.floor(Tile.SLIDE * 1000),
+		easing = "in-out",
+		draw = Tile.draw(s, w, wide),
 	})
 end
 

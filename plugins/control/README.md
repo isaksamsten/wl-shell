@@ -3,8 +3,13 @@
 A control center on a dock tile, in the spirit of noctalia's and GNOME's
 quick settings. The plugin is not bundled with wl-dock.
 
-- **The tile** shows the network, Bluetooth, the volume and the battery
-  at a glance. A middle click mutes or unmutes the output.
+- **The tile** is a small copy of the panel. The Wi-Fi signal, Bluetooth
+  (with a dot for each connected device) and the battery's charge are
+  drawn at their levels, with the volume and brightness sliders under
+  them. A knob slides when its level changes. Wi-Fi pulses while it
+  connects, and Bluetooth while it looks for devices. The battery turns
+  orange when low, red when nearly empty and green while charging. A
+  middle click mutes or unmutes the output.
 - **Hovering it** shows the quick toggles in a popup: Wi-Fi, Bluetooth,
   do not disturb, dark style, night light, keep awake, the power mode,
   the microphone, airplane mode, and your own. Under them are the volume
@@ -105,7 +110,7 @@ In the `[plugin.control]` table:
 | `bluetooth_settings`                              | —                          | What **Bluetooth Settings** runs, such as `["blueman-manager"]`                                                                                          |
 | `audio_settings`                                  | —                          | What **Sound Settings** runs, such as `["pavucontrol"]`                                                                                                  |
 | `lock`, `suspend`, `logout`, `reboot`, `poweroff` | logind                     | Commands to run instead, such as `lock = ["swaylock", "-f"]`                                                                                             |
-| `span`                                            | `"normal"`                 | `"wide"` or `"extra-wide"`: on a bottom dock, the tile is wider and shows the icons in a row                                                             |
+| `span`                                            | `"normal"`                 | `"wide"` or `"extra-wide"`: on a bottom dock, the tile is wider and its sliders longer                                                                   |
 
 Commands are lists of arguments, or a string for `sh -c`.
 
