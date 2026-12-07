@@ -514,8 +514,10 @@ dock.ask('notifications.post', {
   `'open'` opens it, `false` or `'close'` closes it); an ask's reply is
   `open` or `closed`.
 - **`notifications.dnd`:** turns do not disturb on or off (`true`,
-  `'on'`, `false`, `'off'`, or nothing to switch it); an ask's reply is
-  `on` or `off`.
+  `'on'`, `false`, `'off'`, or nothing to switch it); `'status'` leaves
+  it as it is. An ask's reply is `on` or `off`. Whenever it changes, and
+  when the plugin starts, it emits `notifications.dnd.changed` with `on`
+  or `off`, for a control center's toggle.
 
 ### `urgency`
 

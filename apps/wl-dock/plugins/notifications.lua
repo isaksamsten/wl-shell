@@ -18,6 +18,9 @@
 --   wl-dock emit --topic notifications.toggle
 --   wl-dock emit --topic notifications.dnd
 --
+-- `notifications.dnd` also takes `on`, `off`, or `status` (no change);
+-- each change is emitted as `notifications.dnd.changed` (`on`/`off`).
+--
 -- It implements the Desktop Notifications spec 1.2: markup and links in
 -- the body (a link opens with xdg-open), images (`image-data`,
 -- `image-path`, the app icon, `desktop-entry`'s icon), actions (the
@@ -502,10 +505,16 @@ end
 
 -- -- what the user does ------------------------------------------------------
 
+-- Tell other plugins (a control center's toggle) whether it is on.
+local function tell_dnd()
+	dock.emit("notifications.dnd.changed", dnd and "on" or "off")
+end
+
 local function set_dnd(on)
 	if on ~= dnd then
 		dnd = on
 		save()
+		tell_dnd()
 		dock.redraw()
 	end
 end
@@ -758,6 +767,7 @@ function P.setup(o)
 	end
 	serve()
 	attend(true)
+	tell_dnd()
 end
 
 function P.on_message(msg, reply)
@@ -789,7 +799,7 @@ function P.on_message(msg, reply)
 			set_dnd(true)
 		elseif p == false or p == "off" then
 			set_dnd(false)
-		else
+		elseif p ~= "status" then
 			set_dnd(not dnd)
 		end
 		out = dnd and "on" or "off"
