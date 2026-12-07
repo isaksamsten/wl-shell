@@ -476,6 +476,16 @@ impl State {
         self.enter("on_click", || f.call::<()>(button))
     }
 
+    /// The wheel turned (or a touchpad scrolled) one step over a
+    /// standalone widget's item on the dock on `output`:
+    /// `on_scroll(dir, output)`.
+    pub fn scroll(&self, dir: &str, output: Option<&str>) -> Outcome<()> {
+        let Some(f) = self.hook("on_scroll") else {
+            return Outcome::Ok(());
+        };
+        self.enter("on_scroll", || f.call::<()>((dir, output)))
+    }
+
     /// The launcher action `id`'s table.
     fn action(&self, id: &str) -> mlua::Result<Table> {
         let actions: Table = self.plugin.get("actions")?;
@@ -617,6 +627,7 @@ impl State {
             Commit(_) => "on_commit",
             Link(_) => "on_link",
             Swipe(_) => "swipe",
+            Scroll(_) => "on_scroll",
             Submit(_) => "on_submit",
             Toggle(_) | Change(_) | Text(_) => "on_change",
         };
@@ -639,7 +650,7 @@ impl State {
                 Toggle(v) => f.call::<()>(v),
                 Change(v) | Commit(v) => f.call::<()>(v),
                 Link(url) => f.call::<()>(url.as_ref()),
-                Swipe(dir) => f.call::<()>(dir.name()),
+                Swipe(dir) | Scroll(dir) => f.call::<()>(dir.name()),
                 Text(s) | Submit(s) => f.call::<()>(s.as_ref()),
             };
             self.lua.remove_app_data::<crate::channel::Activation>();

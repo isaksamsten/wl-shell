@@ -501,6 +501,10 @@ impl Slot {
                             let outcome = state.click(&button);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
+                        RequestKind::Scroll { dir, output } => {
+                            let outcome = state.scroll(&dir, output.as_deref());
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
                         RequestKind::Choices { action, subject } => {
                             let outcome = state.choices(&action, &subject);
                             self.settle(life, shared, outcome).map(Reply::Choices)

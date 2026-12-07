@@ -89,6 +89,13 @@ pub enum RequestKind {
     /// A standalone widget's item was clicked with this button
     /// (`"left"` or `"middle"`): its `on_click(button)`.
     Click(String),
+    /// The wheel turned one step over a standalone widget's item, in
+    /// `dir` (`"up"`, `"down"`, `"left"` or `"right"`), on the dock on
+    /// `output` (its connector name): its `on_scroll(dir, output)`.
+    Scroll {
+        dir: String,
+        output: Option<String>,
+    },
     /// The launcher action `action`'s `choices(subject)`.
     Choices {
         action: String,
@@ -229,6 +236,8 @@ pub enum PopupEvent {
     Commit(f64),
     Link(std::sync::Arc<str>),
     Swipe(Swipe),
+    /// The wheel over a node with `on_scroll`, one per notch.
+    Scroll(Swipe),
     /// An input's text changed (its `on_change`).
     Text(std::sync::Arc<str>),
     /// Enter on an input (its `on_submit`), with its text.
@@ -272,7 +281,8 @@ impl RequestKind {
             RequestKind::Popup => Topic::Popup,
             RequestKind::Interaction { .. }
             | RequestKind::Visibility(_)
-            | RequestKind::Click(_) => Topic::Interaction,
+            | RequestKind::Click(_)
+            | RequestKind::Scroll { .. } => Topic::Interaction,
             RequestKind::Choices { .. } => Topic::Choices,
             RequestKind::Run { .. } | RequestKind::Open { .. } => Topic::Run,
             RequestKind::Items { .. } => Topic::Items,

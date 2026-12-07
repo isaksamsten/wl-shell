@@ -35,8 +35,9 @@
 //!   constructors and the `theme`'s color names (see [`ui`]).
 //! - Widgets answer `label()` and `icon(tile)`: an icon is a [`ui::Node`]
 //!   tree, built from what the hook returned on the plugin's thread. A
-//!   standalone widget's item also hears its clicks (`on_click(button)`),
-//!   and an app's widget hears `on_app()` when `dock.app` changes.
+//!   standalone widget's item also hears its clicks (`on_click(button)`)
+//!   and the wheel (`on_scroll(dir, output)`), and an app's widget hears
+//!   `on_app()` when `dock.app` changes.
 //! - Launcher actions: the host looks up the ones whose `when` holds for
 //!   a [`Subject`] in the [`Registry`] (in Rust), asks for an action's
 //!   `choices(s)` and runs its `run(s, choice)` (see `subject.rs`).

@@ -38,6 +38,9 @@ pub fn now() -> f64 {
 struct Painted<B> {
     buffers: Vec<B>,
     step: usize,
+    /// Another node's sheet, kept until this one's is in: the frame it
+    /// showed then, held.
+    hold: Option<usize>,
 }
 
 /// An animated canvas and its sheet.
@@ -65,15 +68,21 @@ impl<B> Sheets<B> {
     /// The tree painted with `base` has these animated `parts` now. The
     /// sheets to paint (by layer, with their requests: `asked` once
     /// sent), and the buffers no layer shows anymore. A part that paints
-    /// differently now shows its old sheet until its new one is in.
+    /// differently now shows its old sheet until its new one is in; a
+    /// new node in an old one's place (a plugin's key per change) shows
+    /// the old one's frame of `now`, as `player` (not yet synced) plays
+    /// it, rather than nothing.
     #[allow(clippy::type_complexity)]
     pub fn sync(
         &mut self,
         parts: Vec<LivePart>,
         base: &ui::Request,
+        player: &Player,
+        now: f64,
     ) -> (Vec<(usize, ui::Request)>, Vec<B>) {
         let mut old: Vec<SheetLayer<B>> = std::mem::take(&mut self.layers);
         let mut paint = Vec::new();
+        let mut fresh = Vec::new();
         for part in parts {
             let request = base.part(&part);
             let key = ui::anim::sheet_key(&request);
@@ -88,6 +97,9 @@ impl<B> Sheets<B> {
                     let named = (part.node.key.as_ref())
                         .and_then(|k| old.iter().position(|l| l.part.node.key.as_ref() == Some(k)));
                     let sheet = named.and_then(|i| old.remove(i).sheet);
+                    if sheet.is_none() {
+                        fresh.push(self.layers.len());
+                    }
                     SheetLayer {
                         part,
                         key,
@@ -97,6 +109,20 @@ impl<B> Sheets<B> {
                 }
             };
             self.layers.push(layer);
+        }
+        // New nodes with nothing to show: an old one's sheet in the same
+        // place, still at the frame it shows now.
+        for i in fresh {
+            let rect = self.layers[i].part.rect;
+            let Some(j) = (old.iter()).position(|l| l.sheet.is_some() && l.part.rect == rect) else {
+                continue;
+            };
+            let l = old.remove(j);
+            let Some(mut s) = l.sheet else { continue };
+            if s.hold.is_none() {
+                s.hold = Some(player.frame(&l.part.node, now));
+            }
+            self.layers[i].sheet = Some(s);
         }
         let stale = (old.into_iter())
             .flat_map(|l| l.sheet.map(|s| s.buffers).unwrap_or_default())
@@ -117,8 +143,16 @@ impl<B> Sheets<B> {
     }
 
     /// The sheet `tag` arrived as `buffers` (every `step`th frame): the
-    /// buffers it replaces.
-    pub fn arrived(&mut self, tag: u64, buffers: Vec<B>, step: usize) -> Vec<B> {
+    /// buffers it replaces. A layer that held another's frame meanwhile
+    /// starts its easing now, so none of it is skipped.
+    pub fn arrived(
+        &mut self,
+        tag: u64,
+        buffers: Vec<B>,
+        step: usize,
+        player: &mut Player,
+        now: f64,
+    ) -> Vec<B> {
         let Some(l) = self.layers.iter_mut().find(|l| l.wanted == Some(tag)) else {
             return buffers;
         };
@@ -126,8 +160,15 @@ impl<B> Sheets<B> {
         let new = Painted {
             buffers,
             step: step.max(1),
+            hold: None,
         };
-        (l.sheet.replace(new)).map_or(Vec::new(), |s| s.buffers)
+        let old = l.sheet.replace(new);
+        if old.as_ref().is_some_and(|s| s.hold.is_some())
+            && let Some(key) = &l.part.node.key
+        {
+            player.restart(key, now);
+        }
+        old.map_or(Vec::new(), |s| s.buffers)
     }
 
     /// What layer `i` shows at `now` (its old sheet until the new one is
@@ -135,7 +176,7 @@ impl<B> Sheets<B> {
     pub fn shown(&self, i: usize, player: &Player, now: f64) -> Option<&B> {
         let l = self.layers.get(i)?;
         let s = l.sheet.as_ref()?;
-        let frame = player.frame(&l.part.node, now);
+        let frame = s.hold.unwrap_or_else(|| player.frame(&l.part.node, now));
         let k = (frame / s.step).min(s.buffers.len().checked_sub(1)?);
         s.buffers.get(k)
     }
@@ -143,7 +184,7 @@ impl<B> Sheets<B> {
     /// How soon a layer shows another frame, at most `fps` a second.
     pub fn due(&self, player: &Player, now: f64, fps: f64) -> Option<f64> {
         (self.layers.iter())
-            .filter(|l| l.sheet.is_some())
+            .filter(|l| l.sheet.as_ref().is_some_and(|s| s.hold.is_none()))
             .filter_map(|l| player.due(&l.part.node, now, 1.0 / fps))
             .reduce(f64::min)
     }
@@ -260,7 +301,7 @@ mod tests {
         let mut paints = 0;
         // A new tree: the buffers that went (from `sync` and `arrived`).
         let mut tree = |sheets: &mut Sheets<u32>, player: &mut Player, mark: f32, now: f64| {
-            let (paint, mut gone) = sheets.sync(vec![spinner(mark)], &base());
+            let (paint, mut gone) = sheets.sync(vec![spinner(mark)], &base(), player, now);
             player.sync(sheets.nodes(), now);
             for (i, req) in paint {
                 paints += 1;
@@ -270,7 +311,7 @@ mod tests {
                 assert!(sheets.wants(tag));
                 // 24 frames, one buffer each (u32s standing in).
                 let buffers = (0..24).map(|b| b + 1000 * paints as u32).collect();
-                gone.extend(sheets.arrived(tag, buffers, 1));
+                gone.extend(sheets.arrived(tag, buffers, 1, player, now));
             }
             gone
         };
@@ -292,10 +333,54 @@ mod tests {
         assert_eq!(gone.len(), 24);
         assert_eq!(*sheets.shown(0, &player, 0.7).unwrap(), 2000);
         // Gone: its buffers go.
-        let (paint, stale) = sheets.sync(Vec::new(), &base());
+        let (paint, stale) = sheets.sync(Vec::new(), &base(), &player, 0.8);
         assert!(paint.is_empty() && stale.len() == 24);
         // In all: one paint per new drawing, none per frame.
         assert_eq!(paints, 2);
+    }
+
+    /// A change the plugin draws as a new key (a canvas that plays once,
+    /// from 0): until its frames are in, the old one's frame of then
+    /// stays, not nothing; once in, it plays from its start.
+    #[test]
+    fn a_new_key_holds_the_old_frame_until_its_own_are_in() {
+        let change = |n: u32| {
+            let mut part = spinner(n as f32);
+            let Kind::Canvas { anim: Some(a), .. } = &mut part.node.kind else {
+                unreachable!()
+            };
+            a.drive = Drive::Value {
+                value: 1.0,
+                transition: 400.0,
+                live: None,
+                from: Some(0.0),
+                hover: None,
+                easing: ui::Easing::Linear,
+            };
+            part.node.key = Some(format!("ws:{n}"));
+            part
+        };
+        let mut sheets: Sheets<u32> = Sheets::default();
+        let mut player = Player::default();
+        let (paint, _) = sheets.sync(vec![change(1)], &base(), &player, 0.0);
+        player.sync(sheets.nodes(), 0.0);
+        sheets.asked(paint[0].0, 1);
+        let buffers = (0..24).map(|b| b + 1000).collect();
+        assert!(sheets.arrived(1, buffers, 1, &mut player, 0.0).is_empty());
+        // Halfway through, the next change.
+        let half = *sheets.shown(0, &player, 0.2).unwrap();
+        assert!(half > 1000 && half < 1023, "{half}");
+        let (paint, gone) = sheets.sync(vec![change(2)], &base(), &player, 0.2);
+        player.sync(sheets.nodes(), 0.2);
+        assert!(gone.is_empty());
+        assert_eq!(sheets.shown(0, &player, 0.25), Some(&half), "held");
+        assert_eq!(sheets.due(&player, 0.25, TILE_FPS), None);
+        // Its frames, late: from the first.
+        sheets.asked(paint[0].0, 2);
+        let buffers = (0..24).map(|b| b + 2000).collect();
+        assert_eq!(sheets.arrived(2, buffers, 1, &mut player, 0.3).len(), 24);
+        assert_eq!(sheets.shown(0, &player, 0.3), Some(&2000));
+        assert_eq!(sheets.shown(0, &player, 0.7), Some(&2023));
     }
 
     #[test]

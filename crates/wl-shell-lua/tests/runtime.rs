@@ -250,6 +250,36 @@ fn item_clicks_and_the_app() {
 }
 
 #[test]
+fn item_scrolling() {
+    let (rt, recv) = runtime();
+    rt.configure(vec![code(
+        "w",
+        "local got = {}
+         return {
+           on_scroll = function(dir, output) got[#got + 1] = dir .. '@' .. tostring(output) end,
+           label = function() return table.concat(got, ',') end,
+         }",
+    )]);
+    assert!(loaded(&recv, "w").widget.unwrap().on_scroll);
+    for (dir, output) in [("down", Some("DP-1")), ("left", None)] {
+        let kind = RequestKind::Scroll {
+            dir: dir.into(),
+            output: output.map(Into::into),
+        };
+        let ticket = rt.request("w", kind, WAIT).unwrap();
+        let done = next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result),
+            _ => None,
+        });
+        assert_eq!(done, Ok(Reply::Done));
+    }
+    assert_eq!(
+        label(&rt, &recv, "w"),
+        Ok(Some("down@DP-1,left@nil".into()))
+    );
+}
+
+#[test]
 fn bundled_modules_and_the_clock() {
     let (send, recv) = channel();
     let send = Mutex::new(send);

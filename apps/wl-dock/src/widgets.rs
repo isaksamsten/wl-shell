@@ -831,6 +831,12 @@ impl Widgets {
         (self.registry.widget(&key_instance(key))).is_some_and(|w| w.on_click)
     }
 
+    /// Whether the widget behind the item `key` has `on_scroll`, which
+    /// hears the wheel over its item.
+    pub fn takes_scroll(&self, key: &str) -> bool {
+        (self.registry.widget(&key_instance(key))).is_some_and(|w| w.on_scroll)
+    }
+
     /// Tell the widget behind the item `key` about `kind`.
     pub fn notify(&self, key: &str, kind: RequestKind) {
         if let Some(rt) = &self.runtime {

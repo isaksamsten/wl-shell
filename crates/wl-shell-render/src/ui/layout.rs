@@ -150,7 +150,7 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
     let row_parent = parent.is_some_and(in_row);
     // What each kind is.
     match &n.kind {
-        Kind::Col | Kind::Box { .. } | Kind::Scroll => {
+        Kind::Col | Kind::Box { .. } | Kind::Scroll { .. } => {
             s.display = Display::Flex;
             s.flex_direction = FlexDirection::Column;
             s.align_items = AlignItems::STRETCH;
@@ -293,7 +293,7 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
             s.min_size.width = LengthPercentageAuto::length(16.0);
         }
     }
-    if matches!(n.kind, Kind::Scroll) {
+    if matches!(n.kind, Kind::Scroll { .. }) {
         // It may be shorter than its content.
         s.overflow = TPoint {
             x: Overflow::Hidden,
@@ -385,6 +385,27 @@ fn edges(e: tree::Edges) -> taffy::Rect<LengthPercentage> {
     }
 }
 
+/// The height to cut snapping scroll area `id` to, so that the children
+/// shown at the top fit whole: None if they all fit, or if not even the
+/// first one does.
+fn snap_fit(taffy: &TaffyTree<usize>, id: NodeId) -> Option<f32> {
+    let l = taffy.layout(id).ok()?;
+    let end = l.padding.bottom + l.border.bottom;
+    let room = l.size.height - end;
+    let bottoms = (taffy.children(id).ok()?.into_iter())
+        .filter_map(|c| taffy.layout(c).ok())
+        .map(|c| c.location.y + c.size.height);
+    let mut fit = None;
+    for b in bottoms {
+        if b > room + 0.5 {
+            let h = fit? + end;
+            return (h < l.size.height - 0.5).then_some(h);
+        }
+        fit = Some(b);
+    }
+    None
+}
+
 /// Lay `root` out in `bounds`.
 pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureText) -> Laid {
     let nodes = root.walk();
@@ -449,7 +470,7 @@ pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureT
             }
         }
     };
-    let measured = |input: LayoutInput, _: NodeId, ctx: Option<&mut usize>, s: &Style| {
+    let mut measured = |input: LayoutInput, _: NodeId, ctx: Option<&mut usize>, s: &Style| {
         let node = ctx.and_then(|i| nodes.get(*i)).copied();
         let text = node.filter(|n| matches!(n.kind, Kind::Text { .. } | Kind::Time { .. }));
         compute_leaf_layout(
@@ -479,8 +500,30 @@ pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureT
             },
         )
     };
-    if let Err(e) = taffy.compute_layout_with_measure(root_id, available, measured) {
+    if let Err(e) = taffy.compute_layout_with_measure(root_id, available, &mut measured) {
         wl_shell_log::warn!("ui layout: {e}");
+    }
+    // A snapping scroll area is cut to the children that fit in it whole,
+    // which takes laying out again (and again for one inside another).
+    for _ in 0..4 {
+        let mut cut = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if !matches!(n.kind, Kind::Scroll { snap: true }) {
+                continue;
+            }
+            if let Some(h) = snap_fit(&taffy, ids[i]) {
+                let mut s = taffy.style(ids[i]).cloned().unwrap_or_default();
+                s.max_size.height = LengthPercentageAuto::length(h);
+                let _ = taffy.set_style(ids[i], s);
+                cut = true;
+            }
+        }
+        if !cut {
+            break;
+        }
+        if let Err(e) = taffy.compute_layout_with_measure(root_id, available, &mut measured) {
+            wl_shell_log::warn!("ui layout: {e}");
+        }
     }
 
     // Absolute rects: each node's location is relative to its parent.
@@ -702,7 +745,7 @@ mod tests {
     #[test]
     fn scroll_areas_cut_their_content() {
         let items: Vec<Node> = (0..10).map(|i| Node::text(format!("row {i}"))).collect();
-        let mut scroll = Node::new(Kind::Scroll).with_children(items);
+        let mut scroll = Node::new(Kind::Scroll { snap: false }).with_children(items);
         scroll.layout.max_height = Some(Length::Px(50.0));
         let col = Node::new(Kind::Col).with_children(vec![scroll]);
         let l = lay(
@@ -715,6 +758,31 @@ mod tests {
         assert_eq!(l.rects[1].h, 50.0);
         assert_eq!(l.content[1], 160.0);
         assert_eq!(l.size().1, 50.0);
+    }
+
+    #[test]
+    fn snapping_scroll_areas_show_whole_children() {
+        let items: Vec<Node> = (0..10).map(|i| Node::text(format!("row {i}"))).collect();
+        let mut scroll = Node::new(Kind::Scroll { snap: true }).with_children(items);
+        scroll.layout.max_height = Some(Length::Px(50.0));
+        scroll.layout.gap = Some(4.0);
+        let col = Node::new(Kind::Col).with_children(vec![scroll]);
+        let bounds = Bounds::Content {
+            max_w: 300.0,
+            max_h: 300.0,
+        };
+        // Rows of 16 with gaps of 4: two fit whole in 50.
+        let l = lay(&col, bounds);
+        assert_eq!(l.rects[1].h, 36.0);
+        assert_eq!(l.size().1, 36.0);
+        // All shown: as tall as they are.
+        let mut few = col.clone();
+        few.children[0].children.truncate(2);
+        let l = lay(&few, bounds);
+        assert_eq!(l.rects[1].h, 36.0);
+        let mut one = col.clone();
+        one.children[0].children.truncate(1);
+        assert_eq!(lay(&one, bounds).rects[1].h, 16.0);
     }
 
     #[test]

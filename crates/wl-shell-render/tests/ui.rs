@@ -187,7 +187,7 @@ fn markup_hits_only_cover_visible_link_text() {
         n.layout.min_height = Some(Length::Px(40.0))
     });
     let scroll = sized(
-        Node::new(Kind::Scroll).with_children(vec![spacer, marked(true)]),
+        Node::new(Kind::Scroll { snap: false }).with_children(vec![spacer, marked(true)]),
         160.0,
         25.0,
     );
@@ -437,7 +437,7 @@ fn containers() {
         200.0,
         14.0,
     );
-    let mut scroll = Node::new(Kind::Scroll).with_children(
+    let mut scroll = Node::new(Kind::Scroll { snap: false }).with_children(
         (0..8)
             .map(|i| text(&format!("line {i}"), TextStyle::Body))
             .collect(),
@@ -482,7 +482,7 @@ fn revealing_scrolls_once() {
                 })
             })
             .collect();
-        let mut scroll = Node::new(Kind::Scroll).with_children(rows);
+        let mut scroll = Node::new(Kind::Scroll { snap: false }).with_children(rows);
         scroll.layout.max_height = Some(Length::Px(50.0));
         scroll.layout.gap = Some(0.0);
         scroll.key = Some("s".into());
@@ -973,7 +973,7 @@ fn live_parts_apart() {
         200.0,
         6.0,
     );
-    let scroll = with(Node::new(Kind::Scroll).with_children(vec![bar]), |n| {
+    let scroll = with(Node::new(Kind::Scroll { snap: false }).with_children(vec![bar]), |n| {
         n.key = Some("list".into());
         n.layout.max_height = Some(Length::Px(40.0));
     });

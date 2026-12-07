@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
-use smithay_client_toolkit::seat::pointer::PointerEventKind;
+use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEventKind};
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 
@@ -61,7 +61,7 @@ use wl_shell_render::ui::{self, Kind};
 use wl_shell_render::worker::Assets;
 use wl_shell_ui::cache;
 use wl_shell_ui::field::{Field, FieldKey};
-use wl_shell_ui::{Rect, Sub};
+use wl_shell_ui::{Rect, Spring, Sub};
 
 use crate::anim::{self, Pacer, Sheets};
 use crate::app::WlDock;
@@ -75,6 +75,14 @@ const LIVE_FASTEST: f64 = 1.0 / 30.0;
 const LIVE_SLOWEST: f64 = 1.0;
 /// Scrolling by a wheel's click, logical pixels.
 const WHEEL_STEP: f32 = 32.0;
+/// A touchpad's travel that moves a snapping scroll area a child along.
+const SNAP_SWIPE: f32 = 40.0;
+/// A touchpad's travel that is one notch to an `on_scroll`.
+const WHEEL_SWIPE: f32 = 50.0;
+/// How long a snapping scroll area takes to glide to its next stop, ms.
+const SNAP_RESPONSE: f64 = 220.0;
+/// The most time one step of a glide covers, seconds.
+const GLIDE_MAX_STEP: f64 = 0.05;
 const BTN_LEFT: u32 = 0x110;
 const ROW_SWIPE: f32 = 40.0;
 
@@ -259,6 +267,14 @@ pub struct TreeView {
     selecting: Option<String>,
     /// The last press on an input, for double clicks.
     last_press: Option<(Instant, String)>,
+    /// A touchpad's travel over a snapping scroll area, not yet a step.
+    snap_rest: f32,
+    /// A wheel's or touchpad's travel over the node with `on_scroll`
+    /// `key`, not yet a notch: its key, whether sideways, and the steps.
+    wheel_rest: Option<(String, bool, f32)>,
+    /// Snapping scroll areas gliding to a stop: their key, offset spring
+    /// and when it was last advanced. `state.scroll` follows them.
+    gliding: Vec<(String, Spring, f64)>,
     /// What to tell the plugin, from keys and the timer.
     outbox: Vec<(String, PopupEvent)>,
 }
@@ -320,6 +336,9 @@ impl TreeView {
             text_sent: None,
             selecting: None,
             last_press: None,
+            snap_rest: 0.0,
+            wheel_rest: None,
+            gliding: Vec::new(),
             outbox: Vec::new(),
         })
     }
@@ -433,6 +452,7 @@ impl TreeView {
         self.blink_from = other.blink_from;
         self.unsent = other.unsent.clone();
         self.text_sent = other.text_sent;
+        self.gliding = other.gliding.clone();
         self.state = ui::State {
             pressed: None,
             sliders: Vec::new(),
@@ -910,7 +930,13 @@ impl TreeView {
             let at = |s: &ui::State| s.scroll.iter().position(|(k, _)| k == key);
             let sent = at(&request.state).map(|i| request.state.scroll[i].1);
             match at(&self.state) {
-                Some(i) if Some(self.state.scroll[i].1) == sent => self.state.scroll[i].1 = *offset,
+                Some(i) if Some(self.state.scroll[i].1) == sent => {
+                    self.state.scroll[i].1 = *offset;
+                    // Revealing moved it: it stops gliding.
+                    if sent.is_some_and(|s| (s - *offset).abs() >= 0.5) {
+                        self.gliding.retain(|(k, ..)| k != key);
+                    }
+                }
                 Some(_) => {}
                 None => self.state.scroll.push((key.clone(), *offset)),
             }
@@ -932,7 +958,18 @@ impl TreeView {
             return;
         };
         let now = anim::now();
-        (self.player).sync(parts.iter().chain(&canvases).map(|p| &p.node), now);
+        // The canvases' sheets: painted only if they paint differently
+        // (before the player forgets the nodes they replace).
+        if let Some(c) = &self.content {
+            let (paint, stale) = self.sheets.sync(canvases, &c.request, &self.player, now);
+            self.stale.extend(stale);
+            for (i, request) in paint {
+                let tag = next_tag();
+                self.assets.sheet(tag, request);
+                self.sheets.asked(i, tag);
+            }
+        }
+        (self.player).sync(parts.iter().map(|p| &p.node).chain(self.sheets.nodes()), now);
         // Layers go on top, in tree order.
         while layers.lives.len() > parts.len() {
             if let Some(mut l) = layers.lives.pop() {
@@ -954,16 +991,6 @@ impl TreeView {
                         time_due: None,
                     });
                 }
-            }
-        }
-        // The canvases' sheets: painted only if they paint differently.
-        if let Some(c) = &self.content {
-            let (paint, stale) = self.sheets.sync(canvases, &c.request);
-            self.stale.extend(stale);
-            for (i, request) in paint {
-                let tag = next_tag();
-                self.assets.sheet(tag, request);
-                self.sheets.asked(i, tag);
             }
         }
         while layers.sheet_subs.len() > self.sheets.layers.len() {
@@ -1010,7 +1037,7 @@ impl TreeView {
                 }
             })
             .collect();
-        let old = self.sheets.arrived(tag, buffers, sheet.step);
+        let old = (self.sheets).arrived(tag, buffers, sheet.step, &mut self.player, anim::now());
         self.stale.extend(old);
         true
     }
@@ -1036,6 +1063,38 @@ impl TreeView {
                 .is_some()
             || self.blink_due(now).is_some()
             || self.unsent.is_some()
+            || !self.gliding.is_empty()
+    }
+
+    /// When the gliding scroll areas move next, if they do and the tree
+    /// isn't being painted (each step waits for the last one's paint).
+    fn glide_due(&self, now: f64) -> Option<f64> {
+        if self.wanted.is_some() {
+            return None;
+        }
+        let last = (self.gliding.iter()).map(|(_, _, t)| *t).reduce(f64::max)?;
+        Some((last + 1.0 / anim::POPUP_FPS - now).max(0.0))
+    }
+
+    /// Move the gliding scroll areas on to `now`; the ones at their stop
+    /// stop gliding.
+    fn glide(&mut self, now: f64) {
+        for (key, s, last) in &mut self.gliding {
+            // At most a few frames' worth a step: a late tick (a slow
+            // paint) slows the glide rather than skipping it.
+            s.advance((now - *last).min(GLIDE_MAX_STEP));
+            *last = now;
+            // The last fraction of a pixel isn't worth a paint.
+            if (s.value - s.target).abs() < 0.25 && s.velocity.abs() < 4.0 {
+                s.snap(s.target);
+            }
+            let v = s.value as f32;
+            match self.state.scroll.iter_mut().find(|(k, _)| k == key) {
+                Some(e) => e.1 = v,
+                None => self.state.scroll.push((key.clone(), v)),
+            }
+        }
+        self.gliding.retain(|(_, s, _)| !s.settled());
     }
 
     /// When the text change `on_change` hasn't heard is due, seconds.
@@ -1072,7 +1131,8 @@ impl TreeView {
             .min()
             .map(|at| (at as f64 - now).clamp(0.001, 1.0));
         let inputs = self.blink_due(now).into_iter().chain(self.unsent_due());
-        let due = due.into_iter().chain(time).chain(inputs).reduce(f64::min);
+        let glide = self.glide_due(now);
+        let due = (due.into_iter().chain(time).chain(inputs).chain(glide)).reduce(f64::min);
         self.pacer.arm(due)
     }
 
@@ -1105,8 +1165,10 @@ impl TreeView {
                 self.paint_live(i);
             }
         }
-        // The caret blinks; a change `on_change` hasn't heard goes.
+        // The caret blinks; a change `on_change` hasn't heard goes; the
+        // scroll areas glide.
         let before = self.state.clone();
+        self.glide(now);
         let shown = self.caret_shown(now);
         if let Some(c) = self.state.focus.as_mut() {
             c.shown = shown;
@@ -1276,9 +1338,51 @@ impl TreeView {
                 state.hovered = None;
                 return None;
             }
-            PointerEventKind::Axis { vertical, .. } => {
+            PointerEventKind::Axis {
+                horizontal,
+                vertical,
+                ..
+            } => {
                 let area =
                     (c.hits.iter().rev()).find(|h| h.kind == "scroll" && h.rect.contains(x, y));
+                // A node with `on_scroll` hears the wheel sideways, and up
+                // and down where no scroll area takes them: a notch (or
+                // WHEEL_SWIPE of a touchpad's travel) at a time.
+                let wheel = (c.hits.iter().rev()).find(|h| h.wheel && h.rect.contains(x, y));
+                if let Some(h) = wheel {
+                    let steps = |a: &AxisScroll| match (a.value120, a.discrete) {
+                        (0, 0) => a.absolute as f32 / WHEEL_SWIPE,
+                        (0, d) => d as f32,
+                        (v, _) => v as f32 / 120.0,
+                    };
+                    let (sx, sy) = (steps(horizontal), steps(vertical));
+                    // A touchpad is never quite straight: only its main
+                    // direction counts.
+                    let along = sx != 0.0 && sx.abs() >= sy.abs();
+                    if along || area.is_none() {
+                        let (s, ahead, back) = match along {
+                            true => (sx, Swipe::Right, Swipe::Left),
+                            false => (sy, Swipe::Down, Swipe::Up),
+                        };
+                        // Another node, the other way or turning around
+                        // starts over.
+                        let mut rest = match self.wheel_rest.take() {
+                            Some((k, a, r)) if k == h.key && a == along && r * s >= 0.0 => r,
+                            _ => 0.0,
+                        };
+                        rest += s;
+                        let event = (rest.abs() >= 1.0 - 1e-4).then(|| {
+                            let dir = if rest > 0.0 { ahead } else { back };
+                            rest -= rest.signum();
+                            (h.key.clone(), PopupEvent::Scroll(dir))
+                        });
+                        if horizontal.stop || vertical.stop {
+                            rest = 0.0;
+                        }
+                        self.wheel_rest = Some((h.key.clone(), along, rest));
+                        return event;
+                    }
+                }
                 if let Some(h) = area {
                     let i = (state.scroll.iter())
                         .position(|(k, _)| k == &h.key)
@@ -1292,7 +1396,46 @@ impl TreeView {
                         vertical.discrete as f32 * WHEEL_STEP
                     };
                     let max = (h.content - h.rect.h).max(0.0);
-                    state.scroll[i].1 = (state.scroll[i].1 + dy).clamp(0.0, max);
+                    let at = state.scroll[i].1;
+                    state.scroll[i].1 = match h.snaps.is_empty() {
+                        true => (at + dy).clamp(0.0, max),
+                        // A child at a time: a wheel's click each, or a
+                        // swipe's SNAP_SWIPE of travel.
+                        false => {
+                            let steps = if vertical.discrete != 0 {
+                                self.snap_rest = 0.0;
+                                vertical.discrete
+                            } else {
+                                self.snap_rest += dy;
+                                let n = (self.snap_rest / SNAP_SWIPE).trunc();
+                                self.snap_rest -= n * SNAP_SWIPE;
+                                n as i32
+                            };
+                            if vertical.stop {
+                                self.snap_rest = 0.0;
+                            }
+                            // From where it is gliding to, so quick clicks
+                            // add up; it glides there unless animations
+                            // are off.
+                            let gliding = self.gliding.iter().position(|(k, ..)| k == &h.key);
+                            let from = gliding.map_or(at, |j| self.gliding[j].1.target as f32);
+                            let to = snap_step(&h.snaps, from, max, steps);
+                            match (self.style.animations, gliding) {
+                                (false, _) => to,
+                                (true, Some(j)) => {
+                                    self.gliding[j].1.retarget(to as f64);
+                                    at
+                                }
+                                (true, None) if (to - at).abs() >= 0.5 => {
+                                    let mut s = Spring::new(at as f64, SNAP_RESPONSE);
+                                    s.retarget(to as f64);
+                                    self.gliding.push((h.key.clone(), s, anim::now()));
+                                    at
+                                }
+                                (true, None) => to,
+                            }
+                        }
+                    };
                 }
                 return None;
             }
@@ -1522,6 +1665,24 @@ fn button_enabled(tree: &ui::Node, key: &str, armed: bool) -> bool {
     })
 }
 
+/// Snapping scroll area offset `at` moved `steps` stops along (back if
+/// negative). The stops are `snaps` (each child at the top), 0 and `max`.
+fn snap_step(snaps: &[f32], at: f32, max: f32, steps: i32) -> f32 {
+    let mut stops: Vec<f32> = (snaps.iter().map(|s| s.clamp(0.0, max)))
+        .chain([0.0, max])
+        .collect();
+    stops.sort_by(f32::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    let mut at = at.clamp(0.0, max);
+    for _ in 0..steps.unsigned_abs() {
+        at = match steps > 0 {
+            true => stops.iter().copied().find(|&s| s > at + 0.5).unwrap_or(max),
+            false => stops.iter().rev().copied().find(|&s| s < at - 0.5).unwrap_or(0.0),
+        };
+    }
+    at
+}
+
 fn shortcut_matches(s: &str, sym: Keysym, mods: Modifiers) -> bool {
     if sym == Keysym::NoSymbol {
         return false;
@@ -1582,6 +1743,21 @@ pub fn disarm(n: &ui::Node) -> ui::Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapping_steps_a_child_at_a_time() {
+        // Children at 0, 100, 200, 300; 250 of 400 shown: max 150.
+        let snaps = [0.0, 100.0, 200.0, 300.0];
+        assert_eq!(snap_step(&snaps, 0.0, 150.0, 1), 100.0);
+        assert_eq!(snap_step(&snaps, 100.0, 150.0, 1), 150.0);
+        assert_eq!(snap_step(&snaps, 150.0, 150.0, 1), 150.0);
+        assert_eq!(snap_step(&snaps, 150.0, 150.0, -1), 100.0);
+        assert_eq!(snap_step(&snaps, 0.0, 150.0, 2), 150.0);
+        // From between stops: to the next one either way.
+        assert_eq!(snap_step(&snaps, 40.0, 150.0, 1), 100.0);
+        assert_eq!(snap_step(&snaps, 40.0, 150.0, -1), 0.0);
+        assert_eq!(snap_step(&snaps, 40.0, 150.0, 0), 40.0);
+    }
 
     fn seek(w: f32, rate: f64) -> ui::LivePart {
         ui::LivePart {

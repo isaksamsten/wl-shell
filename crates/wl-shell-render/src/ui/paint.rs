@@ -216,9 +216,15 @@ pub struct Hit {
     pub enabled: bool,
     /// A scroll area's content height.
     pub content: f32,
+    /// A snapping scroll area's stops: the offsets that put each of its
+    /// children at its top (empty if it doesn't snap).
+    pub snaps: Vec<f32>,
     /// An actual link glyph region or a node with a swipe handler.
     pub link: Option<Arc<str>>,
     pub swipe: bool,
+    /// A node with `on_scroll`: the wheel sideways over it, or up and
+    /// down outside any scroll area, goes to it.
+    pub wheel: bool,
     /// Tracks a press independently of its hover or swipe handlers.
     pub press: bool,
 }
@@ -996,7 +1002,7 @@ impl Painter<'_> {
         let mut j = i + 1;
         while j < end {
             let n = self.nodes[j];
-            if let Kind::Scroll = n.kind {
+            if let Kind::Scroll { .. } = n.kind {
                 j += n.count();
                 continue;
             }
@@ -1065,14 +1071,24 @@ impl Painter<'_> {
                 },
             )
         {
+            let mut snaps = Vec::new();
+            if let Kind::Scroll { snap: true } = n.kind {
+                let mut j = i + 1;
+                for c in &n.children {
+                    snaps.push(self.laid.rects[j].y - self.laid.rects[i + 1].y);
+                    j += c.count();
+                }
+            }
             self.hits.push(Hit {
                 key: key.to_string(),
                 kind: n.kind.name(),
                 rect: visible,
                 enabled,
                 content: self.laid.content[i],
+                snaps,
                 link: None,
                 swipe: n.handlers.swipe,
+                wheel: n.handlers.scroll,
                 press: n.handlers.click
                     || matches!(
                         n.kind,
@@ -1406,7 +1422,7 @@ impl Painter<'_> {
         }
         // The children; a scroll area's on a layer of their own, cut to
         // it and moved by its offset.
-        if let Kind::Scroll = n.kind {
+        if let Kind::Scroll { .. } = n.kind {
             let content = self.laid.content[i];
             let max = (content - rect.h).max(0.0);
             let was = self.scroll_of(key).clamp(0.0, max);
@@ -1508,9 +1524,11 @@ impl Painter<'_> {
                         kind: "link",
                         enabled: true,
                         content: 0.0,
+                        snaps: Vec::new(),
                         rect,
                         link: Some(url.clone()),
                         swipe: false,
+                        wheel: false,
                         press: true,
                     });
                 }

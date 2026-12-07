@@ -71,7 +71,8 @@ the Trash. The pins file (`$XDG_STATE_HOME/wl-dock/pinned`) holds it as an
 Standalone widgets have no windows and no indicator. A left click opens or
 closes the popup if the plugin has `popup_on = 'click'`. Otherwise the click
 calls the plugin's `on_click('left')`, or opens or closes the popup if the
-plugin has no `on_click`. A middle click calls `on_click('middle')`. The
+plugin has no `on_click`. A middle click calls `on_click('middle')`, and the
+wheel calls `on_scroll(dir, output)` if the plugin has it. The
 right-click menu has **Remove from Dock**, and dropping the widget on the
 Trash does the same. Removing it deletes the `@clock` line but keeps
 `[widget.clock]`, so you can pin it again later. Until the plugin draws an
@@ -576,8 +577,23 @@ echo "urgent 0x5f2a foot" | wl-dock emit --topic urgency
 | `reveal`  | `false`       | Also bring a hidden dock back while a window waits                                        |
 | `ignore`  | —             | App IDs never to light, e.g. `["foot"]`                                                   |
 
-The sources in [`plugins/`](plugins) are good starting points for your own
-plugins.
+## Optional plugins
+
+wl-shell's [`plugins/`](../../plugins) folder has plugins that aren't
+bundled, each with a README on installing and setting it up: copy the
+file to `~/.config/wl-dock/plugins/` and add its table.
+
+| Plugin                                                | Does                                                                                                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| [`workspaces`](../../plugins/workspaces/README.md)    | A workspace switcher for umbriel and niri (others by an adapter): a wheel of screens with the apps' icons; a popup of every workspace's strip; the wheel switches and scrolls |
+| [`control`](../../plugins/control/README.md)          | A control center: Wi-Fi, Bluetooth, sound, brightness and toggles                                            |
+| [`battery`](../../plugins/battery/README.md)          | The battery as a ring, with low-battery warnings                                                             |
+| [`brightness`](../../plugins/brightness/README.md)    | The backlight from your brightness keys, in an on-screen display                                             |
+| [`osd`](../../plugins/osd/README.md)                  | System changes (volume, brightness…) in the on-screen display                                                |
+| [`agent`](../../plugins/agent/README.md)              | Claude Code and Codex permission prompts                                                                     |
+
+The sources in [`plugins/`](plugins) and these are good starting points
+for your own plugins.
 
 ## Writing a plugin
 
@@ -1115,6 +1131,7 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | `on_open()`                  | When the popup opens                                            |                                                                            |
 | `on_close()`                 | When the popup closes                                           |                                                                            |
 | `on_click(btn)`              | A standalone widget's item is clicked (left: see `popup_on`)    | `btn`: `'left'` or `'middle'`                                              |
+| `on_scroll(dir, output)`     | The wheel over a standalone widget's item, once per notch       | `dir`: `'up'`, `'down'`, `'left'` or `'right'`; `output`: the dock's connector (`'DP-1'`) |
 | `on_app()`                   | `dock.app` gained names (see above)                             |                                                                            |
 | `on_message(msg, reply)`     | A message on one of its `topics` (see [Messages](#messages))    | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
 | `on_cancel(id)`              | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                                 |
@@ -1191,6 +1208,16 @@ popup to another widget, the next popup opens at once. The dock handles
 hover and pressed looks, slider drags, scrolling and typing itself. It
 calls the plugin's handlers as described in [Interaction](#interaction). A
 popup with an input can take the keyboard, see [Text input](#text-input).
+
+#### `on_scroll(dir, output)`
+
+The wheel over a standalone widget's item calls `on_scroll` once per
+notch, with `'up'` or `'down'`, and `'left'` or `'right'` for a tilting
+wheel. A touchpad calls it once per 50 pixels of scrolling, in its main
+direction only. `output` is the connector of the dock it happened on, as
+in `tile.output`, so a [`per_output`](#icontile) widget can act on that
+monitor. Without the hook the wheel does nothing there. On an app's item
+the wheel stays the app's (its `scroll-up` and `scroll-down` commands).
 
 ### Launcher actions
 
@@ -1409,7 +1436,7 @@ color`. A tree may have at most 5000 nodes and be at most 64 levels deep.
 | `ui.grid{}`            | `columns`: a count (1–64) or a list of widths: pixels, `'1fr'`, `'auto'`. `gap`, `row_gap`                                                                                                                                                        |
 | `ui.stack{}`           | Layers its children; the first is at the bottom. `align`: `center` (default), `stretch`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`                                                                 |
 | `ui.box{}`             | A container. `variant`: `card`, `inset`, `badge`                                                                                                                                                                                                  |
-| `ui.scroll{}`          | Scrolls its content vertically when it is taller than the box. Limit it with `height` or `max_height`                                                                                                                                             |
+| `ui.scroll{}`          | Scrolls its content vertically when it is taller than the box. Limit it with `height` or `max_height`. `snap = true`: it shows whole children only, and the wheel moves it one child at a time                                                    |
 | `ui.spacer{}`          | Fixed space with `size`, or without `size` it takes up the free space in a row or column                                                                                                                                                          |
 | `ui.divider{}`         | A thin line                                                                                                                                                                                                                                       |
 | `ui.text{'…'}`         | `style`: `body` (default), `title`, `muted`, `caption`. `weight`: `normal`, `light`, `medium`, `bold` or 100–900. `color`, `size`, `align` (`start`/`left`, `center`, `end`/`right`), `max_lines`. Numbers become text. At most 10,000 characters |
@@ -1511,6 +1538,12 @@ Set `swipe = function(dir) … end` on a list row or the banner root to
 handle a pointer drag (`left`, `right`, `up`, `down`). A recognized swipe
 does not click. A banner without a handler keeps its default swipe-to-dismiss;
 with a handler, the plugin decides whether to close it.
+
+Any node can have an `on_scroll(dir)`, which hears the wheel over it once
+per notch (or 50 pixels of touchpad travel, in its main direction only):
+`left` and `right` always, and `up` and `down` where no `ui.scroll` under
+the pointer takes them. A node inside a scroll area thus gets only the
+sideways wheel, and the area keeps scrolling up and down.
 
 `dock.activation_token([app_id])` requests one Wayland activation token
 from a user click, link click, toggle, or area shortcut handler. It returns

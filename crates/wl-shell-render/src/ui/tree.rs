@@ -507,11 +507,19 @@ pub struct Handlers {
     pub link: bool,
     pub swipe: bool,
     pub submit: bool,
+    /// `on_scroll`: hears the wheel over it (see `Hit::wheel`).
+    pub scroll: bool,
 }
 
 impl Handlers {
     pub fn any(&self) -> bool {
-        self.click || self.change || self.commit || self.link || self.swipe || self.submit
+        self.click
+            || self.change
+            || self.commit
+            || self.link
+            || self.swipe
+            || self.submit
+            || self.scroll
     }
 }
 
@@ -534,8 +542,11 @@ pub enum Kind {
         variant: Option<BoxVariant>,
     },
     /// A column that scrolls vertically past `max_height`; the host owns
-    /// the offset.
-    Scroll,
+    /// the offset. With `snap`, it is cut to the children that fit whole,
+    /// and the wheel moves it a child at a time.
+    Scroll {
+        snap: bool,
+    },
     /// Flexible space; `size` fixes its length.
     Spacer {
         size: Option<f32>,
@@ -651,7 +662,7 @@ impl Kind {
             Kind::Grid { .. } => "grid",
             Kind::Stack { .. } => "stack",
             Kind::Box { .. } => "box",
-            Kind::Scroll => "scroll",
+            Kind::Scroll { .. } => "scroll",
             Kind::Spacer { .. } => "spacer",
             Kind::Divider => "divider",
             Kind::Text { .. } => "text",
@@ -676,7 +687,7 @@ impl Kind {
             Kind::Button { .. }
                 | Kind::Slider { .. }
                 | Kind::Toggle { .. }
-                | Kind::Scroll
+                | Kind::Scroll { .. }
                 | Kind::Input { .. }
         )
     }

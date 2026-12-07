@@ -465,6 +465,7 @@ impl<'a> Builder<'a> {
             "on_link",
             "swipe",
             "on_submit",
+            "on_scroll",
         ] {
             match p.get(field)? {
                 Value::Nil => {}
@@ -501,6 +502,7 @@ impl<'a> Builder<'a> {
                     "on_link" => node.handlers.link = true,
                     "swipe" => node.handlers.swipe = true,
                     "on_submit" => node.handlers.submit = true,
+                    "on_scroll" => node.handlers.scroll = true,
                     _ => unreachable!(),
                 }
             }
@@ -575,7 +577,9 @@ impl<'a> Builder<'a> {
                     ],
                 )?,
             },
-            "scroll" => Kind::Scroll,
+            "scroll" => Kind::Scroll {
+                snap: p.bool("snap")?.unwrap_or(false),
+            },
             "spacer" => Kind::Spacer {
                 size: p.f32("size")?,
             },

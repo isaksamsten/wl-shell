@@ -724,9 +724,10 @@ pub struct WlDock {
     /// A right click whose menu opens once its app's desktop entry
     /// arrives.
     pending_menu: Option<Pressed>,
-    /// Scrolling on an icon not yet run as a command: the app, and steps
-    /// (down is positive).
-    scrolled: Option<(String, f64)>,
+    /// Scrolling on an icon not yet run as a command (or told to its
+    /// widget): the item, and steps across and down (right and down
+    /// are positive).
+    scrolled: Option<(String, f64, f64)>,
     /// Warned that `activate-command` is missing.
     warned_activate: bool,
     /// The items may have changed since they were last built.
@@ -4668,44 +4669,84 @@ impl WlDock {
     }
 
     /// Scrolling on an icon: the app's `scroll-up` and `scroll-down`
-    /// commands, one per wheel notch (or `SCROLL_STEP` pixels of touchpad
-    /// scrolling).
-    fn scroll(&mut self, core: &Core<Self>, output: &WlOutput, vertical: &AxisScroll) {
+    /// commands, or a standalone widget's `on_scroll(dir, output)`, one
+    /// per wheel notch (or `SCROLL_STEP` pixels of touchpad scrolling).
+    /// Only widgets hear scrolling sideways.
+    fn scroll(
+        &mut self,
+        core: &Core<Self>,
+        output: &WlOutput,
+        horizontal: &AxisScroll,
+        vertical: &AxisScroll,
+    ) {
         let Some(item) = self.hovered_item(output) else {
             self.scrolled = None;
             return;
         };
+        let widget = item.is_widget() && self.widgets.takes_scroll(&item.app_id);
         let app = self.config.app(&item.app_id);
         let up = app.and_then(|a| a.scroll_up.clone());
         let down = app.and_then(|a| a.scroll_down.clone());
-        if up.is_none() && down.is_none() {
+        if !widget && up.is_none() && down.is_none() {
             return;
         }
-        let steps = match (vertical.value120, vertical.discrete) {
-            (0, 0) => vertical.absolute / SCROLL_STEP,
+        let steps = |a: &AxisScroll| match (a.value120, a.discrete) {
+            (0, 0) => a.absolute / SCROLL_STEP,
             (0, d) => d as f64,
             (v, _) => v as f64 / 120.0,
         };
-        let mut total = match self.scrolled.take() {
-            Some((app_id, total)) if app_id == item.app_id => total,
-            _ => 0.0,
+        let (mut sx, mut sy) = (steps(horizontal), steps(vertical));
+        // A touchpad's scrolling is never quite straight: only its main
+        // direction counts.
+        if !widget || sx.abs() < sy.abs() {
+            sx = 0.0;
+        } else {
+            sy = 0.0;
+        }
+        let (mut tx, mut ty) = match self.scrolled.take() {
+            Some((key, tx, ty)) if key == item.app_id => (tx, ty),
+            _ => (0.0, 0.0),
         };
         // Turning around starts over.
-        if total * steps < 0.0 {
-            total = 0.0;
-        }
-        total += steps;
-        while total.abs() >= 1.0 - 1e-6 {
-            let (command, key) = match total > 0.0 {
-                true => (&down, "scroll-down"),
-                false => (&up, "scroll-up"),
+        let add = |total: &mut f64, steps: f64| {
+            if *total * steps < 0.0 {
+                *total = 0.0;
+            }
+            *total += steps;
+        };
+        add(&mut tx, sx);
+        add(&mut ty, sy);
+        let connector = (self.docks.iter().find(|d| d.output == *output))
+            .map(|d| d.connector.clone().unwrap_or_else(|| d.name.clone()));
+        let fire = |total: &mut f64, ahead: &'static str, back: &'static str| {
+            let mut dirs = Vec::new();
+            while total.abs() >= 1.0 - 1e-6 {
+                dirs.push(if *total > 0.0 { ahead } else { back });
+                *total -= total.signum();
+            }
+            dirs
+        };
+        let dirs: Vec<_> = (fire(&mut tx, "right", "left").into_iter())
+            .chain(fire(&mut ty, "down", "up"))
+            .collect();
+        for dir in dirs {
+            if widget {
+                let kind = wl_shell_lua::RequestKind::Scroll {
+                    dir: dir.into(),
+                    output: connector.clone(),
+                };
+                self.widgets.notify(&item.app_id, kind);
+                continue;
+            }
+            let (command, key) = match dir {
+                "down" => (&down, "scroll-down"),
+                _ => (&up, "scroll-up"),
             };
             if let Some(command) = command {
                 self.app_command(core, &item.app_id, command, key);
             }
-            total -= total.signum();
         }
-        self.scrolled = Some((item.app_id, total));
+        self.scrolled = Some((item.app_id, tx, ty));
     }
 
     /// A left click on `item` on the dock on `output`, `pressed` there:
@@ -6398,10 +6439,14 @@ impl Program for WlDock {
                 AreaInput::Dismiss => self.dismiss_area(core),
                 AreaInput::None => {}
             }
+            // The wheel may have set a scroll area gliding.
+            self.schedule_ticks(core);
             return;
         }
         if let Some(i) = (self.banner_views.iter()).position(|v| *v.surface() == event.surface) {
-            return self.banner_pointer(core, i, event);
+            self.banner_pointer(core, i, event);
+            self.schedule_ticks(core);
+            return;
         }
         if let Some(d) = (self.docks.iter_mut()).find(|d| d.has_widget_surface(&event.surface)) {
             let on_input = d.widget_press_on_input(event);
@@ -6432,6 +6477,8 @@ impl Program for WlDock {
             if matches!(event.kind, PointerEventKind::Leave { .. }) {
                 self.leave_widget(core);
             }
+            // The wheel may have set a scroll area gliding.
+            self.schedule_ticks(core);
             return;
         }
         if let Some(dock) = (self.docks.iter_mut()).find(|d| d.has_strip_surface(&event.surface)) {
@@ -6508,8 +6555,12 @@ impl Program for WlDock {
                 self.button(core, &output, button, serial, (x, y), false);
             }
             PointerEventKind::Axis { .. } if dragging => {}
-            PointerEventKind::Axis { vertical, .. } => {
-                self.scroll(core, &output, &vertical);
+            PointerEventKind::Axis {
+                horizontal,
+                vertical,
+                ..
+            } => {
+                self.scroll(core, &output, &horizontal, &vertical);
             }
         }
     }

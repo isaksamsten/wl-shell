@@ -327,6 +327,17 @@ impl Player {
         self.eases.get(key).map(|(e, _)| e.at(now))
     }
 
+    /// Node `key`'s easing starts over at `now`, from where it set out
+    /// (its frames came in after it began).
+    pub fn restart(&mut self, key: &str, now: f64) {
+        if let Some((e, _)) = self.eases.get_mut(key)
+            && e.from != e.to
+            && self.enabled
+        {
+            e.start = now;
+        }
+    }
+
     /// A loop's (or sweeping bar's) position at `now`, 0 to 1.
     fn phase(&self, key: Option<&str>, period: f64, mirror: bool, now: f64) -> f64 {
         let start = key.and_then(|k| self.loops.get(k)).map_or(now, |l| l.1);

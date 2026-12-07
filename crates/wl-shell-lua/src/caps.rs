@@ -2,9 +2,9 @@
 //! host's registry of it.
 //!
 //! A plugin file returns one table. Widget hooks (`icon`, `label`,
-//! `popup`, `on_open`, `on_close`, `on_click`) sit at its top level or
-//! under `widget`, next to `span`, `popup_on` and `per_output`; `setup`
-//! at the top level (or under `widget`).
+//! `popup`, `on_open`, `on_close`, `on_click`, `on_scroll`) sit at its
+//! top level or under `widget`, next to `span`, `popup_on` and
+//! `per_output`; `setup` at the top level (or under `widget`).
 //! `actions` and `sources` are lists of tables for the launcher. An
 //! action has an `id`, a `name`, an `icon`, a `when` filter (see
 //! `subject.rs`), a `run(s, choice)` function and, optionally,
@@ -35,6 +35,9 @@ pub struct WidgetCaps {
     pub on_open: bool,
     pub on_close: bool,
     pub on_click: bool,
+    /// `on_scroll(dir, output)`: the wheel over a standalone widget's
+    /// item is its own.
+    pub on_scroll: bool,
     /// The tile's length along the dock, per axis.
     pub span: Spans,
     /// What opens the popup of a standalone widget (an app's always
@@ -203,6 +206,7 @@ impl Capabilities {
             on_open: is_fn(&widget, "on_open"),
             on_close: is_fn(&widget, "on_close"),
             on_click: is_fn(&widget, "on_click"),
+            on_scroll: is_fn(&widget, "on_scroll"),
             span: span(&widget.get::<Value>("span").map_err(e)?)?,
             popup_on: popup_on(&widget.get::<Value>("popup_on").map_err(e)?)?,
             per_output: match widget.get::<Value>("per_output").map_err(e)? {

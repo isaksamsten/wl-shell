@@ -1477,8 +1477,9 @@ impl DockView {
         });
         a.size = size;
         let parts: Vec<ui::LivePart> = live.iter().take(anim::MAX_PER_TILE).cloned().collect();
-        let (paint, stale) = a.sheets.sync(parts, request);
-        a.player.sync(a.sheets.nodes(), anim::now());
+        let now = anim::now();
+        let (paint, stale) = a.sheets.sync(parts, request, &a.player, now);
+        a.player.sync(a.sheets.nodes(), now);
         self.anim_stale.extend(stale);
         for (i, req) in paint {
             let tag = next_tag();
@@ -1509,7 +1510,7 @@ impl DockView {
                 }
             })
             .collect();
-        let old = a.sheets.arrived(tag, buffers, sheet.step);
+        let old = (a.sheets).arrived(tag, buffers, sheet.step, &mut a.player, anim::now());
         self.anim_stale.extend(old);
         self.kick();
         true
