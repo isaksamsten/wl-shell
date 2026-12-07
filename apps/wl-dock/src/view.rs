@@ -457,6 +457,48 @@ struct SlotSubs {
     anims: Vec<Sub>,
 }
 
+/// Play a tile's animated canvases (`tile`: its animation, and its
+/// icon's rect and alpha) on `subs`, over `below`, making the subs it
+/// lacks with `new_sub`; with none, hide them.
+fn play_tile(
+    subs: &mut Vec<Sub>,
+    below: &WlSurface,
+    tile: Option<(&TileAnim, (Rect, f64))>,
+    now: f64,
+    new_sub: &dyn Fn() -> Sub,
+) {
+    let Some((a, (r, alpha))) = tile else {
+        for sub in subs.iter_mut() {
+            sub.clear();
+        }
+        return;
+    };
+    let (kx, ky) = (
+        r.w / a.size.0.max(1.0) as f64,
+        r.h / a.size.1.max(1.0) as f64,
+    );
+    while subs.len() < a.sheets.layers.len() {
+        let sub = new_sub();
+        // Over the tile and the layers before it, in tree order.
+        sub.place_above(subs.last().map_or(below, |s| s.surface()));
+        subs.push(sub);
+    }
+    for (k, sub) in subs.iter_mut().enumerate() {
+        let Some(l) = a.sheets.layers.get(k) else {
+            sub.clear();
+            continue;
+        };
+        let p = l.part.rect;
+        let at = Rect::new(
+            r.x + p.x as f64 * kx,
+            r.y + p.y as f64 * ky,
+            p.w as f64 * kx,
+            p.h as f64 * ky,
+        );
+        sub.present(a.sheets.shown(k, &a.player, now), at, alpha);
+    }
+}
+
 /// Where the attentions' light goes, as `place_all` last put things.
 #[derive(Clone, Debug)]
 struct LightAt {
@@ -800,6 +842,12 @@ pub struct DockView {
     /// Per slot, where its tile's animated canvases go (its icon's rect
     /// and alpha), as last placed; None where none show.
     anim_at: Vec<Option<(Rect, f64)>>,
+    /// The dragged (or flying) icon's animated canvases, over `drag_sub`;
+    /// made when first needed.
+    drag_anims: Vec<Sub>,
+    /// Where they go (its app, its icon's rect and alpha), as last
+    /// placed; None while no lifted tile shows.
+    drag_anim_at: Option<(String, Rect, f64)>,
     /// Paces the tiles' animations.
     anim_pacer: Pacer,
     /// The frame callback pending was asked for by the animations
@@ -977,6 +1025,8 @@ impl DockView {
             widget_icons: BTreeMap::new(),
             tile_anims: BTreeMap::new(),
             anim_at: Vec::new(),
+            drag_anims: Vec::new(),
+            drag_anim_at: None,
             anim_pacer: Pacer::default(),
             anim_frame: false,
             anim_stale: Vec::new(),
@@ -1465,41 +1515,17 @@ impl DockView {
 
     /// Show the tiles' frames for now, where `place_all` last put them.
     fn place_anims(&mut self, now: f64) {
+        let parent = self.layer.wl_surface();
+        let new_sub = || Sub::new(&self.g, parent, &self.no_input, &self.qh);
         for (i, subs) in self.slot_subs.iter_mut().enumerate() {
             let at = self.anim_at.get(i).copied().flatten();
             let anim = (self.slots.get(i)).and_then(|s| self.tile_anims.get(&s.item.app_id));
-            let (Some((r, alpha)), Some(a)) = (at, anim) else {
-                for sub in &mut subs.anims {
-                    sub.clear();
-                }
-                continue;
-            };
-            let (kx, ky) = (
-                r.w / a.size.0.max(1.0) as f64,
-                r.h / a.size.1.max(1.0) as f64,
-            );
-            while subs.anims.len() < a.sheets.layers.len() {
-                let sub = Sub::new(&self.g, self.layer.wl_surface(), &self.no_input, &self.qh);
-                // Over the tile and the layers before it, in tree order.
-                let below = subs.anims.last().unwrap_or(&subs.icon);
-                sub.place_above(below.surface());
-                subs.anims.push(sub);
-            }
-            for (k, sub) in subs.anims.iter_mut().enumerate() {
-                let Some(l) = a.sheets.layers.get(k) else {
-                    sub.clear();
-                    continue;
-                };
-                let p = l.part.rect;
-                let at = Rect::new(
-                    r.x + p.x as f64 * kx,
-                    r.y + p.y as f64 * ky,
-                    p.w as f64 * kx,
-                    p.h as f64 * ky,
-                );
-                sub.present(a.sheets.shown(k, &a.player, now), at, alpha);
-            }
+            play_tile(&mut subs.anims, subs.icon.surface(), anim.zip(at), now, &new_sub);
         }
+        // The lifted icon's, over it.
+        let lifted = (self.drag_anim_at.as_ref())
+            .and_then(|(app, r, alpha)| Some((self.tile_anims.get(app)?, (*r, *alpha))));
+        play_tile(&mut self.drag_anims, self.drag_sub.surface(), lifted, now, &new_sub);
     }
 
     /// The pointer left the tile of `old` for that of `new` (apps): their
@@ -1525,9 +1551,12 @@ impl DockView {
             return None;
         }
         let now = anim::now();
+        let lifted = self.drag_anim_at.as_ref().map(|(app, ..)| app.as_str());
         let due = (self.slots.iter().zip(&self.anim_at))
             .filter(|(_, at)| at.is_some())
-            .filter_map(|(s, _)| self.tile_anims.get(&s.item.app_id))
+            .map(|(s, _)| s.item.app_id.as_str())
+            .chain(lifted)
+            .filter_map(|app| self.tile_anims.get(app))
             .filter_map(|a| a.sheets.due(&a.player, now, anim::TILE_FPS))
             .reduce(f64::min);
         self.anim_pacer.arm(due)
@@ -3129,10 +3158,15 @@ impl DockView {
         let lifted_key = (lifted.as_deref())
             .and_then(|a| self.slots.iter().find(|s| s.item.app_id == a))
             .and_then(|s| self.icon_key(&s.item));
+        // A tile's animated canvases go over it.
+        let mut drag_anim_at = None;
         match (lifted_rect, lifted_key) {
             (Some(r), Some(key)) => {
                 let padded = r.outset(key.pad() as f64 * r.w / key_size);
                 (self.drag_sub).present(cache.icon_or_older(&key).as_ref(), padded, seen);
+                if key.tile.is_some() && seen > 0.0 {
+                    drag_anim_at = Some((key.app_id.clone(), r, seen));
+                }
             }
             _ => self.drag_sub.clear(),
         }
@@ -3202,6 +3236,7 @@ impl DockView {
         }
         drop(cache);
         self.anim_at = anim_at;
+        self.drag_anim_at = drag_anim_at;
         self.place_anims(anim::now());
         self.place_light();
 
