@@ -1,0 +1,548 @@
+//! The worker: decode an image file and make an output's buffer of it
+//! (see fit.rs), off the event loop. Requests go over a channel; results
+//! come back through a calloop channel.
+//!
+//! Requests that arrive together are done together, so outputs that show
+//! the same file decode it once; the decoded image is dropped as soon as
+//! they are done. A request no output wants anymore (`Loader::want`) is
+//! skipped, and a stale result is dropped by the caller.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Instant, SystemTime};
+
+use calloop::channel;
+use image::imageops::{self, FilterType};
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use wl_shell_log::info;
+use wl_shell_render::{Image, blur};
+
+use crate::config::Fit;
+use crate::fit::{self, Placement, Rect};
+
+/// One output buffer: the file (and its modification time, so a changed
+/// file is another buffer), the buffer's size, and how the image fills it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub path: PathBuf,
+    pub mtime: Option<SystemTime>,
+    /// Buffer pixels.
+    pub size: (u32, u32),
+    pub fit: Fit,
+    /// 0xRRGGBBff, around and behind the image.
+    pub color: u32,
+    /// For a backdrop: blurred, scaled down and tinted.
+    pub backdrop: Option<Blur>,
+}
+
+/// How a backdrop is made of the wallpaper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Blur {
+    /// Buffer pixels.
+    pub radius: u32,
+    /// Premultiplied 0xRRGGBBAA over the blurred image.
+    pub tint: u32,
+}
+
+pub struct Loaded {
+    pub key: Key,
+    pub result: Result<Image, String>,
+}
+
+pub struct Loader {
+    jobs: mpsc::Sender<Vec<Key>>,
+    /// Requests not sent yet.
+    queue: Vec<Key>,
+    wanted: Arc<Mutex<HashSet<Key>>>,
+}
+
+impl Loader {
+    pub fn spawn() -> std::io::Result<(Self, channel::Channel<Loaded>)> {
+        let (jobs, inbox) = mpsc::channel::<Vec<Key>>();
+        let (results, channel) = channel::channel();
+        let wanted: Arc<Mutex<HashSet<Key>>> = Arc::default();
+        let worker_wanted = wanted.clone();
+        std::thread::Builder::new()
+            .name("wl-wallpaper-loader".into())
+            .spawn(move || work(inbox, results, worker_wanted))?;
+        let loader = Self {
+            jobs,
+            queue: Vec::new(),
+            wanted,
+        };
+        Ok((loader, channel))
+    }
+
+    /// Make the buffer for `key`, once `flush`ed.
+    pub fn request(&mut self, key: Key) {
+        self.queue.push(key);
+    }
+
+    /// Send the requests since the last flush, together, so that outputs
+    /// showing the same file decode it once. Only `wanted` are still
+    /// wanted: older requests for others are skipped.
+    pub fn flush(&mut self, wanted: HashSet<Key>) {
+        *self.wanted.lock().unwrap() = wanted;
+        if !self.queue.is_empty() {
+            let _ = self.jobs.send(std::mem::take(&mut self.queue));
+        }
+    }
+}
+
+fn work(
+    inbox: mpsc::Receiver<Vec<Key>>,
+    results: channel::Sender<Loaded>,
+    wanted: Arc<Mutex<HashSet<Key>>>,
+) {
+    while let Ok(mut batch) = inbox.recv() {
+        batch.extend(inbox.try_iter().flatten());
+        let mut seen = HashSet::new();
+        batch.retain(|k| seen.insert(k.clone()));
+        // Group by file, in order.
+        while let Some(head) = batch.first().cloned() {
+            let (same, rest): (Vec<Key>, Vec<Key>) = batch
+                .into_iter()
+                .partition(|k| k.path == head.path && k.mtime == head.mtime);
+            batch = rest;
+            let is_wanted = |k: &Key| wanted.lock().unwrap().contains(k);
+            if !same.iter().any(is_wanted) {
+                continue;
+            }
+            let start = Instant::now();
+            let decoded = decode(&head.path);
+            if let Ok(img) = &decoded {
+                info!(
+                    "{}: {}x{}, decoded in {} ms",
+                    head.path.display(),
+                    img.width(),
+                    img.height(),
+                    start.elapsed().as_millis()
+                );
+            }
+            // A backdrop is made of the wallpaper, which is made once.
+            let mut sharp: Option<(Key, Image)> = None;
+            for key in backdrops_first(same) {
+                if !is_wanted(&key) {
+                    continue;
+                }
+                let start = Instant::now();
+                let base = Key {
+                    backdrop: None,
+                    ..key.clone()
+                };
+                let result = match &decoded {
+                    Ok(img) => {
+                        if sharp.as_ref().is_none_or(|(k, _)| *k != base) {
+                            sharp = Some((base.clone(), render_sharp(img, &base)));
+                        }
+                        Ok(match key.backdrop {
+                            Some(b) => blurred(&sharp.as_ref().expect("made").1, b),
+                            // The last of its base: it can have it.
+                            None => sharp.take().expect("made").1,
+                        })
+                    }
+                    Err(e) => Err(e.clone()),
+                };
+                if result.is_ok() {
+                    info!(
+                        "{}: {}x{} ({}{}) made in {} ms",
+                        key.path.display(),
+                        key.size.0,
+                        key.size.1,
+                        key.fit.name(),
+                        if key.backdrop.is_some() {
+                            ", backdrop"
+                        } else {
+                            ""
+                        },
+                        start.elapsed().as_millis()
+                    );
+                }
+                if results.send(Loaded { key, result }).is_err() {
+                    return;
+                }
+            }
+        }
+        release_memory();
+    }
+}
+
+/// `keys` (of one file) in an order to make them in: the backdrops of a
+/// wallpaper before it, so it can be handed over once they are made of it.
+fn backdrops_first(mut keys: Vec<Key>) -> Vec<Key> {
+    let base = |k: &Key| (k.size, k.fit, k.color);
+    let bases: Vec<_> = keys.iter().map(base).collect();
+    keys.sort_by_key(|k| {
+        let first = bases.iter().position(|b| *b == base(k));
+        (first, k.backdrop.is_none())
+    });
+    keys
+}
+
+/// Give the memory of decoded and scaled images back to the system: the
+/// allocator keeps it otherwise, and an idle daemon should be small.
+fn release_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim only releases free memory.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Decode the file at `path`, turned as its EXIF orientation says, as
+/// premultiplied BGRA (in an `RgbaImage`, whose filters don't care about
+/// the order of channels).
+pub fn decode(path: &Path) -> Result<RgbaImage, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let mut decoder = ImageReader::open(path)
+        .map_err(|e| err(&e))?
+        .with_guessed_format()
+        .map_err(|e| err(&e))?
+        .into_decoder()
+        .map_err(|e| err(&e))?;
+    let orientation = decoder.orientation().ok();
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| err(&e))?;
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
+    let mut rgba = img.into_rgba8();
+    if rgba.width() == 0 || rgba.height() == 0 {
+        return Err(err(&"empty image"));
+    }
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+        let pre = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+        px.copy_from_slice(&[pre(b), pre(g), pre(r), a]);
+    }
+    Ok(rgba)
+}
+
+/// Check that `path` is an image we can decode, from its header only.
+pub fn probe(path: &Path) -> Result<(u32, u32), String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    ImageReader::open(path)
+        .map_err(|e| err(&e))?
+        .with_guessed_format()
+        .map_err(|e| err(&e))?
+        .into_dimensions()
+        .map_err(|e| err(&e))
+}
+
+/// The buffer for `key` from the decoded `img`: `key.color` with the image
+/// over it where `key.fit` puts it; for a backdrop, that blurred and tinted,
+/// at a fraction of the size.
+#[cfg(test)]
+pub fn render(img: &RgbaImage, key: &Key) -> Image {
+    let sharp = render_sharp(img, key);
+    match key.backdrop {
+        Some(b) => blurred(&sharp, b),
+        None => sharp,
+    }
+}
+
+/// The backdrop of the wallpaper `sharp`.
+fn blurred(sharp: &Image, b: Blur) -> Image {
+    let pixels = blur::Pixels {
+        width: sharp.width,
+        height: sharp.height,
+        data: &sharp.data,
+    };
+    blur::blurred(pixels, sharp.width, sharp.height, b.radius, b.tint)
+}
+
+fn render_sharp(img: &RgbaImage, key: &Key) -> Image {
+    let (bw, bh) = (key.size.0.max(1), key.size.1.max(1));
+    let [r, g, b, _] = key.color.to_be_bytes();
+    let mut data = Vec::with_capacity(bw as usize * bh as usize * 4);
+    for _ in 0..bw as usize * bh as usize {
+        data.extend_from_slice(&[b, g, r, 255]);
+    }
+    let mut out = Image {
+        width: bw,
+        height: bh,
+        data,
+    };
+    match fit::place(key.fit, img.dimensions(), (bw, bh)) {
+        Placement::Scaled { src, dst } => {
+            let scaled = resample(img, src, dst.w, dst.h);
+            over(&mut out, &scaled, dst.x as i64, dst.y as i64);
+        }
+        Placement::Tile => {
+            let (iw, ih) = img.dimensions();
+            for y in (0..bh).step_by(ih as usize) {
+                for x in (0..bw).step_by(iw as usize) {
+                    over(&mut out, img, x as i64, y as i64);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The part `src` of `img` scaled to `w`x`h`: averaged down by whole
+/// factors first, then Lanczos3 for the rest.
+fn resample(img: &RgbaImage, src: Rect<f64>, w: u32, h: u32) -> RgbaImage {
+    let (iw, ih) = img.dimensions();
+    let x0 = (src.x.floor() as u32).min(iw - 1);
+    let y0 = (src.y.floor() as u32).min(ih - 1);
+    let x1 = ((src.x + src.w).ceil() as u32).clamp(x0 + 1, iw);
+    let y1 = ((src.y + src.h).ceil() as u32).clamp(y0 + 1, ih);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    if (cw, ch) == (w, h) {
+        return imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+    }
+    let (fx, fy) = ((cw / w).max(1), (ch / h).max(1));
+    let reduced = if fx > 1 || fy > 1 {
+        average(img, (x0, y0, cw, ch), fx, fy)
+    } else {
+        imageops::crop_imm(img, x0, y0, cw, ch).to_image()
+    };
+    if reduced.dimensions() == (w, h) {
+        return reduced;
+    }
+    imageops::resize(&reduced, w, h, FilterType::Lanczos3)
+}
+
+/// The rect `(x, y, w, h)` of `img`, each `fx`x`fy` block averaged into a
+/// pixel (the blocks at the right and bottom edges may be smaller).
+fn average(img: &RgbaImage, (x, y, w, h): (u32, u32, u32, u32), fx: u32, fy: u32) -> RgbaImage {
+    let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
+    let stride = img.width() as usize * 4;
+    let src = img.as_raw();
+    let mut out = Vec::with_capacity(ow as usize * oh as usize * 4);
+    let mut sums = vec![0u32; ow as usize * 4];
+    for j in 0..oh {
+        sums.fill(0);
+        let rows = (y + j * fy)..(y + ((j + 1) * fy).min(h));
+        let n_rows = rows.len() as u32;
+        for row in rows {
+            let line = &src[row as usize * stride..][..stride];
+            for i in 0..ow {
+                let cols = (x + i * fx)..(x + ((i + 1) * fx).min(w));
+                let sum = &mut sums[i as usize * 4..][..4];
+                for col in cols {
+                    let p = &line[col as usize * 4..][..4];
+                    for c in 0..4 {
+                        sum[c] += p[c] as u32;
+                    }
+                }
+            }
+        }
+        for i in 0..ow {
+            let n_cols = ((i + 1) * fx).min(w) - i * fx;
+            let n = n_rows * n_cols;
+            for c in 0..4 {
+                out.push(((sums[i as usize * 4 + c] + n / 2) / n) as u8);
+            }
+        }
+    }
+    RgbaImage::from_raw(ow, oh, out).expect("sized")
+}
+
+/// Draw the premultiplied `src` over `dst` at `(x, y)`, clipped.
+fn over(dst: &mut Image, src: &RgbaImage, x: i64, y: i64) {
+    let (dw, dh) = (dst.width as i64, dst.height as i64);
+    let (sw, sh) = (src.width() as i64, src.height() as i64);
+    let (x0, x1) = (x.max(0), (x + sw).min(dw));
+    let (y0, y1) = (y.max(0), (y + sh).min(dh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let len = (x1 - x0) as usize * 4;
+    for row in y0..y1 {
+        let s = ((row - y) * sw + (x0 - x)) as usize * 4;
+        let d = (row * dw + x0) as usize * 4;
+        let (s, d) = (&src.as_raw()[s..s + len], &mut dst.data[d..d + len]);
+        for (sp, dp) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0) {
+            let a = sp[3] as u32;
+            if a == 255 {
+                dp.copy_from_slice(sp);
+                continue;
+            }
+            for c in 0..4 {
+                let v = sp[c] as u32 + (dp[c] as u32 * (255 - a) + 127) / 255;
+                dp[c] = v.min(255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(fit: Fit, size: (u32, u32), color: u32) -> Key {
+        Key {
+            path: "/x.png".into(),
+            mtime: None,
+            size,
+            fit,
+            color,
+            backdrop: None,
+        }
+    }
+
+    /// An image of BGRA pixels from `f(x, y)`.
+    fn image(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| image::Rgba(f(x, y)))
+    }
+
+    fn px(img: &Image, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        img.data[i..i + 4].try_into().unwrap()
+    }
+
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+    #[test]
+    fn contain_has_color_around() {
+        let img = image(20, 10, |_, _| RED);
+        let out = render(&img, &key(Fit::Contain, (40, 40), 0x0000ffff));
+        assert_eq!((out.width, out.height), (40, 40));
+        assert_eq!(px(&out, 20, 0), BLUE);
+        assert_eq!(px(&out, 20, 39), BLUE);
+        assert_eq!(px(&out, 20, 20), RED);
+        assert_eq!(px(&out, 0, 20), RED);
+    }
+
+    #[test]
+    fn cover_crops_the_middle() {
+        // Left third blue, the rest red; covering a square shows the middle.
+        let img = image(300, 100, |x, _| if x < 100 { BLUE } else { RED });
+        let out = render(&img, &key(Fit::Cover, (50, 50), 0x000000ff));
+        assert_eq!((out.width, out.height), (50, 50));
+        assert!(out.data.chunks(4).all(|p| p == RED));
+    }
+
+    #[test]
+    fn uniform_stays_uniform_scaled_down_and_up() {
+        let img = image(1000, 700, |_, _| [10, 20, 30, 255]);
+        for size in [(37, 23), (333, 233), (1920, 1080), (3, 1)] {
+            for fit in [Fit::Cover, Fit::Fill, Fit::Contain] {
+                let out = render(&img, &key(fit, size, 0x1e140aff));
+                let at = format!("{fit:?} {size:?}");
+                assert_eq!((out.width, out.height), size, "{at}");
+                assert!(out.data.chunks(4).all(|p| p == [10, 20, 30, 255]), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_images_go_over_the_color() {
+        let img = image(4, 4, |_, _| [0, 0, 0, 0]);
+        let out = render(&img, &key(Fit::Fill, (8, 8), 0x336699ff));
+        assert!(out.data.chunks(4).all(|p| p == [0x99, 0x66, 0x33, 255]));
+        // Half-transparent white (premultiplied) over black: gray.
+        let img = image(4, 4, |_, _| [128, 128, 128, 128]);
+        let out = render(&img, &key(Fit::Fill, (4, 4), 0x000000ff));
+        assert!(out.data.chunks(4).all(|p| p == [128, 128, 128, 255]));
+    }
+
+    #[test]
+    fn center_and_tile_are_one_to_one() {
+        let img = image(3, 2, |x, y| [x as u8, y as u8, 0, 255]);
+        let out = render(&img, &key(Fit::Tile, (7, 5), 0xffffffff));
+        for y in 0..5 {
+            for x in 0..7 {
+                assert_eq!(px(&out, x, y), [(x % 3) as u8, (y % 2) as u8, 0, 255]);
+            }
+        }
+        let out = render(&img, &key(Fit::Center, (7, 6), 0xffffffff));
+        assert_eq!(px(&out, 0, 0), [255, 255, 255, 255]);
+        assert_eq!(px(&out, 2, 2), [0, 0, 0, 255]);
+        assert_eq!(px(&out, 4, 3), [2, 1, 0, 255]);
+    }
+
+    #[test]
+    fn averaging_keeps_the_mean() {
+        // A checkerboard averages to gray.
+        let img = image(64, 64, |x, y| {
+            if (x + y) % 2 == 0 {
+                [255; 4]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        let out = average(&img, (0, 0, 64, 64), 4, 4);
+        assert_eq!(out.dimensions(), (16, 16));
+        assert!(
+            out.as_raw()
+                .chunks(4)
+                .all(|p| p[0].abs_diff(128) <= 1 && p[3] == 255)
+        );
+        // Partial blocks at the edges.
+        let out = average(&img, (1, 1, 9, 9), 4, 4);
+        assert_eq!(out.dimensions(), (3, 3));
+    }
+
+    #[test]
+    fn backdrops_go_before_their_wallpaper() {
+        let blur = Some(Blur { radius: 1, tint: 0 });
+        let a = key(Fit::Cover, (10, 10), 0);
+        let b = key(Fit::Cover, (20, 20), 0);
+        let ab = Key {
+            backdrop: blur,
+            ..a.clone()
+        };
+        let bb = Key {
+            backdrop: blur,
+            ..b.clone()
+        };
+        let order = backdrops_first(vec![a.clone(), b.clone(), bb.clone(), ab.clone()]);
+        assert_eq!(order, [ab, a, bb, b]);
+    }
+
+    #[test]
+    fn backdrops_are_small_and_tinted() {
+        let img = image(400, 200, |_, _| [200, 200, 200, 255]);
+        let mut k = key(Fit::Cover, (1920, 1080), 0x000000ff);
+        k.backdrop = Some(Blur {
+            radius: 48,
+            tint: 0x00000080,
+        });
+        let out = render(&img, &k);
+        assert!(out.width < 1920 / 4 && out.height < 1080 / 4);
+        assert!(
+            out.data
+                .chunks(4)
+                .all(|p| p[0].abs_diff(100) <= 1 && p[3] == 255)
+        );
+    }
+
+    #[test]
+    fn decode_premultiplies_and_swaps() {
+        let dir = std::env::temp_dir().join(format!("wl-wallpaper-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        let rgba = RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 255, 255, 255, 128]).unwrap();
+        rgba.save(&path).unwrap();
+        assert_eq!(probe(&path), Ok((2, 1)));
+        let img = decode(&path).unwrap();
+        assert_eq!(img.as_raw(), &[0, 0, 255, 255, 128, 128, 128, 128]);
+        assert!(decode(&dir.join("missing.png")).is_err());
+        std::fs::write(dir.join("bad.png"), "not an image").unwrap();
+        assert!(decode(&dir.join("bad.png")).is_err());
+        assert!(probe(&dir.join("bad.png")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `cargo test -p wl-wallpaper --release -- --ignored --nocapture
+    /// timing` with WL_WALLPAPER_IMAGE set to a large file.
+    #[test]
+    #[ignore]
+    fn timing() {
+        let Some(path) = std::env::var_os("WL_WALLPAPER_IMAGE") else {
+            return;
+        };
+        let start = Instant::now();
+        let img = decode(Path::new(&path)).unwrap();
+        eprintln!("decode {:?}: {:?}", img.dimensions(), start.elapsed());
+        for size in [(3840, 2160), (2560, 1440), (5120, 2160)] {
+            let start = Instant::now();
+            render(&img, &key(Fit::Cover, size, 0x000000ff));
+            eprintln!("cover {size:?}: {:?}", start.elapsed());
+        }
+    }
+}

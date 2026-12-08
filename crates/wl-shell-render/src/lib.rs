@@ -3,10 +3,12 @@
 //! produces premultiplied ARGB8888 [`Image`]s and knows nothing about
 //! Wayland.
 
+pub mod blur;
 pub mod bubble;
 pub mod doc;
 pub mod edit;
 pub mod files;
+pub mod fit;
 pub mod icons;
 pub mod image;
 pub mod mime;

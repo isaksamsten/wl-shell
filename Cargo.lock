@@ -2982,6 +2982,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "wl-wallpaper"
+version = "0.1.0"
+dependencies = [
+ "calloop",
+ "clap",
+ "image",
+ "libc",
+ "serde",
+ "smithay-client-toolkit",
+ "toml",
+ "wayland-client",
+ "wayland-protocols",
+ "wl-shell-config",
+ "wl-shell-core",
+ "wl-shell-daemon",
+ "wl-shell-log",
+ "wl-shell-render",
+ "wl-shell-ui",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

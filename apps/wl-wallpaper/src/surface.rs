@@ -1,0 +1,571 @@
+//! One output's wallpaper (or its blurred backdrop): a background layer
+//! surface, and the crossfade between images on it.
+//!
+//! ```text
+//! layer surface  (background, anchored to all edges, exclusive zone -1,
+//! │               no keyboard, no input, namespace "wl-wallpaper" or
+//! │               "wl-wallpaper-backdrop")
+//! │  buffer: single-pixel `color`, viewport → the output's size
+//! ├─ slot 0      subsurface: an output-sized opaque buffer (smaller for a
+//! │              backdrop, scaled up), or a color
+//! └─ slot 1      subsurface: the same, for the next one
+//! ```
+//!
+//! The slots swap roles: the one fading in is raised above the other and
+//! its alpha animated with wp_alpha_modifier_v1 on frame callbacks; once
+//! it is opaque, the other is emptied and frames stop. Both are sync
+//! subsurfaces, so a frame changes them with one commit of the root.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerSurface,
+};
+use wayland_client::protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_surface::WlSurface};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wl_shell_core::FrameClock;
+use wl_shell_core::globals::{Globals, Ignore};
+use wl_shell_core::{Program, Shell};
+use wl_shell_log::warn;
+use wl_shell_ui::cache::color_buffer;
+use wl_shell_ui::{IRect, Sub};
+
+use crate::loader::Key;
+
+/// What a surface shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The wallpaper.
+    Wallpaper,
+    /// The wallpaper blurred, for niri's overview backdrop.
+    Backdrop,
+}
+
+impl Kind {
+    /// The layer surface's namespace, for compositor rules.
+    pub fn namespace(self) -> &'static str {
+        match self {
+            Kind::Wallpaper => "wl-wallpaper",
+            Kind::Backdrop => "wl-wallpaper-backdrop",
+        }
+    }
+}
+
+/// A wl_buffer, destroyed when the last surface showing it lets go.
+#[derive(Debug)]
+pub struct Buffer(pub WlBuffer);
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+/// What a slot shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Content {
+    Image(Key),
+    /// 0xRRGGBBff, filling the output.
+    Color(u32),
+}
+
+/// What a slot holds: the content, its buffer, and the buffer size it was
+/// made for.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub content: Content,
+    pub buffer: Rc<Buffer>,
+    pub made_for: (u32, u32),
+}
+
+/// The size of a buffer covering a surface of `logical` size: the output's
+/// mode, which is exact at any scale, if the surface covers the output;
+/// else the logical size times the integer `scale` (oversampled at
+/// fractional scales, and scaled down by the compositor).
+pub fn buffer_size(logical: (u32, u32), scale: i32, mode: Option<(u32, u32)>) -> (u32, u32) {
+    let s = scale.max(1) as u32;
+    let (lw, lh) = (logical.0.max(1), logical.1.max(1));
+    let scaled = (lw * s, lh * s);
+    let Some((mw, mh)) = mode.filter(|&(w, h)| w > 0 && h > 0) else {
+        return scaled;
+    };
+    // The same aspect, to a pixel of rounding of the logical size.
+    let aspect = |w: u32, h: u32| w as f64 / h as f64;
+    let tolerance = aspect(lw + 1, lh) - aspect(lw, lh);
+    let covers = (aspect(mw, mh) - aspect(lw, lh)).abs() <= tolerance.max(0.005)
+        && mw <= scaled.0
+        && mh <= scaled.1
+        && mw >= lw
+        && mh >= lh;
+    if covers { (mw, mh) } else { scaled }
+}
+
+/// The crossfade between two slots, without Wayland: tested.
+#[derive(Clone, Debug)]
+pub struct Crossfade<T> {
+    slots: [Option<T>; 2],
+    /// The slot shown fully, below the other.
+    current: usize,
+    /// Seconds into the fade of the other slot, and its length.
+    fade: Option<(f64, f64)>,
+}
+
+impl<T> Default for Crossfade<T> {
+    fn default() -> Self {
+        Self {
+            slots: [None, None],
+            current: 0,
+            fade: None,
+        }
+    }
+}
+
+/// Slow at both ends.
+pub fn ease_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+impl<T> Crossfade<T> {
+    /// Show `item`, fading it in over `seconds`; at once if 0 or if
+    /// nothing is shown yet. During a fade, whichever of the two is more
+    /// visible stays, and `item` fades in over it.
+    pub fn show(&mut self, item: T, seconds: f64) {
+        if let Some((t, len)) = self.fade.take() {
+            let incoming = 1 - self.current;
+            if ease_in_out(t / len) >= 0.5 {
+                self.slots[self.current] = None;
+                self.current = incoming;
+            } else {
+                self.slots[incoming] = None;
+            }
+        }
+        let other = 1 - self.current;
+        if seconds <= 0.0 || self.slots[self.current].is_none() {
+            self.slots[self.current] = Some(item);
+            self.slots[other] = None;
+            return;
+        }
+        self.slots[other] = Some(item);
+        self.fade = Some((0.0, seconds));
+    }
+
+    /// Move the fade on by `dt` seconds. Whether it goes on.
+    pub fn advance(&mut self, dt: f64) -> bool {
+        let Some((t, len)) = &mut self.fade else {
+            return false;
+        };
+        *t += dt.max(0.0);
+        if *t < *len {
+            return true;
+        }
+        self.slots[self.current] = None;
+        self.current = 1 - self.current;
+        self.fade = None;
+        false
+    }
+
+    pub fn fading(&self) -> bool {
+        self.fade.is_some()
+    }
+
+    /// The slot shown fully.
+    #[cfg(test)]
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    /// The slot fading in and its alpha.
+    pub fn incoming(&self) -> Option<(usize, f64)> {
+        let (t, len) = self.fade?;
+        Some((1 - self.current, ease_in_out(t / len)))
+    }
+
+    pub fn slot(&self, i: usize) -> Option<&T> {
+        self.slots[i].as_ref()
+    }
+
+    /// What will be shown once the fade is over.
+    pub fn last(&self) -> Option<&T> {
+        match self.fade {
+            Some(_) => self.slots[1 - self.current].as_ref(),
+            None => self.slots[self.current].as_ref(),
+        }
+    }
+}
+
+pub struct OutputSurface {
+    pub output: WlOutput,
+    pub kind: Kind,
+    g: Rc<Globals>,
+    /// Before the layer surface, so they go first.
+    subs: [Sub; 2],
+    layer: LayerSurface,
+    viewport: WpViewport,
+    /// The slot raised above the other.
+    raised: usize,
+    fade: Crossfade<Shown>,
+    /// The root's color.
+    color: u32,
+    /// The color on the root and its buffer.
+    root: Option<(u32, WlBuffer)>,
+    /// Logical size, once configured.
+    pub size: Option<(u32, u32)>,
+    pub scale: i32,
+    /// The output's mode in pixels, if known.
+    pub mode_size: Option<(u32, u32)>,
+    /// What it is to show next, until it is shown.
+    pub pending: Option<Content>,
+    /// With `preload`: what the other scheme shows, until it is loaded,
+    /// and then its buffer, kept for a switch.
+    pub preload: Option<Content>,
+    pub held: Option<(Content, Rc<Buffer>)>,
+    clock: FrameClock,
+    frame_pending: bool,
+}
+
+impl OutputSurface {
+    pub fn new<P: Program>(
+        g: Rc<Globals>,
+        output: &WlOutput,
+        kind: Kind,
+        qh: &wayland_client::QueueHandle<Shell<P>>,
+    ) -> std::io::Result<Self> {
+        // Copied by set_input_region, so it is destroyed at the end.
+        let no_input = Region::new(&g.compositor).map_err(std::io::Error::other)?;
+        let surface = g.compositor.create_surface(qh);
+        let viewport = g.viewporter.get_viewport(&surface, qh, Ignore);
+        surface.set_input_region(Some(no_input.wl_region()));
+        let layer = g.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Background,
+            Some(kind.namespace()),
+            Some(output),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        let subs = [
+            Sub::new(&g, layer.wl_surface(), &no_input, qh),
+            Sub::new(&g, layer.wl_surface(), &no_input, qh),
+        ];
+        // Mapped on configure.
+        layer.commit();
+        Ok(Self {
+            output: output.clone(),
+            kind,
+            g,
+            layer,
+            viewport,
+            subs,
+            raised: 1,
+            fade: Crossfade::default(),
+            color: 0x000000ff,
+            root: None,
+            size: None,
+            scale: 1,
+            mode_size: None,
+            pending: None,
+            preload: None,
+            held: None,
+            clock: FrameClock::default(),
+            frame_pending: false,
+        })
+    }
+
+    pub fn surface(&self) -> &WlSurface {
+        self.layer.wl_surface()
+    }
+
+    pub fn is(&self, layer: &LayerSurface) -> bool {
+        self.layer.wl_surface() == layer.wl_surface()
+    }
+
+    /// The buffer size: see `buffer_size`.
+    pub fn buffer_size(&self) -> Option<(u32, u32)> {
+        Some(buffer_size(self.size?, self.scale, self.mode_size))
+    }
+
+    /// What is (or will be, once a fade ends) shown, and what it was made
+    /// for.
+    pub fn shown(&self) -> Option<&Shown> {
+        self.fade.last()
+    }
+
+    /// The compositor says how large it is.
+    pub fn configure<P: Program>(
+        &mut self,
+        (w, h): (u32, u32),
+        qh: &wayland_client::QueueHandle<Shell<P>>,
+    ) {
+        self.size = Some((w.max(1), h.max(1)));
+        self.apply_color(qh);
+        self.render(qh);
+    }
+
+    /// The root's color: shown before the first image, and while no
+    /// slot is shown.
+    pub fn set_root_color<P: Program>(
+        &mut self,
+        color: u32,
+        qh: &wayland_client::QueueHandle<Shell<P>>,
+    ) {
+        if self.color == color {
+            return;
+        }
+        self.color = color;
+        // Before the first configure, a buffer is a protocol error.
+        if self.size.is_some() {
+            self.apply_color(qh);
+            self.render(qh);
+        }
+    }
+
+    fn apply_color<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
+        let color = self.color;
+        if self.root.as_ref().is_some_and(|(c, _)| *c == color) {
+            return;
+        }
+        match color_buffer(&self.g, color, qh) {
+            Ok(buffer) => {
+                let surface = self.layer.wl_surface();
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                if let Some((_, old)) = self.root.replace((color, buffer)) {
+                    old.destroy();
+                }
+            }
+            Err(e) => warn!("color buffer: {e}"),
+        }
+    }
+
+    /// Show `shown`, fading over `transition` if something made for the
+    /// same size is shown already and fades are possible; else at once.
+    pub fn present<P: Program>(
+        &mut self,
+        shown: Shown,
+        transition: Duration,
+        qh: &wayland_client::QueueHandle<Shell<P>>,
+    ) {
+        if self.pending.as_ref() == Some(&shown.content) {
+            self.pending = None;
+        }
+        let same_size = self.shown().is_some_and(|s| s.made_for == shown.made_for);
+        let seconds = match (same_size, &self.g.alpha_modifier) {
+            (true, Some(_)) => transition.as_secs_f64(),
+            _ => 0.0,
+        };
+        self.fade.show(shown, seconds);
+        if self.fade.fading() {
+            self.clock.restart();
+        }
+        self.render(qh);
+    }
+
+    /// A frame callback of the root fired.
+    pub fn frame<P: Program>(&mut self, time: u32, qh: &wayland_client::QueueHandle<Shell<P>>) {
+        self.frame_pending = false;
+        let dt = self.clock.tick(time);
+        if !self.fade.advance(dt) {
+            self.clock.stop();
+        }
+        self.render(qh);
+    }
+
+    /// Put the slots on the subsurfaces and commit, asking for a frame
+    /// while fading.
+    fn render<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
+        let Some((w, h)) = self.size else {
+            return;
+        };
+        self.viewport.set_destination(w as i32, h as i32);
+        let rect = IRect {
+            x: 0,
+            y: 0,
+            w: w as i32,
+            h: h as i32,
+        };
+        let incoming = self.fade.incoming();
+        if let Some((i, _)) = incoming
+            && self.raised != i
+        {
+            self.subs[i].place_above(self.subs[1 - i].surface());
+            self.raised = i;
+        }
+        for (i, sub) in self.subs.iter_mut().enumerate() {
+            match self.fade.slot(i) {
+                Some(shown) => {
+                    sub.show(&shown.buffer.0);
+                    sub.place(rect);
+                    let alpha = match incoming {
+                        Some((j, a)) if j == i => a,
+                        _ => 1.0,
+                    };
+                    sub.set_alpha(alpha);
+                }
+                None => sub.hide(),
+            }
+            sub.commit();
+        }
+        let surface = self.layer.wl_surface();
+        if self.fade.fading() && !self.frame_pending {
+            surface.frame(qh, FrameCallbackData(surface.clone()));
+            self.frame_pending = true;
+        }
+        surface.commit();
+    }
+}
+
+impl Drop for OutputSurface {
+    fn drop(&mut self) {
+        // The viewport before its surface; the subsurfaces and the layer
+        // surface go with their fields.
+        self.viewport.destroy();
+        if let Some((_, buffer)) = self.root.take() {
+            buffer.destroy();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slots(f: &Crossfade<&'static str>) -> [Option<&'static str>; 2] {
+        [f.slot(0).copied(), f.slot(1).copied()]
+    }
+
+    #[test]
+    fn buffers_cover_the_mode() {
+        // Scale 1.25: the mode, not 2x.
+        assert_eq!(
+            buffer_size((3072, 1728), 2, Some((3840, 2160))),
+            (3840, 2160)
+        );
+        assert_eq!(
+            buffer_size((1735, 1085), 2, Some((2880, 1800))),
+            (2880, 1800)
+        );
+        // Integer scales.
+        assert_eq!(
+            buffer_size((1920, 1080), 2, Some((3840, 2160))),
+            (3840, 2160)
+        );
+        assert_eq!(
+            buffer_size((1920, 1080), 1, Some((1920, 1080))),
+            (1920, 1080)
+        );
+        // No mode, or one the surface doesn't cover.
+        assert_eq!(buffer_size((1920, 1080), 2, None), (3840, 2160));
+        assert_eq!(
+            buffer_size((1000, 1080), 2, Some((3840, 2160))),
+            (2000, 2160)
+        );
+        assert_eq!(
+            buffer_size((1920, 1080), 1, Some((3840, 2160))),
+            (1920, 1080)
+        );
+        assert_eq!(buffer_size((0, 0), 0, Some((0, 0))), (1, 1));
+    }
+
+    #[test]
+    fn the_first_is_shown_at_once() {
+        let mut f = Crossfade::default();
+        f.show("a", 0.4);
+        assert!(!f.fading());
+        assert_eq!(f.slot(f.current()), Some(&"a"));
+        assert_eq!(f.last(), Some(&"a"));
+    }
+
+    #[test]
+    fn fades_and_swaps_roles() {
+        let mut f = Crossfade::default();
+        f.show("a", 0.0);
+        f.show("b", 0.4);
+        assert!(f.fading());
+        assert_eq!(f.incoming(), Some((1, 0.0)));
+        assert_eq!(f.last(), Some(&"b"));
+        assert!(f.advance(0.2));
+        let (i, a) = f.incoming().unwrap();
+        assert_eq!(i, 1);
+        assert!((a - 0.5).abs() < 1e-9);
+        assert_eq!(slots(&f), [Some("a"), Some("b")]);
+        assert!(!f.advance(0.25));
+        // The old one is gone; the new one is current.
+        assert_eq!(slots(&f), [None, Some("b")]);
+        assert_eq!(f.current(), 1);
+        assert_eq!(f.incoming(), None);
+        // The next fades into slot 0.
+        f.show("c", 0.4);
+        assert_eq!(f.incoming(), Some((0, 0.0)));
+        assert_eq!(slots(&f), [Some("c"), Some("b")]);
+    }
+
+    #[test]
+    fn zero_transition_cuts() {
+        let mut f = Crossfade::default();
+        f.show("a", 0.0);
+        f.show("b", 0.0);
+        assert!(!f.fading());
+        assert_eq!(slots(&f), [Some("b"), None]);
+        assert!(!f.advance(1.0));
+    }
+
+    #[test]
+    fn a_change_early_in_a_fade_keeps_the_old_one() {
+        let mut f = Crossfade::default();
+        f.show("a", 0.0);
+        f.show("b", 1.0);
+        f.advance(0.1);
+        f.show("c", 1.0);
+        // "a" was mostly visible: "c" fades in over it, "b" is dropped.
+        assert_eq!(f.slot(f.current()), Some(&"a"));
+        assert_eq!(f.incoming(), Some((1, 0.0)));
+        assert_eq!(slots(&f), [Some("a"), Some("c")]);
+    }
+
+    #[test]
+    fn a_change_late_in_a_fade_keeps_the_new_one() {
+        let mut f = Crossfade::default();
+        f.show("a", 0.0);
+        f.show("b", 1.0);
+        f.advance(0.9);
+        f.show("c", 1.0);
+        // "b" was mostly visible: it is current, "c" fades in over it.
+        assert_eq!(f.slot(f.current()), Some(&"b"));
+        assert_eq!(f.incoming(), Some((0, 0.0)));
+        assert_eq!(slots(&f), [Some("c"), Some("b")]);
+        assert!(!f.advance(1.0));
+        assert_eq!(slots(&f), [Some("c"), None]);
+    }
+
+    #[test]
+    fn a_cut_during_a_fade_ends_it() {
+        let mut f = Crossfade::default();
+        f.show("a", 0.0);
+        f.show("b", 1.0);
+        f.advance(0.7);
+        f.show("c", 0.0);
+        assert!(!f.fading());
+        assert_eq!(f.slot(f.current()), Some(&"c"));
+        assert_eq!(slots(&f).iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn easing() {
+        assert_eq!(ease_in_out(0.0), 0.0);
+        assert_eq!(ease_in_out(1.0), 1.0);
+        assert!((ease_in_out(0.5) - 0.5).abs() < 1e-9);
+        assert!(ease_in_out(0.1) < 0.1 && ease_in_out(0.9) > 0.9);
+        assert_eq!(ease_in_out(2.0), 1.0);
+    }
+}

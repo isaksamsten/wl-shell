@@ -1,22 +1,8 @@
-//! Background image: the viewport crop that scales it to cover the
-//! overlay, and the blurred, darkened copy shown outside the card.
+//! Blurred, tinted copies of images: wl-expose's background outside the
+//! card, and wl-wallpaper's overview backdrop.
 
-use wl_shell_render::Image;
-
-/// The source rect (x, y, w, h in buffer pixels) of an `iw`x`ih` image that,
-/// scaled to `w`x`h`, covers it without distortion: centered, cropping the
-/// overflowing axis.
-pub fn cover_source(iw: u32, ih: u32, w: u32, h: u32) -> (f64, f64, f64, f64) {
-    let (iw, ih, w, h) = (iw as f64, ih as f64, w as f64, h as f64);
-    let scale = (w / iw).max(h / ih);
-    let (sw, sh) = ((w / scale).min(iw), (h / scale).min(ih));
-    // wl_fixed has 1/256 precision; keep the rect inside the buffer after
-    // rounding, or the compositor raises a protocol error.
-    let floor = |v: f64| (v * 256.0).floor() / 256.0;
-    let min = 1.0 / 256.0;
-    let (sw, sh) = (floor(sw).max(min), floor(sh).max(min));
-    (floor((iw - sw) / 2.0), floor((ih - sh) / 2.0), sw, sh)
-}
+use crate::fit;
+use crate::image::Image;
 
 /// Most the blurred background is scaled down by.
 const MAX_DOWNSCALE: u32 = 8;
@@ -42,7 +28,7 @@ pub struct Pixels<'a> {
 pub fn blurred(img: Pixels, w: u32, h: u32, blur: u32, tint: u32) -> Image {
     let f = blur_factor(blur);
     let (sw, sh) = (w.div_ceil(f).max(1), h.div_ceil(f).max(1));
-    let crop = cover_source(img.width, img.height, w, h);
+    let crop = fit::cover(img.width, img.height, w, h);
     let mut px = downsample(img, crop, sw, sh);
     let sigma = blur as f64 / 2.0 / f as f64;
     for radius in box_radii(sigma) {
@@ -170,31 +156,6 @@ mod tests {
             width: img.width,
             height: img.height,
             data: &img.data,
-        }
-    }
-
-    #[test]
-    fn cover() {
-        // Same aspect: everything.
-        assert_eq!(
-            cover_source(1920, 1080, 3840, 2160),
-            (0.0, 0.0, 1920.0, 1080.0)
-        );
-        // Wider image: crop the sides.
-        assert_eq!(
-            cover_source(2000, 1000, 1000, 1000),
-            (500.0, 0.0, 1000.0, 1000.0)
-        );
-        // Taller image: crop top and bottom.
-        assert_eq!(
-            cover_source(1000, 2000, 1000, 1000),
-            (0.0, 500.0, 1000.0, 1000.0)
-        );
-        // Never outside the buffer.
-        for (iw, ih, w, h) in [(1366, 768, 1920, 1200), (3, 7, 2560, 1440), (1, 1, 5, 3)] {
-            let (x, y, sw, sh) = cover_source(iw, ih, w, h);
-            assert!(x >= 0.0 && y >= 0.0 && sw > 0.0 && sh > 0.0);
-            assert!(x + sw <= iw as f64 && y + sh <= ih as f64);
         }
     }
 

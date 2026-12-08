@@ -78,11 +78,10 @@ use wl_shell_core::windows::Placed;
 use wl_shell_core::{FrameClock, Shell};
 use wl_shell_log::warn;
 use wl_shell_render::worker::PillRequest;
-use wl_shell_render::{Image, icons, shadow, text};
+use wl_shell_render::{Image, blur, icons, shadow, text};
 
 use crate::app::Expose;
 use crate::assets::Assets;
-use crate::background;
 use crate::close_button;
 use crate::config::Config;
 use crate::ipc::Request;
@@ -654,7 +653,7 @@ impl Wallpaper {
 
     /// The viewport source that makes the image cover a `w`x`h` rect.
     fn cover(&self, w: u32, h: u32) -> (f64, f64, f64, f64) {
-        background::cover_source(self.width, self.height, w, h)
+        wl_shell_render::fit::cover(self.width, self.height, w, h)
     }
 
     /// The image blurred by `blur` with `tint` over it, for a `w`x`h`
@@ -678,12 +677,12 @@ impl Wallpaper {
         let img = {
             let mut pool = self.pool.borrow_mut();
             let len = self.width as usize * self.height as usize * 4;
-            let pixels = background::Pixels {
+            let pixels = blur::Pixels {
                 width: self.width,
                 height: self.height,
                 data: &pool.mmap()[..len],
             };
-            background::blurred(pixels, w, h, blur, tint)
+            blur::blurred(pixels, w, h, blur, tint)
         };
         let buffer = shm_buffer(g, img.width, img.height, &img.data, Ignore, qh)?;
         cache.insert(0, (key, buffer.clone()));

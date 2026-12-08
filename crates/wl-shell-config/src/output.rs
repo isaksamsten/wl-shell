@@ -387,6 +387,11 @@ impl<T> Tables<T> {
         self.0.iter()
     }
 
+    /// Mutable access to every table, e.g. to resolve paths in them.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut (Pattern, Table<T>)> {
+        self.0.iter_mut()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

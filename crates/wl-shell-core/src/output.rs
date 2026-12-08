@@ -68,6 +68,20 @@ pub struct Output {
     pub key: String,
     pub scale: i32,
     pub logical_size: Option<(i32, i32)>,
+    /// The current mode's size in pixels, as the output is turned: what
+    /// a buffer covering it exactly measures.
+    pub mode_size: Option<(i32, i32)>,
+}
+
+/// The current mode of `info`, in pixels, turned by its transform.
+fn mode_size(info: &OutputInfo) -> Option<(i32, i32)> {
+    use wayland_client::protocol::wl_output::Transform;
+    let (w, h) = info.modes.iter().find(|m| m.current)?.dimensions;
+    let turned = matches!(
+        info.transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    );
+    Some(if turned { (h, w) } else { (w, h) })
 }
 
 /// The key of every output in `outputs` (their registry global numbers
@@ -113,6 +127,7 @@ fn collect(state: &OutputState) -> Vec<Output> {
             key,
             scale: info.scale_factor.max(1),
             logical_size: info.logical_size,
+            mode_size: mode_size(&info),
         })
         .collect()
 }
