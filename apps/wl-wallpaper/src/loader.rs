@@ -6,6 +6,10 @@
 //! the same file decode it once; the decoded image is dropped as soon as
 //! they are done. A request no output wants anymore (`Loader::want`) is
 //! skipped, and a stale result is dropped by the caller.
+//!
+//! A wallpaper buffer comes with a small copy of itself (`Thumb`), to
+//! measure the contrast under desktop widgets, and with their dims
+//! painted into it (contrast.rs); a color with dims is a buffer too.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,13 +23,15 @@ use wl_shell_log::info;
 use wl_shell_render::{Image, blur};
 
 use crate::config::Fit;
+use crate::contrast::{self, Dim, Thumb};
 use crate::fit::{self, Placement, Rect};
 
 /// One output buffer: the file (and its modification time, so a changed
 /// file is another buffer), the buffer's size, and how the image fills it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
-    pub path: PathBuf,
+    /// None: just `color` (with dims).
+    pub path: Option<PathBuf>,
     pub mtime: Option<SystemTime>,
     /// Buffer pixels.
     pub size: (u32, u32),
@@ -34,6 +40,18 @@ pub struct Key {
     pub color: u32,
     /// For a backdrop: blurred, scaled down and tinted.
     pub backdrop: Option<Blur>,
+    /// Desktop widgets' dims, painted over it.
+    pub dims: Vec<Dim>,
+}
+
+impl Key {
+    /// What it is made of, for messages.
+    fn name(&self) -> String {
+        match &self.path {
+            Some(p) => p.display().to_string(),
+            None => format!("#{:06x}", self.color >> 8),
+        }
+    }
 }
 
 /// How a backdrop is made of the wallpaper.
@@ -48,6 +66,8 @@ pub struct Blur {
 pub struct Loaded {
     pub key: Key,
     pub result: Result<Image, String>,
+    /// For a wallpaper (not a backdrop): a copy to measure.
+    pub thumb: Option<Arc<Thumb>>,
 }
 
 pub struct Loader {
@@ -110,44 +130,61 @@ fn work(
                 continue;
             }
             let start = Instant::now();
-            let decoded = decode(&head.path);
-            if let Ok(img) = &decoded {
+            let decoded = match &head.path {
+                Some(path) => decode(path).map(Some),
+                None => Ok(None),
+            };
+            if let Ok(Some(img)) = &decoded {
                 info!(
                     "{}: {}x{}, decoded in {} ms",
-                    head.path.display(),
+                    head.name(),
                     img.width(),
                     img.height(),
                     start.elapsed().as_millis()
                 );
             }
-            // A backdrop is made of the wallpaper, which is made once.
-            let mut sharp: Option<(Key, Image)> = None;
-            for key in backdrops_first(same) {
-                if !is_wanted(&key) {
-                    continue;
-                }
+            // Wallpapers and their backdrops are made of one sharp
+            // image per size, fit and color, made once.
+            let keys = backdrops_first(same.into_iter().filter(is_wanted).collect());
+            let mut sharp: Option<((u32, u32), Fit, u32, Image)> = None;
+            for (n, key) in keys.iter().enumerate() {
                 let start = Instant::now();
-                let base = Key {
-                    backdrop: None,
-                    ..key.clone()
-                };
+                let base = (key.size, key.fit, key.color);
+                let last_of_base = !keys[n + 1..].iter().any(|k| base_of(k) == base);
                 let result = match &decoded {
                     Ok(img) => {
-                        if sharp.as_ref().is_none_or(|(k, _)| *k != base) {
-                            sharp = Some((base.clone(), render_sharp(img, &base)));
+                        if sharp.as_ref().is_none_or(|s| (s.0, s.1, s.2) != base) {
+                            sharp = Some((
+                                key.size,
+                                key.fit,
+                                key.color,
+                                render_sharp(img.as_ref(), key),
+                            ));
                         }
+                        let made = &sharp.as_ref().expect("made").3;
                         Ok(match key.backdrop {
-                            Some(b) => blurred(&sharp.as_ref().expect("made").1, b),
-                            // The last of its base: it can have it.
-                            None => sharp.take().expect("made").1,
+                            Some(b) => blurred(made, b),
+                            // The last of its base can have it.
+                            None if last_of_base => sharp.take().expect("made").3,
+                            None => made.clone(),
                         })
                     }
                     Err(e) => Err(e.clone()),
                 };
+                let (result, thumb) = match result {
+                    Ok(mut img) if key.backdrop.is_none() => {
+                        for d in &key.dims {
+                            contrast::dim(&mut img, d);
+                        }
+                        let thumb = Arc::new(Thumb::new(&img));
+                        (Ok(img), Some(thumb))
+                    }
+                    r => (r, None),
+                };
                 if result.is_ok() {
                     info!(
                         "{}: {}x{} ({}{}) made in {} ms",
-                        key.path.display(),
+                        key.name(),
                         key.size.0,
                         key.size.1,
                         key.fit.name(),
@@ -159,7 +196,8 @@ fn work(
                         start.elapsed().as_millis()
                     );
                 }
-                if results.send(Loaded { key, result }).is_err() {
+                let key = key.clone();
+                if results.send(Loaded { key, result, thumb }).is_err() {
                     return;
                 }
             }
@@ -168,13 +206,17 @@ fn work(
     }
 }
 
+/// What a key's sharp image is made for: (size, fit, color).
+fn base_of(k: &Key) -> ((u32, u32), Fit, u32) {
+    (k.size, k.fit, k.color)
+}
+
 /// `keys` (of one file) in an order to make them in: the backdrops of a
 /// wallpaper before it, so it can be handed over once they are made of it.
 fn backdrops_first(mut keys: Vec<Key>) -> Vec<Key> {
-    let base = |k: &Key| (k.size, k.fit, k.color);
-    let bases: Vec<_> = keys.iter().map(base).collect();
+    let bases: Vec<_> = keys.iter().map(base_of).collect();
     keys.sort_by_key(|k| {
-        let first = bases.iter().position(|b| *b == base(k));
+        let first = bases.iter().position(|b| *b == base_of(k));
         (first, k.backdrop.is_none())
     });
     keys
@@ -230,14 +272,19 @@ pub fn probe(path: &Path) -> Result<(u32, u32), String> {
 }
 
 /// The buffer for `key` from the decoded `img`: `key.color` with the image
-/// over it where `key.fit` puts it; for a backdrop, that blurred and tinted,
-/// at a fraction of the size.
+/// over it where `key.fit` puts it, and its dims; for a backdrop, that
+/// (without dims) blurred and tinted, at a fraction of the size.
 #[cfg(test)]
 pub fn render(img: &RgbaImage, key: &Key) -> Image {
-    let sharp = render_sharp(img, key);
+    let mut sharp = render_sharp(Some(img), key);
     match key.backdrop {
         Some(b) => blurred(&sharp, b),
-        None => sharp,
+        None => {
+            for d in &key.dims {
+                contrast::dim(&mut sharp, d);
+            }
+            sharp
+        }
     }
 }
 
@@ -251,7 +298,8 @@ fn blurred(sharp: &Image, b: Blur) -> Image {
     blur::blurred(pixels, sharp.width, sharp.height, b.radius, b.tint)
 }
 
-fn render_sharp(img: &RgbaImage, key: &Key) -> Image {
+/// `key.color`, with `img` (if any) over it where `key.fit` puts it.
+fn render_sharp(img: Option<&RgbaImage>, key: &Key) -> Image {
     let (bw, bh) = (key.size.0.max(1), key.size.1.max(1));
     let [r, g, b, _] = key.color.to_be_bytes();
     let mut data = Vec::with_capacity(bw as usize * bh as usize * 4);
@@ -262,6 +310,9 @@ fn render_sharp(img: &RgbaImage, key: &Key) -> Image {
         width: bw,
         height: bh,
         data,
+    };
+    let Some(img) = img else {
+        return out;
     };
     match fit::place(key.fit, img.dimensions(), (bw, bh)) {
         Placement::Scaled { src, dst } => {
@@ -374,12 +425,13 @@ mod tests {
 
     fn key(fit: Fit, size: (u32, u32), color: u32) -> Key {
         Key {
-            path: "/x.png".into(),
+            path: Some("/x.png".into()),
             mtime: None,
             size,
             fit,
             color,
             backdrop: None,
+            dims: Vec::new(),
         }
     }
 
@@ -509,6 +561,30 @@ mod tests {
                 .chunks(4)
                 .all(|p| p[0].abs_diff(100) <= 1 && p[3] == 255)
         );
+    }
+
+    #[test]
+    fn dims_are_painted_into_wallpapers_and_colors() {
+        let dim = Dim {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+            amount: 500,
+            feather: 0,
+        };
+        let img = image(8, 8, |_, _| [100, 100, 100, 255]);
+        let mut k = key(Fit::Fill, (8, 8), 0x000000ff);
+        k.dims = vec![dim];
+        let out = render(&img, &k);
+        assert_eq!(px(&out, 1, 1), [50, 50, 50, 255]);
+        assert_eq!(px(&out, 6, 6), [100, 100, 100, 255]);
+        // A color with dims, made without a file.
+        k.path = None;
+        let mut out = render_sharp(None, &k);
+        assert_eq!(px(&out, 1, 1), [0, 0, 0, 255]);
+        contrast::dim(&mut out, &dim);
+        assert_eq!(px(&out, 6, 6), [0, 0, 0, 255]);
     }
 
     #[test]

@@ -142,6 +142,9 @@ pub struct Settings {
     /// Which host this is, for plugins (`shell.host`): `dock` or
     /// `wallpaper`.
     pub host: &'static str,
+    /// Host functions this host doesn't have, left out of the table
+    /// (`span`, `banner` and `area` outside the dock).
+    pub without: &'static [&'static str],
     /// Bytes of memory per state.
     pub memory: usize,
     /// Modules `require` finds after the plugin's own folder: (name,
@@ -157,6 +160,7 @@ impl Default for Settings {
             namespace: &["shell", "dock"],
             host: "dock",
             memory: 64 << 20,
+            without: &[],
             modules: &[],
         }
     }
@@ -564,6 +568,11 @@ impl Slot {
                         RequestKind::Closed { view, why } => {
                             let outcome = state.closed(&view, &why);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::Desktop(frame) => {
+                            let outcome = state.desktop(&frame);
+                            self.settle(life, shared, outcome)
+                                .map(|tree| Reply::Desktop(tree.map(Arc::new)))
                         }
                     },
                 };

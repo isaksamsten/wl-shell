@@ -3,6 +3,8 @@
 
 mod app;
 mod config;
+mod contrast;
+mod desktop;
 mod fit;
 mod ipc;
 mod loader;
@@ -11,6 +13,7 @@ mod outputs;
 mod resolve;
 mod state;
 mod surface;
+mod widgets;
 
 use std::process::ExitCode;
 

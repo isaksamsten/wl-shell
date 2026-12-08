@@ -2,9 +2,10 @@
 //! host's registry of it.
 //!
 //! A plugin file returns one table. Widget hooks (`icon`, `label`,
-//! `popup`, `on_open`, `on_close`, `on_click`, `on_scroll`) sit at its
-//! top level or under `widget`, next to `span`, `popup_on` and
-//! `per_output`; `setup` at the top level (or under `widget`).
+//! `popup`, `on_open`, `on_close`, `on_click`, `on_scroll`, and
+//! `desktop` for a desktop widget) sit at its top level or under
+//! `widget`, next to `span`, `popup_on` and `per_output`; `setup` at the
+//! top level (or under `widget`).
 //! `actions` and `sources` are lists of tables for the launcher. An
 //! action has an `id`, a `name`, an `icon`, a `when` filter (see
 //! `subject.rs`), a `run(s, choice)` function and, optionally,
@@ -38,6 +39,9 @@ pub struct WidgetCaps {
     /// `on_scroll(dir, output)`: the wheel over a standalone widget's
     /// item is its own.
     pub on_scroll: bool,
+    /// `desktop(frame)`: a desktop widget's tree, in a host that has
+    /// them (wl-wallpaper).
+    pub desktop: bool,
     /// The tile's length along the dock, per axis.
     pub span: Spans,
     /// What opens the popup of a standalone widget (an app's always
@@ -207,6 +211,7 @@ impl Capabilities {
             on_close: is_fn(&widget, "on_close"),
             on_click: is_fn(&widget, "on_click"),
             on_scroll: is_fn(&widget, "on_scroll"),
+            desktop: is_fn(&widget, "desktop"),
             span: span(&widget.get::<Value>("span").map_err(e)?)?,
             popup_on: popup_on(&widget.get::<Value>("popup_on").map_err(e)?)?,
             per_output: match widget.get::<Value>("per_output").map_err(e)? {
@@ -215,7 +220,7 @@ impl Capabilities {
                 v => return Err(format!("per_output: expected a boolean, got {}", show(&v))),
             },
         };
-        let any = caps.icon || caps.label || caps.popup || caps.on_click;
+        let any = caps.icon || caps.label || caps.popup || caps.on_click || caps.desktop;
         let actions = list(plugin, "actions", |t| {
             let id = required(t, "id")?;
             if !is_fn(t, "run") {
@@ -582,6 +587,18 @@ mod tests {
         assert!(c.widget.unwrap().per_output);
         let e = caps("return { icon = function() end, per_output = 'yes' }").unwrap_err();
         assert!(e.contains("per_output"), "{e}");
+    }
+
+    #[test]
+    fn desktop_widgets() {
+        // A desktop hook alone makes a widget, which a plugin table
+        // doesn't keep for it.
+        let c = caps("return { setup = function() end, desktop = function() end }").unwrap();
+        let w = c.widget.clone().unwrap();
+        assert!(w.desktop && !w.icon && !w.label);
+        assert!(!c.background() && !c.kept());
+        let c = caps("return { icon = function() end }").unwrap();
+        assert!(!c.widget.unwrap().desktop);
     }
 
     #[test]

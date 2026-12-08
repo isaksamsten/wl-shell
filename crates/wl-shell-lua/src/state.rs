@@ -11,7 +11,7 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
 use crate::caps::{self, Capabilities};
-use crate::channel::{InstanceId, Message, MessageReply, RequestId, Tile};
+use crate::channel::{Frame, InstanceId, Message, MessageReply, RequestId, Tile};
 use crate::host;
 use crate::runtime::{Event, Job, Link, Settings, lock};
 use crate::spec::{AppInfo, InstanceSpec, Role};
@@ -456,6 +456,35 @@ impl State {
                 .map_err(mlua::Error::runtime)?;
             let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
             handlers.set("popup", builder.handlers())?;
+            Ok(tree)
+        })
+    }
+
+    /// `desktop(frame)`: a desktop widget's tree, or None for nothing.
+    /// Its handlers replace the last tree's.
+    pub fn desktop(&self, frame: &Frame) -> Outcome<Option<Node>> {
+        let Some(desktop) = self.hook("desktop") else {
+            return Outcome::Ok(None);
+        };
+        self.enter("desktop", || {
+            let t = self.lua.create_table()?;
+            t.set("w", frame.w)?;
+            t.set("h", frame.h)?;
+            t.set("scale", frame.scale)?;
+            t.set("output", frame.output.as_deref())?;
+            t.set("scheme", frame.scheme.as_str())?;
+            if let Some(b) = &frame.backdrop {
+                let backdrop = self.lua.create_table()?;
+                backdrop.set("luminance", b.luminance)?;
+                backdrop.set("color", format!("#{:06x}", b.color & 0xffffff))?;
+                t.set("backdrop", backdrop)?;
+            }
+            let mut builder = Builder::new(&self.lua)?;
+            let tree = builder
+                .root(desktop.call::<Value>(t)?)
+                .map_err(mlua::Error::runtime)?;
+            let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
+            handlers.set("desktop", builder.handlers())?;
             Ok(tree)
         })
     }

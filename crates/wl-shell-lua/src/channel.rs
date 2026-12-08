@@ -70,6 +70,34 @@ pub struct Tile {
     pub output: Option<String>,
 }
 
+/// What a desktop widget's `desktop(frame)` draws for: its box in
+/// logical pixels (the bound of a size that is the tree's own), the
+/// output's scale, which output it is for a plugin drawn per output
+/// (`per_output = true`), and the contrast of the wallpaper under it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub w: f64,
+    pub h: f64,
+    pub scale: i32,
+    /// The output's connector name (`DP-1`), else the host's name for
+    /// it; None for a plugin with one tree for every output.
+    pub output: Option<String>,
+    /// `"dark"` or `"light"`: the wallpaper under the widget, not the
+    /// desktop's scheme.
+    pub scheme: String,
+    /// The wallpaper under the widget, if it is known.
+    pub backdrop: Option<Backdrop>,
+}
+
+/// The wallpaper under a desktop widget (`frame.backdrop`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    /// How light it is, 0 (black) to 1 (white).
+    pub luminance: f64,
+    /// Its average color, 0xRRGGBB.
+    pub color: u32,
+}
+
 /// What is asked. Widgets ask for their label, icon and popup and tell
 /// of interaction; the launcher asks for an action's choices, runs
 /// actions, and asks its sources for items.
@@ -157,6 +185,9 @@ pub enum RequestKind {
         view: View,
         why: String,
     },
+    /// A desktop widget's `desktop(frame)`, answered as a
+    /// [`Reply::Desktop`].
+    Desktop(Frame),
 }
 
 /// The longest topic.
@@ -255,6 +286,7 @@ impl RequestKind {
             RequestKind::Tree(_)
             | RequestKind::ViewInteraction { .. }
             | RequestKind::Closed { .. } => Topic::View,
+            RequestKind::Desktop(_) => Topic::Desktop,
         }
     }
 }
@@ -282,6 +314,9 @@ pub enum Topic {
     /// A banner's or an area's: there may be many, so none is kept in
     /// [`Pending`]; the host matches the answers itself.
     View,
+    /// A desktop widget's tree: one per output for a plugin drawn per
+    /// output, so the host matches the answers itself.
+    Desktop,
 }
 
 /// An answer's payload.
@@ -297,6 +332,8 @@ pub enum Reply {
     Choices(Vec<Choice>),
     /// A source's items, in order.
     Items(Vec<Item>),
+    /// A desktop widget's tree; None: nothing shows.
+    Desktop(Option<Arc<Node>>),
     Done,
 }
 

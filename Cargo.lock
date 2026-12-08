@@ -3003,6 +3003,7 @@ dependencies = [
  "image",
  "libc",
  "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "toml",
  "wayland-client",
@@ -3011,6 +3012,8 @@ dependencies = [
  "wl-shell-core",
  "wl-shell-daemon",
  "wl-shell-log",
+ "wl-shell-lua",
+ "wl-shell-plugins",
  "wl-shell-render",
  "wl-shell-ui",
 ]

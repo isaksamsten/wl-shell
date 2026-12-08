@@ -187,6 +187,89 @@ DP-1 = "#202020"
 Keys are output patterns (`"*"` is every output; the most specific match
 wins), values an image path or a `#RRGGBB` color.
 
+## Desktop widgets
+
+Widgets on the wallpaper, in front of the image and behind every window:
+Lua plugins on the same runtime as wl-dock's widgets, with the same `ui`
+trees and `theme` colors (see wl-dock's
+[PLUGINS.md](../wl-dock/PLUGINS.md)). A plugin draws a desktop widget with
+a `desktop(frame)` hook that returns a tree:
+
+```lua
+-- ~/.config/wl-wallpaper/plugins/clock.lua
+local ui = shell.ui
+local C = {}
+function C.setup(opts)
+  C.format = opts.format or "%H:%M"
+  shell.every(1000, shell.redraw)
+end
+function C.desktop(frame)
+  return ui.col {
+    align = "end",
+    ui.text { os.date(C.format), size = 64, weight = "bold" },
+    ui.text { (os.date("%A %e %B"):gsub("%s+", " ")), style = "muted" },
+  }
+end
+return C
+```
+
+```toml
+[desktop.clock]
+anchor = "top-right"           # top-left | top | top-right | left | center | right
+                               # | bottom-left | bottom | bottom-right
+margin = [48, 64]              # from the anchored edges: n, [v, h] or [t, r, b, l]
+format = "%H:%M"               # every other key is an option for the plugin
+```
+
+| Key       | Default       | Meaning                                                    |
+| --------- | ------------- | ---------------------------------------------------------- |
+| `plugin`  | the name      | the plugin it shows                                        |
+| `output`  | `"all"`       | `"all"`, or an output pattern                              |
+| `anchor`  | `"top-right"` | where on the output                                        |
+| `margin`  | `48`          | logical pixels from the anchored edges                     |
+| `width`   | `"auto"`      | pixels, a percent (`"30%"`) of the output, or `"auto"`: the tree's own, up to the output's |
+| `height`  | `"auto"`      | likewise                                                   |
+| `dim`     | `0`           | 0–1: darken the wallpaper behind it (lighten, where it is light), feathered |
+
+Plugins are looked up as in wl-dock: `[plugin.<name>] path`, then
+`plugins/<name>.lua` next to the config. A `[plugin.<name>]` table's
+other keys are options for every placement of the plugin, under the
+placement's own. Widgets at one anchor stack away from its edge in the
+order of the file. A widget is kept on its output: a large margin on a
+small output shrinks it. Outputs without a wallpaper
+(`[outputs.<p>] enabled = false`) have no widgets.
+
+`frame` has the widget's box (`w`, `h`, logical pixels; the bound of an
+`"auto"` size), the output's `scale`, `output` (with `per_output = true`,
+the plugin draws a tree per output), `scheme` and `backdrop`. The host
+functions are under `shell` (and `dock`, so dock plugins run unchanged);
+`shell.host` is `"wallpaper"`, and `span`, `banner` and `area` are the
+dock's alone. A plugin is reloaded when its file is saved; one that fails
+shows nothing, and never makes the wallpaper flash.
+
+**Contrast.** Each widget's colors follow the wallpaper under it, not the
+desktop's scheme: over a dark area, its theme is `[appearance.dark]`'s,
+over a light one `[appearance.light]`'s (`frame.scheme` says which, and
+`frame.backdrop` gives the area's `luminance`, 0–1, and average `color`).
+When the wallpaper changes, the widgets are drawn for the new one first,
+and change colors with the first frame of its crossfade. The theme keys
+go in `[appearance]` (and its `dark` and `light` tables): `font`,
+`font-size`, `icon-theme`, and the colors `text`, `muted`, `accent`,
+`accent-text`, `surface`, `border`, `hover`, `pressed`, `track`,
+`divider`, `card`, `inset`, `badge` and `badge-text` (RRGGBB[AA]); by
+default white text on dark, dark text on light.
+
+```toml
+[widgets]
+enabled = true                 # false: no widgets anywhere
+budget = 1000000               # Lua instructions per hook call
+gap = 16                       # between widgets stacked at one anchor
+animations = true
+```
+
+Without `[desktop.*]` tables, no plugin runtime runs: no threads and no
+Lua.
+
 ## How it works
 
 Each output gets a background layer surface with no input. It shows

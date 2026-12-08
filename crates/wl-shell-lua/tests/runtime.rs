@@ -139,6 +139,59 @@ fn the_shell_namespace_is_the_hosts() {
     );
 }
 
+/// A desktop widget's `desktop(frame)` gets its box and the wallpaper
+/// under it; a host leaves out what it doesn't have.
+#[test]
+fn desktop_frames() {
+    let (send, recv) = channel();
+    let send = Mutex::new(send);
+    let settings = Settings {
+        threads: 1,
+        host: "wallpaper",
+        without: &["span", "banner", "area"],
+        ..Settings::default()
+    };
+    let rt = Runtime::new(settings, move |e| {
+        let _ = send.lock().unwrap().send(e);
+    })
+    .unwrap();
+    rt.configure(vec![code(
+        "d",
+        "return { desktop = function(f) \
+           local b = f.backdrop \
+           return shell.ui.text { string.format('%gx%g@%d %s %s %s %.2f %s %s', \
+             f.w, f.h, f.scale, tostring(f.output), f.scheme, b.color, b.luminance, \
+             tostring(shell.span), tostring(shell.banner)) } \
+         end }",
+    )]);
+    let caps = loaded(&recv, "d");
+    assert!(caps.widget.is_some_and(|w| w.desktop && !w.icon));
+    let frame = wl_shell_lua::Frame {
+        w: 360.0,
+        h: 120.0,
+        scale: 2,
+        output: Some("DP-1".into()),
+        scheme: "light".into(),
+        backdrop: Some(wl_shell_lua::Backdrop {
+            luminance: 0.75,
+            color: 0x102030,
+        }),
+    };
+    let ticket = rt.request("d", RequestKind::Desktop(frame), WAIT).unwrap();
+    let tree = next(&recv, |e| match e {
+        Event::Answer(a) if a.id == ticket.id => Some(a.result),
+        _ => None,
+    });
+    let Ok(Reply::Desktop(Some(tree))) = tree else {
+        panic!("no tree: {tree:?}");
+    };
+    let text = format!("{tree:?}");
+    assert!(
+        text.contains("360x120@2 DP-1 light #102030 0.75 nil nil"),
+        "{text}"
+    );
+}
+
 #[test]
 fn popup_handlers_run_on_the_instance() {
     let (rt, recv) = runtime();

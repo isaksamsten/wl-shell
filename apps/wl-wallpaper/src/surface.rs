@@ -15,9 +15,15 @@
 //! its alpha animated with wp_alpha_modifier_v1 on frame callbacks; once
 //! it is opaque, the other is emptied and frames stop. Both are sync
 //! subsurfaces, so a frame changes them with one commit of the root.
+//!
+//! Desktop widgets' subsurfaces go on the root above the slots (made
+//! after them, and a raised slot is only raised above the other). A new
+//! wallpaper can wait (`staged`) for the widgets to be drawn for it, so
+//! their new colors and the fade start in one commit.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -33,6 +39,7 @@ use wl_shell_log::warn;
 use wl_shell_ui::cache::color_buffer;
 use wl_shell_ui::{IRect, Sub};
 
+use crate::contrast::Thumb;
 use crate::loader::Key;
 
 /// What a surface shows.
@@ -54,13 +61,17 @@ impl Kind {
     }
 }
 
-/// A wl_buffer, destroyed when the last surface showing it lets go.
+/// A wl_buffer, destroyed when the last surface showing it lets go, and
+/// for a wallpaper image, a copy to measure.
 #[derive(Debug)]
-pub struct Buffer(pub WlBuffer);
+pub struct Buffer {
+    pub wl: WlBuffer,
+    pub thumb: Option<Arc<Thumb>>,
+}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.0.destroy();
+        self.wl.destroy();
     }
 }
 
@@ -79,6 +90,15 @@ pub struct Shown {
     pub content: Content,
     pub buffer: Rc<Buffer>,
     pub made_for: (u32, u32),
+}
+
+/// A wallpaper waiting to be shown until the widgets are drawn for it,
+/// or `until`.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub shown: Shown,
+    pub transition: Duration,
+    pub until: Instant,
 }
 
 /// The size of a buffer covering a surface of `logical` size: the output's
@@ -227,6 +247,8 @@ pub struct OutputSurface {
     /// and then its buffer, kept for a switch.
     pub preload: Option<Content>,
     pub held: Option<(Content, Rc<Buffer>)>,
+    /// A wallpaper waiting for the widgets (see `Staged`).
+    pub staged: Option<Staged>,
     clock: FrameClock,
     frame_pending: bool,
 }
@@ -277,6 +299,7 @@ impl OutputSurface {
             pending: None,
             preload: None,
             held: None,
+            staged: None,
             clock: FrameClock::default(),
             frame_pending: false,
         })
@@ -299,6 +322,14 @@ impl OutputSurface {
     /// for.
     pub fn shown(&self) -> Option<&Shown> {
         self.fade.last()
+    }
+
+    /// Commit the root (for the widgets' subsurfaces), once it is
+    /// configured.
+    pub fn commit_root(&self) {
+        if self.size.is_some() {
+            self.layer.wl_surface().commit();
+        }
     }
 
     /// The compositor says how large it is.
@@ -404,7 +435,7 @@ impl OutputSurface {
         for (i, sub) in self.subs.iter_mut().enumerate() {
             match self.fade.slot(i) {
                 Some(shown) => {
-                    sub.show(&shown.buffer.0);
+                    sub.show(&shown.buffer.wl);
                     sub.place(rect);
                     let alpha = match incoming {
                         Some((j, a)) if j == i => a,

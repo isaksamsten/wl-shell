@@ -1,0 +1,548 @@
+//! Desktop widgets: Lua plugins (wl-shell-lua) drawn on the wallpaper.
+//!
+//! Each `[desktop.<name>]` placement runs a state of its own
+//! (`desktop:<name>`). Plugins are looked up and their options merged as
+//! in every host (wl-shell-plugins): `[plugin.<name>] path`, then
+//! `plugins/<name>.lua` next to the config file, then the bundled ones
+//! (`BUNDLED`); a placement's options are its plugin table's, with its
+//! own over them. The runtime only exists while there are placements
+//! (the app starts and stops it): without widgets, no threads and no Lua.
+//!
+//! `Widgets` is the wallpaper's side of the runtime, without Wayland:
+//! the app says what each placement is to be drawn for (`want`: a
+//! `Frame` per output it shows on), and it asks the plugin's
+//! `desktop(frame)` when that changes, when the plugin loads and when it
+//! calls `redraw()`. A plugin drawn per output (`per_output = true`) is
+//! asked once per output, with `frame.output`; another once, with the
+//! first output's frame and the largest scale, and its tree is laid out
+//! again for each output. Requests have deadlines: a late answer, or one
+//! a newer request superseded, is dropped. A hook that fails keeps the
+//! last tree; a plugin that fails (or has no `desktop` hook) shows
+//! nothing until it loads again, and one that never answered shows
+//! nothing.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use wl_shell_log::warn;
+use wl_shell_lua::ui::Node;
+use wl_shell_lua::{
+    Event, Frame, InstanceSpec, Reply, RequestId, RequestKind, Role, Runtime, Settings, Ticket,
+};
+use wl_shell_plugins::{MODULES, Plugins};
+
+use crate::config::Config;
+
+/// Plugins built into wl-wallpaper, by name.
+pub const BUNDLED: &[(&str, &str)] = &[];
+
+/// How long a tree may take; a crossfade waits for widgets this long at
+/// most.
+pub const TREE_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Host functions only the dock has.
+const WITHOUT: &[&str] = &["span", "banner", "area"];
+
+/// The instance of the placement `name`.
+pub fn instance(name: &str) -> String {
+    format!("desktop:{name}")
+}
+
+/// Where the config's plugins come from, with plugins in `dir`.
+fn plugins<'a>(config: &'a Config, dir: Option<&'a Path>) -> Plugins<'a> {
+    Plugins {
+        tables: &config.plugin,
+        dir,
+        bundled: BUNDLED,
+    }
+}
+
+/// The instances the config asks for; plugins in `dir`.
+pub fn specs(config: &Config, dir: Option<&Path>) -> Vec<InstanceSpec> {
+    if !config.widgets.enabled {
+        return Vec::new();
+    }
+    let plugins = plugins(config, dir);
+    let mut specs = Vec::new();
+    for (name, p) in &config.desktop.0 {
+        let Some(source) = plugins.source(&p.plugin) else {
+            warn!("[desktop.{name}]: no plugin {:?}", p.plugin);
+            continue;
+        };
+        specs.push(InstanceSpec {
+            id: instance(name),
+            plugin: p.plugin.clone(),
+            source,
+            role: Role::Widget,
+            app: None,
+            options: plugins.options(&p.plugin, &p.options),
+            budget: config.widgets.budget as u64,
+            shared: false,
+        });
+    }
+    specs
+}
+
+/// The plugin files to watch, whether or not they exist yet (one
+/// appearing replaces the bundled plugin).
+pub fn watched(config: &Config, dir: Option<&Path>) -> Vec<PathBuf> {
+    if !config.widgets.enabled {
+        return Vec::new();
+    }
+    let names = config.desktop.0.iter().map(|(_, p)| p.plugin.as_str());
+    plugins(config, dir).watched(names)
+}
+
+/// A tree's place: a placement on one output (drawn per output), or on
+/// every output (None).
+type Slot = (String, Option<String>);
+
+/// The wallpaper's side of the plugin runtime.
+#[derive(Default)]
+pub struct Widgets {
+    runtime: Option<Runtime>,
+    /// The placements loaded with a `desktop` hook: drawn per output?
+    loaded: HashMap<String, bool>,
+    /// What each placement is to be drawn for: (output key, frame), in
+    /// output order.
+    wanted: HashMap<String, Vec<(String, Frame)>>,
+    /// The frame each slot was last asked with.
+    asked: HashMap<Slot, Frame>,
+    /// The open request of each slot, and which slot each is for.
+    tickets: HashMap<Slot, Ticket>,
+    asks: HashMap<RequestId, Slot>,
+    /// What shows.
+    trees: HashMap<Slot, Arc<Node>>,
+    /// Placements said to have no `desktop` hook.
+    warned: HashSet<String>,
+    /// Plugin files changed since they were last reloaded.
+    pub touched: Vec<PathBuf>,
+    /// The files watched now.
+    pub watching: Vec<PathBuf>,
+}
+
+impl Widgets {
+    pub fn running(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    /// Start the runtime; its events go to `sink`.
+    pub fn start(&mut self, sink: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<()> {
+        let settings = Settings {
+            threads: 2,
+            namespace: &["shell", "dock"],
+            host: "wallpaper",
+            without: WITHOUT,
+            modules: MODULES,
+            ..Settings::default()
+        };
+        self.runtime = Some(Runtime::new(settings, sink)?);
+        Ok(())
+    }
+
+    /// Stop the runtime (its threads end) and forget everything.
+    pub fn stop(&mut self) {
+        *self = Widgets::default();
+    }
+
+    /// Run `specs`; the trees of the placements that go, go.
+    pub fn configure(&mut self, specs: Vec<InstanceSpec>) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
+        runtime.configure(specs);
+        self.loaded.retain(|i, _| ids.contains(i));
+        self.wanted.retain(|i, _| ids.contains(i));
+        self.warned.retain(|i| ids.contains(i));
+        self.forget(|i| !ids.contains(i));
+    }
+
+    /// Drop the slots of the instances `gone` says yes to.
+    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+        self.asked.retain(|(i, _), _| !gone(i));
+        self.trees.retain(|(i, _), _| !gone(i));
+        self.tickets.retain(|(i, _), t| {
+            if gone(i) {
+                t.cancel();
+            }
+            !gone(i)
+        });
+        self.asks.retain(|_, (i, _)| !gone(i));
+    }
+
+    /// The file at `path` changed.
+    pub fn reload(&self, path: &Path) {
+        if let Some(runtime) = &self.runtime {
+            runtime.reload(path);
+        }
+    }
+
+    /// `instance` is to be drawn for `frames` (by output key, in output
+    /// order; `frame.output` is set here): it is asked again where they
+    /// changed. True if trees went (from outputs it no longer shows on).
+    pub fn want(&mut self, instance: &str, frames: Vec<(String, Frame)>) -> bool {
+        if self.wanted.get(instance) == Some(&frames) {
+            return false;
+        }
+        self.wanted.insert(instance.to_string(), frames);
+        self.ask(instance, false)
+    }
+
+    /// The slots of `instance` and their frames, once it is loaded.
+    fn slots(&self, instance: &str) -> Vec<(Slot, Frame)> {
+        let (Some(&per_output), Some(frames)) =
+            (self.loaded.get(instance), self.wanted.get(instance))
+        else {
+            return Vec::new();
+        };
+        if per_output {
+            return (frames.iter())
+                .map(|(out, f)| {
+                    let frame = Frame {
+                        output: Some(out.clone()),
+                        ..f.clone()
+                    };
+                    ((instance.to_string(), Some(out.clone())), frame)
+                })
+                .collect();
+        }
+        let Some((_, first)) = frames.first() else {
+            return Vec::new();
+        };
+        let frame = Frame {
+            output: None,
+            scale: frames.iter().map(|(_, f)| f.scale).max().unwrap_or(1),
+            ..first.clone()
+        };
+        vec![((instance.to_string(), None), frame)]
+    }
+
+    /// Ask `instance` for the trees whose frames changed (all, with
+    /// `force`), and drop the slots it no longer has; true if trees went.
+    fn ask(&mut self, instance: &str, force: bool) -> bool {
+        let slots = self.slots(instance);
+        let keep: HashSet<&Slot> = slots.iter().map(|(s, _)| s).collect();
+        let before = self.trees.len();
+        let stale = |s: &Slot| s.0 == instance && !keep.contains(s);
+        self.asked.retain(|s, _| !stale(s));
+        self.trees.retain(|s, _| !stale(s));
+        self.tickets.retain(|s, t| {
+            if stale(s) {
+                t.cancel();
+            }
+            !stale(s)
+        });
+        self.asks.retain(|_, s| !stale(s));
+        let gone = self.trees.len() != before;
+        let Some(runtime) = &self.runtime else {
+            return gone;
+        };
+        for (slot, frame) in slots {
+            if !force && self.asked.get(&slot) == Some(&frame) {
+                continue;
+            }
+            let kind = RequestKind::Desktop(frame.clone());
+            let Some(ticket) = runtime.request(instance, kind, TREE_TIMEOUT) else {
+                continue;
+            };
+            self.asked.insert(slot.clone(), frame);
+            self.asks.insert(ticket.id, slot.clone());
+            if let Some(old) = self.tickets.insert(slot, ticket) {
+                old.cancel();
+                self.asks.remove(&old.id);
+            }
+        }
+        gone
+    }
+
+    fn slot(&self, instance: &str, output: &str) -> Slot {
+        let per_output = self.loaded.get(instance).copied().unwrap_or(false);
+        (instance.to_string(), per_output.then(|| output.to_string()))
+    }
+
+    /// The tree `instance` shows on the output `output` (its key).
+    pub fn tree(&self, instance: &str, output: &str) -> Option<Arc<Node>> {
+        self.trees.get(&self.slot(instance, output)).cloned()
+    }
+
+    /// Whether a tree for `instance` on `output` is on its way, in time.
+    pub fn waiting(&self, instance: &str, output: &str) -> bool {
+        (self.tickets.get(&self.slot(instance, output)))
+            .is_some_and(|t| Instant::now() <= t.deadline)
+    }
+
+    /// Take in a runtime event; true if trees changed.
+    pub fn event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Loaded { instance, caps } => {
+                let Some(w) = caps.widget.filter(|w| w.desktop) else {
+                    if self.warned.insert(instance.clone()) {
+                        warn!("{instance}: the plugin has no `desktop` hook");
+                    }
+                    self.loaded.remove(&instance);
+                    let before = self.trees.len();
+                    self.forget(|i| i == instance);
+                    return self.trees.len() != before;
+                };
+                self.warned.remove(&instance);
+                self.loaded.insert(instance.clone(), w.per_output);
+                // Drawn per output or not since it reloaded: the other
+                // kind's trees go; all are asked for again.
+                self.ask(&instance, true)
+            }
+            Event::Failed { instance, .. } => {
+                self.loaded.remove(&instance);
+                let before = self.trees.len();
+                self.forget(|i| i == instance);
+                self.trees.len() != before
+            }
+            Event::Redraw(instance) => self.ask(&instance, true),
+            Event::Answer(answer) => {
+                let Some(slot) = self.asks.remove(&answer.id) else {
+                    return false;
+                };
+                let current = (self.tickets.get(&slot))
+                    .is_some_and(|t| t.id == answer.id && Instant::now() <= t.deadline);
+                if !current {
+                    return false;
+                }
+                self.tickets.remove(&slot);
+                match answer.result {
+                    Ok(Reply::Desktop(Some(tree))) => {
+                        let changed = self.trees.get(&slot) != Some(&tree);
+                        self.trees.insert(slot, tree);
+                        changed
+                    }
+                    Ok(Reply::Desktop(None)) => self.trees.remove(&slot).is_some(),
+                    // The last tree stays while the hook fails.
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, channel};
+    use wl_shell_lua::{Answer, Source};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn start() -> (Widgets, Receiver<Event>) {
+        let (send, recv) = channel();
+        let send = Mutex::new(send);
+        let mut w = Widgets::default();
+        w.start(move |e| {
+            let _ = send.lock().unwrap().send(e);
+        })
+        .unwrap();
+        (w, recv)
+    }
+
+    fn spec(name: &str, code: &str) -> InstanceSpec {
+        InstanceSpec {
+            id: instance(name),
+            plugin: name.into(),
+            source: Source::Code {
+                name: name.into(),
+                code: Arc::from(code),
+            },
+            role: Role::Widget,
+            app: None,
+            options: serde_json::json!({}),
+            budget: 1_000_000,
+            shared: false,
+        }
+    }
+
+    fn frame(scheme: &str, scale: i32) -> Frame {
+        Frame {
+            w: 300.0,
+            h: 100.0,
+            scale,
+            output: None,
+            scheme: scheme.into(),
+            backdrop: None,
+        }
+    }
+
+    /// Feed events to `w` until `done` holds.
+    fn until(w: &mut Widgets, recv: &Receiver<Event>, mut done: impl FnMut(&Widgets) -> bool) {
+        let end = Instant::now() + WAIT;
+        while !done(w) {
+            let left = end.saturating_duration_since(Instant::now());
+            let e = recv.recv_timeout(left).expect("not in time");
+            w.event(e);
+        }
+    }
+
+    fn text(tree: Option<Arc<Node>>) -> String {
+        format!("{tree:?}")
+    }
+
+    /// Records how often `desktop` ran, and with what.
+    const COUNTING: &str = "
+        local n = 0
+        return { desktop = function(f)
+          n = n + 1
+          return shell.ui.text { string.format('#%d %s %s %d', n, f.scheme, tostring(f.output), f.scale) }
+        end }";
+
+    #[test]
+    fn a_desktop_hook_answered_and_a_scheme_flip_asks_again() {
+        let (mut w, recv) = start();
+        w.configure(vec![spec("clock", COUNTING)]);
+        let id = instance("clock");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
+        assert!(text(w.tree(&id, "DP-1")).contains("#1 dark nil 1"));
+        assert!(!w.waiting(&id, "DP-1"));
+        // The same frame: not asked again.
+        assert!(!w.want(&id, vec![("DP-1".into(), frame("dark", 1))]));
+        assert!(!w.waiting(&id, "DP-1"));
+        // The wallpaper under it turned light.
+        w.want(&id, vec![("DP-1".into(), frame("light", 1))]);
+        assert!(w.waiting(&id, "DP-1"));
+        until(&mut w, &recv, |w| {
+            text(w.tree(&id, "DP-1")).contains("#2 light")
+        });
+        // One tree for every output, at the largest scale.
+        w.want(
+            &id,
+            vec![
+                ("DP-1".into(), frame("light", 1)),
+                ("eDP-1".into(), frame("dark", 2)),
+            ],
+        );
+        until(&mut w, &recv, |w| {
+            text(w.tree(&id, "eDP-1")).contains("#3 light nil 2")
+        });
+        assert_eq!(w.tree(&id, "DP-1"), w.tree(&id, "eDP-1"));
+    }
+
+    #[test]
+    fn per_output_asks_once_per_output() {
+        let (mut w, recv) = start();
+        let code = COUNTING.replace("return { desktop", "return { per_output = true, desktop");
+        w.configure(vec![spec("p", &code)]);
+        let id = instance("p");
+        w.want(
+            &id,
+            vec![
+                ("DP-1".into(), frame("dark", 1)),
+                ("eDP-1".into(), frame("light", 2)),
+            ],
+        );
+        until(&mut w, &recv, |w| {
+            w.tree(&id, "DP-1").is_some() && w.tree(&id, "eDP-1").is_some()
+        });
+        assert!(text(w.tree(&id, "DP-1")).contains("dark DP-1 1"));
+        assert!(text(w.tree(&id, "eDP-1")).contains("light eDP-1 2"));
+        // An output gone: its tree too.
+        assert!(w.want(&id, vec![("DP-1".into(), frame("dark", 1))]));
+        assert!(w.tree(&id, "eDP-1").is_none());
+    }
+
+    #[test]
+    fn a_failing_plugin_is_hidden_and_a_hook_error_keeps_the_tree() {
+        let (mut w, recv) = start();
+        let code = "
+            local n = 0
+            return { desktop = function()
+              n = n + 1
+              if n == 2 then error('oops') end
+              if n == 3 then while true do end end
+              return shell.ui.text { 'n' .. n }
+            end }";
+        let mut s = spec("f", code);
+        s.budget = 100_000;
+        w.configure(vec![s]);
+        let id = instance("f");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
+        // An error: the last tree stays.
+        w.event(Event::Redraw(id.clone()));
+        until(&mut w, &recv, |w| !w.waiting(&id, "DP-1"));
+        assert!(text(w.tree(&id, "DP-1")).contains("n1"));
+        // Over its budget: the state is dropped, and the widget hidden.
+        w.event(Event::Redraw(id.clone()));
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_none());
+    }
+
+    /// The README's example draws.
+    #[test]
+    fn readme_clock() {
+        let readme = include_str!("../README.md");
+        let from = readme.find("```lua\n").unwrap() + "```lua\n".len();
+        let len = readme[from..].find("```").unwrap();
+        let (mut w, recv) = start();
+        w.configure(vec![spec("clock", &readme[from..from + len])]);
+        let id = instance("clock");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
+    }
+
+    #[test]
+    fn late_and_superseded_answers_are_dropped() {
+        let (mut w, recv) = start();
+        w.configure(vec![spec("l", COUNTING)]);
+        let id = instance("l");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
+        let shown = w.tree(&id, "DP-1");
+        // An answer to no open request.
+        let stray = Answer {
+            instance: id.clone(),
+            id: RequestId(u64::MAX),
+            result: Ok(Reply::Desktop(None)),
+        };
+        assert!(!w.event(Event::Answer(stray)));
+        assert_eq!(w.tree(&id, "DP-1"), shown);
+        // Asked twice: only the second answer counts.
+        w.want(&id, vec![("DP-1".into(), frame("light", 1))]);
+        let first = *w.asks.keys().next().unwrap();
+        w.want(&id, vec![("DP-1".into(), frame("dark", 3))]);
+        assert!(!w.asks.contains_key(&first));
+        until(&mut w, &recv, |w| !w.waiting(&id, "DP-1"));
+        assert!(text(w.tree(&id, "DP-1")).contains("dark nil 3"));
+    }
+
+    #[test]
+    fn a_plugin_without_a_desktop_hook_shows_nothing() {
+        let (mut w, recv) = start();
+        w.configure(vec![spec("i", "return { icon = function() end }")]);
+        let id = instance("i");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.warned.contains(&id));
+        assert!(w.tree(&id, "DP-1").is_none() && !w.waiting(&id, "DP-1"));
+    }
+
+    #[test]
+    fn specs_and_lookup() {
+        let c = <Config as wl_shell_config::ConfigFile>::parse(
+            "[desktop.clock]\nformat = '%H'\n[desktop.agenda]\nplugin = 'calendar'\n\
+             [plugin.calendar]\npath = '/x/cal.lua'\ndays = 3\n",
+        )
+        .unwrap();
+        let specs = specs(&c, Some(Path::new("/c/plugins")));
+        let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["desktop:clock", "desktop:agenda"]);
+        assert_eq!(specs[0].options, serde_json::json!({"format": "%H"}));
+        assert_eq!(specs[1].options, serde_json::json!({"days": 3}));
+        assert_eq!(specs[1].source, Source::File("/x/cal.lua".into()));
+        assert_eq!(
+            watched(&c, Some(Path::new("/c/plugins"))),
+            [
+                PathBuf::from("/c/plugins/clock.lua"),
+                PathBuf::from("/x/cal.lua")
+            ]
+        );
+    }
+}

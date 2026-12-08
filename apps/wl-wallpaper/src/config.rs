@@ -10,12 +10,25 @@
 //! `image` and `color` for the dark scheme, `light-image` and
 //! `light-color` for the light one (falling back to the dark ones), and
 //! `fit` for both.
+//!
+//! Desktop widgets: `[desktop.<name>]` places a plugin (desktop.rs),
+//! `[plugin.<name>]` gives a plugin's file and default options, and
+//! `[widgets]` turns them off or sets their budget. Their theme
+//! (`font`, `text`, `accent`, …) is in `[appearance]` too, and follows
+//! the wallpaper under each widget: `[appearance.dark]` over a dark one,
+//! `[appearance.light]` over a light one.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};
 use wl_shell_config::output::{self, Ident, Overlay, Tables, overlay_option};
 use wl_shell_config::{ConfigFile, Mode, Scheme, de, file::resolve};
+use wl_shell_plugins::PluginConfig;
+use wl_shell_render::ui;
+
+use crate::desktop::{Desktop, Placement};
 
 pub type Appearance = wl_shell_config::Appearance<Theme>;
 
@@ -34,8 +47,40 @@ pub struct Config {
     /// at twice the memory.
     pub preload: bool,
     pub appearance: Appearance,
+    /// `[desktop.<name>]`: desktop widgets, in the order of the file.
+    pub desktop: Desktop,
+    /// `[plugin.<name>]`: plugins' files and default options.
+    pub plugin: BTreeMap<String, PluginConfig>,
+    pub widgets: Widgets,
 }
 
+/// `[widgets]`.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Widgets {
+    pub enabled: bool,
+    /// Lua instructions per hook call.
+    #[serde(deserialize_with = "wl_shell_plugins::budget")]
+    pub budget: u32,
+    /// Animated nodes play.
+    pub animations: bool,
+    /// Between widgets stacked at one anchor, logical pixels.
+    #[serde(deserialize_with = "de::px")]
+    pub gap: u32,
+}
+
+impl Default for Widgets {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            budget: wl_shell_plugins::DEFAULT_BUDGET,
+            animations: true,
+            gap: 16,
+        }
+    }
+}
+
+/// `backdrop = { blur, tint }`.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Backdrop {
@@ -59,6 +104,9 @@ impl Default for Config {
             backdrop: None,
             preload: false,
             appearance: Appearance::default(),
+            desktop: Desktop::default(),
+            plugin: BTreeMap::new(),
+            widgets: Widgets::default(),
         }
     }
 }
@@ -106,6 +154,42 @@ pub struct Theme {
     /// Crossfade in milliseconds; 0: none.
     #[serde(deserialize_with = "de::duration")]
     pub transition: u32,
+    /// Desktop widgets' font, and the size of their body text.
+    pub font: Option<String>,
+    #[serde(deserialize_with = "some_font_size")]
+    pub font_size: Option<u32>,
+    /// The icon theme of their icons (default: the desktop's).
+    pub icon_theme: Option<String>,
+    /// Their theme colors, RRGGBBAA (default: white on dark, black on
+    /// light).
+    #[serde(deserialize_with = "some_color")]
+    pub text: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub muted: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub accent: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub accent_text: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub surface: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub border: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub hover: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub pressed: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub track: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub divider: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub card: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub inset: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub badge: Option<u32>,
+    #[serde(deserialize_with = "some_color")]
+    pub badge_text: Option<u32>,
 }
 
 impl Default for Theme {
@@ -115,8 +199,78 @@ impl Default for Theme {
             color: 0x000000ff,
             fit: Fit::Cover,
             transition: 400,
+            font: None,
+            font_size: None,
+            icon_theme: None,
+            text: None,
+            muted: None,
+            accent: None,
+            accent_text: None,
+            surface: None,
+            border: None,
+            hover: None,
+            pressed: None,
+            track: None,
+            divider: None,
+            card: None,
+            inset: None,
+            badge: None,
+            badge_text: None,
         }
     }
+}
+
+impl Theme {
+    /// The keys that make the wallpaper (not the widgets' theme).
+    fn wallpaper(&self) -> (&Option<PathBuf>, u32, Fit, u32) {
+        (&self.image, self.color, self.fit, self.transition)
+    }
+
+    /// The widgets' theme colors set, by their names in `ui`.
+    fn colors(&self) -> [(ui::ThemeColor, Option<u32>); 14] {
+        use ui::ThemeColor as C;
+        [
+            (C::Text, self.text),
+            (C::Muted, self.muted),
+            (C::Accent, self.accent),
+            (C::AccentText, self.accent_text),
+            (C::Surface, self.surface),
+            (C::Border, self.border),
+            (C::Hover, self.hover),
+            (C::Pressed, self.pressed),
+            (C::Track, self.track),
+            (C::Divider, self.divider),
+            (C::Card, self.card),
+            (C::Inset, self.inset),
+            (C::Badge, self.badge),
+            (C::BadgeText, self.badge_text),
+        ]
+    }
+}
+
+/// The widgets' look over a dark wallpaper (the dock's) or a light one.
+pub fn default_ui_theme(scheme: Scheme) -> ui::Theme {
+    use ui::ThemeColor as C;
+    let mut t = ui::Theme::default();
+    if scheme == Scheme::Light {
+        for (c, rgba) in [
+            (C::Text, 0x1f1f1fff),
+            (C::Muted, 0x1f1f1f99),
+            (C::Accent, 0x0a64c8ff),
+            (C::AccentText, 0xffffffff),
+            (C::Surface, 0xf5f5f5eb),
+            (C::Border, 0x0000001f),
+            (C::Hover, 0x0000001a),
+            (C::Pressed, 0x0000002e),
+            (C::Track, 0x00000026),
+            (C::Divider, 0x0000001f),
+            (C::Card, 0x00000012),
+            (C::Inset, 0x0000000d),
+        ] {
+            t.set(c, rgba);
+        }
+    }
+    t
 }
 
 /// The keys an `[outputs.<pattern>]` table takes besides `enabled`.
@@ -184,9 +338,41 @@ impl Config {
     /// light scheme. If not, `set` without `--scheme` sets both.
     pub fn follows_scheme(&self) -> bool {
         self.appearance.mode == Mode::Auto
-            && (self.appearance.dark != self.appearance.light
+            && (self.appearance.dark.wallpaper() != self.appearance.light.wallpaper()
                 || (self.outputs.iter())
                     .any(|(_, t)| t.rest.light_image.is_some() || t.rest.light_color.is_some()))
+    }
+
+    /// How desktop widgets look over a wallpaper of `scheme`.
+    pub fn ui_theme(&self, scheme: Scheme) -> Arc<ui::Theme> {
+        let theme = self.theme(scheme);
+        let mut t = default_ui_theme(scheme);
+        if let Some(font) = &theme.font {
+            t.font = font.clone();
+        }
+        if let Some(size) = theme.font_size {
+            t.font_size = size as f32;
+        }
+        t.icon_theme = theme.icon_theme.clone();
+        for (c, rgba) in theme.colors() {
+            if let Some(rgba) = rgba {
+                t.set(c, rgba);
+            }
+        }
+        Arc::new(t)
+    }
+
+    /// The desktop widgets that show on the output `ident`: those whose
+    /// `output` matches it, if it has a wallpaper and widgets are on; by
+    /// their index in `desktop`.
+    pub fn placements_on(&self, ident: &Ident) -> Vec<(usize, &str, &Placement)> {
+        if !self.widgets.enabled || self.output_keys(ident).is_none() {
+            return Vec::new();
+        }
+        (self.desktop.0.iter().enumerate())
+            .filter(|(_, (_, p))| p.output.matches(ident))
+            .map(|(i, (name, p))| (i, name.as_str(), p))
+            .collect()
     }
 
     /// The `[outputs.…]` keys for `ident`, folded; None if the output is
@@ -239,6 +425,14 @@ fn opaque_color<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
 
 fn some_opaque_color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     opaque_color(d).map(Some)
+}
+
+fn some_color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    de::color(d).map(Some)
+}
+
+fn some_font_size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    de::font_size(d).map(Some)
 }
 
 #[cfg(test)]
@@ -422,5 +616,60 @@ mod tests {
         assert!(err("[outputs.x]\nlight-fit = \"cover\""));
         assert!(err("[outputs.x]\ncolor = 3"));
         assert!(!err("output = \"DP-1\"\n[outputs.\"*\"]\nfit = \"tile\""));
+        assert!(err("[widgets]\nbudget = 1"));
+        assert!(err("[widgets]\nunknown = 1"));
+        assert!(err("[appearance]\ntext = \"white\""));
+        assert!(err("[appearance]\nfont-size = 0"));
+    }
+
+    #[test]
+    fn desktop_widgets() {
+        let c = parse(
+            r#"
+            [desktop.clock]
+            output = "DP-1"
+            [desktop.player]
+            [plugin.clock]
+            path = "~/clock.lua"
+            format = "%H"
+            [widgets]
+            gap = 8
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.widgets.gap, 8);
+        assert!(c.widgets.enabled);
+        assert_eq!(c.plugin["clock"].path.as_deref(), Some("~/clock.lua"));
+        let on = |i: &Ident| -> Vec<String> {
+            c.placements_on(i)
+                .iter()
+                .map(|(_, n, _)| n.to_string())
+                .collect()
+        };
+        assert_eq!(on(&dell()), ["clock", "player"]);
+        assert_eq!(on(&boe()), ["player"]);
+        // No wallpaper on an output, no widgets there either.
+        let c = parse("[outputs.eDP-1]\nenabled = false\n[desktop.player]").unwrap();
+        assert!(c.placements_on(&boe()).is_empty());
+        assert_eq!(c.placements_on(&dell()).len(), 1);
+        let c = parse("[widgets]\nenabled = false\n[desktop.player]").unwrap();
+        assert!(c.placements_on(&dell()).is_empty());
+    }
+
+    #[test]
+    fn widget_themes_follow_the_wallpapers_scheme() {
+        use ui::ThemeColor as C;
+        let c = parse("[appearance]\nfont = \"Inter\"\n[appearance.light]\ntext = \"102030\"\n")
+            .unwrap();
+        let (dark, light) = (c.ui_theme(Scheme::Dark), c.ui_theme(Scheme::Light));
+        assert_eq!(dark.font, "Inter");
+        assert_eq!(dark.get(C::Text), 0xffffffff);
+        assert_eq!(light.get(C::Text), 0x102030ff);
+        assert_eq!(
+            light.get(C::Card),
+            default_ui_theme(Scheme::Light).get(C::Card)
+        );
+        // Only the wallpaper's keys make `set` tell the schemes apart.
+        assert!(!c.follows_scheme());
     }
 }

@@ -231,6 +231,9 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     crate::views::install(lua, &ns)?;
     crate::ui::install(lua, &ns)?;
     ns.set("host", settings.host)?;
+    for name in settings.without {
+        ns.set(*name, Value::Nil)?;
+    }
     for name in settings.namespace {
         g.set(*name, &ns)?;
     }

@@ -4,35 +4,87 @@
 //!
 //! Every change only marks the app dirty; after each dispatch, a dirty app
 //! resolves every output again and loads what changed (`sync`).
+//!
+//! Desktop widgets (`[desktop.*]`) are trees from Lua plugins (widgets.rs)
+//! painted on subsurfaces of each output's wallpaper root (a `TreeView`
+//! each), placed by desktop.rs. The plugin runtime and the painting
+//! worker only run while there are placements. Each widget's theme
+//! follows the wallpaper under it (contrast.rs), measured from what the
+//! output shows; a new wallpaper waits (`Staged`) until the widgets are
+//! drawn for it, at most `widgets::TREE_TIMEOUT`, so they change colors
+//! with the first frame of its fade. Dims are painted into the
+//! wallpaper's buffer by the loader.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{RegistrationToken, channel};
 use smithay_client_toolkit::shell::wlr_layer::{LayerSurface, LayerSurfaceConfigure};
 use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 use wl_shell_config::desktop::DesktopScheme;
-use wl_shell_config::output::Pattern;
+use wl_shell_config::output::{Ident, Pattern};
 use wl_shell_config::{ConfigFile, Scheme, reload::mtime};
 use wl_shell_core::{Core, Program, Shell};
 use wl_shell_daemon::{Incoming, Listener, Reply};
 use wl_shell_log::{info, warn};
+use wl_shell_lua::Frame;
+use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::cache::{color_buffer, shm_buffer};
+use wl_shell_ui::tree::{TreeStyle, TreeView};
 
 use crate::config::{self, Config};
+use crate::contrast::{self, Backdrop, Dim};
+use crate::desktop::{self, Anchor, Laid};
 use crate::ipc::WallpaperRequest;
 use crate::loader::{Blur, Key, Loaded, Loader};
 use crate::resolve::{Source, Wallpaper, resolve};
 use crate::state::{self, State, Value};
-use crate::surface::{Buffer, Content, Kind, OutputSurface, Shown};
+use crate::surface::{Buffer, Content, Kind, OutputSurface, Shown, Staged};
+use crate::widgets::{self, Widgets};
+
+/// Dims cover their widget's box rounded out to this grid (logical
+/// pixels), so a tree that changes its size a little keeps its dim (and
+/// the wallpaper its buffer).
+const DIM_GRID: f64 = 16.0;
+/// How far outside its box a dim fades out, logical pixels.
+const DIM_FEATHER: f64 = 48.0;
+
+/// A desktop widget on an output.
+struct Desk {
+    /// Its placement's name, and its plugin instance.
+    name: String,
+    instance: String,
+    anchor: Anchor,
+    dim: f64,
+    laid: Laid,
+    /// The scheme of the wallpaper under it (with hysteresis), and that
+    /// wallpaper.
+    scheme: Option<Scheme>,
+    backdrop: Option<Backdrop>,
+    /// Its tree, once the plugin drew one.
+    view: Option<TreeView<WlWallpaper>>,
+    /// Painted since it was last presented.
+    dirty: bool,
+    /// Where its tree was last presented.
+    at: Option<(f64, f64)>,
+}
 
 /// An output with a wallpaper: its surface, and its backdrop's.
 struct Out {
     output: WlOutput,
+    /// The output's key (its connector name, mostly), and what config
+    /// patterns are matched against.
+    key: String,
+    ident: Ident,
+    scale: i32,
     wallpaper: Wallpaper,
     /// With `preload`, what the other scheme shows.
     other: Option<Wallpaper>,
+    /// Before the surfaces, so their subsurfaces go first.
+    desks: Vec<Desk>,
     surfaces: Vec<OutputSurface>,
 }
 
@@ -62,6 +114,19 @@ pub struct WlWallpaper {
     config_touched: bool,
     state_touched: bool,
     dirty: bool,
+    /// Desktop widgets: the plugin runtime, and the worker painting
+    /// their trees (both only while there are placements).
+    widgets: Widgets,
+    assets: Option<Rc<Assets>>,
+    /// Their event sources in the loop, and the plugin files' watches.
+    widget_sources: Vec<RegistrationToken>,
+    plugin_watches: Vec<RegistrationToken>,
+    /// The size each placement's tree was last painted on each output,
+    /// by (placement, output key): kept while it is hidden, so its box
+    /// (and dim) doesn't move.
+    sizes: HashMap<(String, String), (f64, f64)>,
+    /// The config's placements changed (or their files): run them again.
+    reconfigure: bool,
 }
 
 impl WlWallpaper {
@@ -84,6 +149,12 @@ impl WlWallpaper {
             config_touched: false,
             state_touched: false,
             dirty: true,
+            widgets: Widgets::default(),
+            assets: None,
+            widget_sources: Vec::new(),
+            plugin_watches: Vec::new(),
+            sizes: HashMap::new(),
+            reconfigure: true,
         }
     }
 
@@ -134,6 +205,7 @@ impl WlWallpaper {
                 if config != self.config {
                     self.config = config;
                     self.dirty = true;
+                    self.reconfigure = true;
                 }
             }
             Err(e) => warn(format!("config: {e} (keeping the previous config)")),
@@ -225,6 +297,14 @@ impl WlWallpaper {
         if self.desktop.take_changed() {
             self.dirty = true;
         }
+        let plugins = std::mem::take(&mut self.widgets.touched);
+        if !plugins.is_empty() {
+            // A file appearing may replace a bundled plugin.
+            self.configure_widgets(core);
+            for path in &plugins {
+                self.widgets.reload(path);
+            }
+        }
         self.serve(core);
         if std::mem::take(&mut self.dirty) {
             self.sync(core);
@@ -269,8 +349,12 @@ impl WlWallpaper {
                 None => {
                     self.outs.push(Out {
                         output: output.wl.clone(),
+                        key: output.key.clone(),
+                        ident: config::ident(&output.ident),
+                        scale: 1,
                         wallpaper: wallpaper.clone(),
                         other: None,
+                        desks: Vec::new(),
                         surfaces: Vec::new(),
                     });
                     self.outs.len() - 1
@@ -278,10 +362,16 @@ impl WlWallpaper {
             };
             let closed = &self.closed;
             let out = &mut self.outs[i];
+            out.key = output.key.clone();
+            out.ident = config::ident(&output.ident);
+            out.scale = output.scale.max(1);
             out.wallpaper = wallpaper;
             out.other = other;
             let wants =
                 |kind: Kind| kinds.contains(&kind) && !closed.contains(&(output.wl.clone(), kind));
+            if !wants(Kind::Wallpaper) {
+                out.desks.clear();
+            }
             out.surfaces.retain(|s| wants(s.kind));
             for &kind in &kinds {
                 if !wants(kind) || out.surfaces.iter().any(|s| s.kind == kind) {
@@ -298,6 +388,11 @@ impl WlWallpaper {
                     (output.mode_size).map(|(w, h)| (w.max(0) as u32, h.max(0) as u32));
             }
         }
+        if std::mem::take(&mut self.reconfigure) {
+            self.configure_widgets(core);
+        }
+        // Before the wallpapers, whose dims are the widgets' boxes.
+        self.lay_out_desks();
         for at in self.all() {
             self.update(core, at);
         }
@@ -315,6 +410,7 @@ impl WlWallpaper {
         }
         self.buffers.retain(|_, b| b.strong_count() > 0);
         self.watch_images(core);
+        self.sync_desks(core);
     }
 
     /// Every surface, as (output, surface) indices.
@@ -330,39 +426,80 @@ impl WlWallpaper {
 
     /// What a surface should show now; None until it has a size.
     fn want(&self, (i, j): (usize, usize)) -> Option<Content> {
-        self.content(&self.outs[i].surfaces[j], &self.outs[i].wallpaper)
+        let surface = &self.outs[i].surfaces[j];
+        self.content(surface, &self.outs[i].wallpaper, self.dims(i, surface))
     }
 
-    /// What `surface` shows for `w`; None until it has a size.
-    fn content(&self, surface: &OutputSurface, w: &Wallpaper) -> Option<Content> {
+    /// What `surface` shows for `w`, with the widgets' `dims` (if it is a
+    /// wallpaper); None until it has a size.
+    fn content(&self, surface: &OutputSurface, w: &Wallpaper, dims: Vec<Dim>) -> Option<Content> {
         let size = surface.buffer_size()?;
-        let backdrop = match surface.kind {
-            Kind::Wallpaper => None,
+        let (backdrop, dims) = match surface.kind {
+            Kind::Wallpaper => (None, dims),
             Kind::Backdrop => {
                 let b = self.config.backdrop.as_ref()?;
                 // In buffer pixels.
                 let (lw, _) = surface.size?;
                 let radius = (b.blur as f64 * size.0 as f64 / lw.max(1) as f64).round() as u32;
-                Some(Blur {
+                let blur = Blur {
                     radius,
                     tint: b.tint,
-                })
+                };
+                (Some(blur), Vec::new())
             }
         };
         Some(match &w.source {
-            Source::Color(c) => Content::Color(match backdrop {
+            Source::Color(c) if dims.is_empty() => Content::Color(match backdrop {
                 Some(b) => tint_over(*c, b.tint),
                 None => *c,
             }),
+            // A color with dims is a buffer.
+            Source::Color(c) => Content::Image(Key {
+                path: None,
+                mtime: None,
+                size,
+                fit: w.fit,
+                color: *c,
+                backdrop: None,
+                dims,
+            }),
             Source::Image(path) => Content::Image(Key {
-                path: path.clone(),
+                path: Some(path.clone()),
                 mtime: mtime(path),
                 size,
                 fit: w.fit,
                 color: w.color,
                 backdrop,
+                dims,
             }),
         })
+    }
+
+    /// The dims of the widgets on output `i`, in `surface`'s buffer
+    /// pixels: their boxes (once they are known), rounded out to
+    /// `DIM_GRID`.
+    fn dims(&self, i: usize, surface: &OutputSurface) -> Vec<Dim> {
+        let Some(f) = factor(surface) else {
+            return Vec::new();
+        };
+        (self.outs[i].desks.iter())
+            .filter(|d| d.dim > 0.0 && d.laid.known)
+            .map(|d| {
+                let r = d.laid.rect;
+                let out = |v: f64| (v / DIM_GRID).ceil() * DIM_GRID;
+                let x0 = (r.x / DIM_GRID).floor() * DIM_GRID;
+                let y0 = (r.y / DIM_GRID).floor() * DIM_GRID;
+                let (x1, y1) = (out(r.x + r.w), out(r.y + r.h));
+                Dim {
+                    x: (x0 * f).round() as i32,
+                    y: (y0 * f).round() as i32,
+                    w: ((x1 - x0) * f).round() as i32,
+                    h: ((y1 - y0) * f).round() as i32,
+                    amount: (d.dim * 1000.0).round() as u16,
+                    feather: (DIM_FEATHER * f).round() as u32,
+                }
+            })
+            .collect()
     }
 
     /// Bring a surface up to date: what it shows, and what it preloads.
@@ -381,6 +518,14 @@ impl WlWallpaper {
             return;
         };
         let surface = self.surface(at);
+        // A staged wallpaper that isn't wanted anymore goes.
+        if surface
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.shown.content != want)
+        {
+            surface.staged = None;
+        }
         if surface.shown().map(|s| &s.content) == Some(&want) {
             surface.pending = None;
             return;
@@ -410,7 +555,9 @@ impl WlWallpaper {
     /// the loader for it.
     fn preload(&mut self, core: &Core<Self>, (i, j): (usize, usize)) {
         let out = &self.outs[i];
-        let want = (out.other.as_ref()).and_then(|w| self.content(&out.surfaces[j], w));
+        let surface = &out.surfaces[j];
+        let want =
+            (out.other.as_ref()).and_then(|w| self.content(surface, w, self.dims(i, surface)));
         let surface = self.surface((i, j));
         if surface.held.as_ref().map(|(c, _)| c) == want.as_ref() {
             surface.preload = None;
@@ -452,7 +599,10 @@ impl WlWallpaper {
         };
         match color_buffer(&core.g, *c, &core.qh) {
             Ok(buffer) => {
-                let buffer = Rc::new(Buffer(buffer));
+                let buffer = Rc::new(Buffer {
+                    wl: buffer,
+                    thumb: None,
+                });
                 self.buffers.insert(content.clone(), Rc::downgrade(&buffer));
                 Some(buffer)
             }
@@ -470,17 +620,43 @@ impl WlWallpaper {
         content: Content,
         buffer: Rc<Buffer>,
     ) {
+        let running = self.widgets.running();
         let out = &mut self.outs[i];
         let surface = &mut out.surfaces[j];
         let Some(size) = surface.buffer_size() else {
             return;
+        };
+        // Only the dims changed: no fade.
+        let transition = match surface.shown() {
+            Some(s) if same_but_dims(&s.content, &content) => Duration::ZERO,
+            _ => out.wallpaper.transition,
         };
         let shown = Shown {
             content,
             buffer,
             made_for: size,
         };
-        surface.present(shown, out.wallpaper.transition, &core.qh);
+        // The widgets are drawn for it first (`sync_desks`).
+        if running && surface.kind == Kind::Wallpaper && !out.desks.is_empty() {
+            surface.staged = Some(Staged {
+                shown,
+                transition,
+                until: Instant::now() + widgets::TREE_TIMEOUT,
+            });
+            let timer = Timer::from_duration(widgets::TREE_TIMEOUT + Duration::from_millis(5));
+            let armed = core
+                .loop_handle
+                .insert_source(timer, |_, _, shell: &mut Shell<Self>| {
+                    shell.program.dirty = true;
+                    TimeoutAction::Drop
+                });
+            if let Err(e) = armed {
+                warn!("no timer: {e}");
+            }
+            self.dirty = true;
+            return;
+        }
+        surface.present(shown, transition, &core.qh);
     }
 
     /// The loader is done with `loaded.key`.
@@ -501,7 +677,10 @@ impl WlWallpaper {
             Err(e) => Err(e),
         };
         let buffer = match buffer {
-            Ok(buffer) => Rc::new(Buffer(buffer)),
+            Ok(buffer) => Rc::new(Buffer {
+                wl: buffer,
+                thumb: loaded.thumb,
+            }),
             Err(e) => {
                 // What is shown stays.
                 warn!("{e}");
@@ -525,12 +704,400 @@ impl WlWallpaper {
         for at in waiting {
             self.present(core, at, content.clone(), buffer.clone());
         }
+        self.dirty = true;
     }
+
+    // -- outputs -----------------------------------------------------------
 
     fn find(&mut self, f: impl Fn(&OutputSurface) -> bool) -> Option<&mut OutputSurface> {
         (self.outs.iter_mut())
             .flat_map(|o| &mut o.surfaces)
             .find(|s| f(s))
+    }
+
+    // -- desktop widgets ---------------------------------------------------
+
+    /// Run the placements the config asks for (starting the runtime and
+    /// the worker if there are any, stopping them if not), and watch
+    /// their files.
+    fn configure_widgets(&mut self, core: &Core<Self>) {
+        let wanted = self.config.widgets.enabled && !self.config.desktop.0.is_empty();
+        if !wanted {
+            if self.widgets.running() || self.assets.is_some() {
+                self.stop_widgets(core);
+            }
+            return;
+        }
+        if !self.widgets.running() && !self.start_widgets(core) {
+            return;
+        }
+        let config_path = Config::path(self.explicit.as_deref());
+        let dir = wl_shell_plugins::plugin_dir(config_path.as_deref());
+        self.widgets
+            .configure(widgets::specs(&self.config, dir.as_deref()));
+        let paths = widgets::watched(&self.config, dir.as_deref());
+        if paths == self.widgets.watching {
+            return;
+        }
+        for token in self.plugin_watches.drain(..) {
+            core.loop_handle.remove(token);
+        }
+        for path in &paths {
+            let p = path.clone();
+            let watched = wl_shell_config::watch_file(
+                &core.loop_handle,
+                path,
+                move |shell: &mut Shell<Self>| shell.program.widgets.touched.push(p.clone()),
+            );
+            match watched {
+                Ok(token) => self.plugin_watches.push(token),
+                // No plugin folder: nothing to watch until it exists.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn!("not watching {}: {e}", path.display()),
+            }
+        }
+        self.widgets.watching = paths;
+    }
+
+    /// Start the plugin runtime and the painting worker; their results
+    /// come through the loop.
+    fn start_widgets(&mut self, core: &Core<Self>) -> bool {
+        let (send, events) = channel::channel();
+        let send = std::sync::Mutex::new(send);
+        let started = self.widgets.start(move |e| {
+            if let Ok(s) = send.lock() {
+                let _ = s.send(e);
+            }
+        });
+        if let Err(e) = started {
+            warn!("no desktop widgets: {e}");
+            return false;
+        }
+        let events = core
+            .loop_handle
+            .insert_source(events, |event, _, shell: &mut Shell<Self>| {
+                if let channel::Event::Msg(event) = event {
+                    shell.program.plugin_event(event);
+                }
+            });
+        let worker = Assets::spawn()
+            .map_err(|e| e.to_string())
+            .and_then(|(assets, done)| {
+                let token = core
+                    .loop_handle
+                    .insert_source(done, |event, _, shell: &mut Shell<Self>| {
+                        if let channel::Event::Msg(done) = event {
+                            shell.program.worker_done(done);
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((assets, token))
+            });
+        match (events, worker) {
+            (Ok(events), Ok((assets, done))) => {
+                self.widget_sources = vec![events, done];
+                self.assets = Some(Rc::new(assets));
+                info!("desktop widgets started");
+                true
+            }
+            (events, worker) => {
+                if let Err(e) = &events {
+                    warn!("no desktop widgets: {e}");
+                }
+                if let Err(e) = &worker {
+                    warn!("no desktop widgets: {e}");
+                }
+                self.widget_sources.extend(events.ok());
+                self.widget_sources.extend(worker.ok().map(|(_, t)| t));
+                self.stop_widgets(core);
+                false
+            }
+        }
+    }
+
+    /// Stop the runtime and the worker (their threads end), and take the
+    /// widgets off the outputs.
+    fn stop_widgets(&mut self, core: &Core<Self>) {
+        for out in &mut self.outs {
+            let shown = out.desks.iter().any(|d| d.view.is_some());
+            out.desks.clear();
+            if shown && let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper) {
+                s.commit_root();
+            }
+        }
+        for token in self
+            .widget_sources
+            .drain(..)
+            .chain(self.plugin_watches.drain(..))
+        {
+            core.loop_handle.remove(token);
+        }
+        self.assets = None;
+        self.widgets.stop();
+        self.sizes.clear();
+        self.dirty = true;
+        info!("desktop widgets stopped");
+    }
+
+    /// Something from the plugin runtime.
+    fn plugin_event(&mut self, event: wl_shell_lua::Event) {
+        // Answers may let a staged wallpaper go, too.
+        self.widgets.event(event);
+        self.dirty = true;
+    }
+
+    /// A tree (or a part of one) painted by the worker.
+    fn worker_done(&mut self, done: Done) {
+        let Some(assets) = &self.assets else {
+            return;
+        };
+        assets.received(&done);
+        let views = (self.outs.iter_mut()).flat_map(|o| {
+            let key = o.key.clone();
+            o.desks.iter_mut().map(move |d| (key.clone(), d))
+        });
+        match done {
+            Done::Ui {
+                tag,
+                request,
+                rendered,
+            } => {
+                for (key, d) in views {
+                    let Some(view) = &mut d.view else { continue };
+                    let Some(whole) = view.ui_ready(tag, &request, &rendered) else {
+                        continue;
+                    };
+                    d.dirty = true;
+                    if whole && let Some(size) = view.size() {
+                        self.sizes.insert((d.name.clone(), key), size);
+                    }
+                    break;
+                }
+            }
+            Done::Sheet { tag, sheet, .. } => {
+                for (_, d) in views {
+                    if d.view.as_mut().is_some_and(|v| v.sheet_ready(tag, &sheet)) {
+                        d.dirty = true;
+                        break;
+                    }
+                }
+            }
+            Done::ImageFetched { src } => {
+                for (_, d) in views {
+                    if let Some(v) = &mut d.view {
+                        v.image_arrived(&src);
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    /// Lay the widgets out on every output (their boxes, which the dims
+    /// and the contrast are of): the placements on it, with their trees'
+    /// sizes.
+    fn lay_out_desks(&mut self) {
+        let gap = self.config.widgets.gap as f64;
+        let running = self.widgets.running();
+        for out in &mut self.outs {
+            let size = (out.surfaces.iter())
+                .find(|s| s.kind == Kind::Wallpaper)
+                .and_then(|s| s.size);
+            let (Some((w, h)), true) = (size, running) else {
+                out.desks.clear();
+                continue;
+            };
+            let placements = self.config.placements_on(&out.ident);
+            let ps: Vec<_> = placements.iter().map(|(_, _, p)| *p).collect();
+            let sizes = &self.sizes;
+            let key = &out.key;
+            let laid = desktop::layout(&ps, (w as f64, h as f64), gap, |k| {
+                sizes
+                    .get(&(placements[k].1.to_string(), key.clone()))
+                    .copied()
+            });
+            let mut old = std::mem::take(&mut out.desks);
+            for ((_, name, p), laid) in placements.iter().zip(laid) {
+                let desk = match old.iter().position(|d| d.name == *name) {
+                    Some(k) => {
+                        let mut d = old.remove(k);
+                        d.anchor = p.anchor;
+                        d.dim = p.dim;
+                        d.laid = laid;
+                        d
+                    }
+                    None => Desk {
+                        name: name.to_string(),
+                        instance: widgets::instance(name),
+                        anchor: p.anchor,
+                        dim: p.dim,
+                        laid,
+                        scheme: None,
+                        backdrop: None,
+                        view: None,
+                        dirty: false,
+                        at: None,
+                    },
+                };
+                out.desks.push(desk);
+            }
+            // Those gone: their subsurfaces go with the next commit.
+            if old.iter().any(|d| d.view.is_some())
+                && let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper)
+            {
+                drop(old);
+                s.commit_root();
+            }
+        }
+    }
+
+    /// The wallpaper under `rect` (logical pixels) on output `i`: the one
+    /// staged there, else the one shown (or fading in), else its color.
+    fn backdrop_under(&self, i: usize, rect: desktop::Rect) -> Backdrop {
+        let out = &self.outs[i];
+        let fallback = contrast::of_color(out.wallpaper.color);
+        let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper) else {
+            return fallback;
+        };
+        let Some(shown) = (s.staged.as_ref().map(|st| &st.shown)).or(s.shown()) else {
+            return fallback;
+        };
+        match &shown.content {
+            Content::Color(c) => contrast::of_color(*c),
+            Content::Image(key) => {
+                let lw = s.size.map_or(1, |(w, _)| w.max(1)) as f64;
+                let f = shown.made_for.0 as f64 / lw;
+                let r = (rect.x * f, rect.y * f, rect.w * f, rect.h * f);
+                (shown.buffer.thumb.as_ref())
+                    .and_then(|t| t.measure(r))
+                    .unwrap_or_else(|| contrast::of_color(key.color))
+            }
+        }
+    }
+
+    /// Bring the widgets up to date: the contrast under each, what their
+    /// plugins are asked to draw, their trees on screen; and show the
+    /// wallpapers staged for them once they are drawn (or waited for
+    /// long enough).
+    fn sync_desks(&mut self, core: &Core<Self>) {
+        if !self.widgets.running() {
+            return;
+        }
+        // The contrast, and the frames to draw for.
+        let mut frames: HashMap<String, Vec<(String, Frame)>> = HashMap::new();
+        for i in 0..self.outs.len() {
+            for k in 0..self.outs[i].desks.len() {
+                let b = self.backdrop_under(i, self.outs[i].desks[k].laid.rect);
+                let out = &mut self.outs[i];
+                let d = &mut out.desks[k];
+                let scheme = contrast::scheme(b.luminance, d.scheme);
+                d.scheme = Some(scheme);
+                d.backdrop = Some(b);
+                frames.entry(d.instance.clone()).or_default().push((
+                    out.key.clone(),
+                    Frame {
+                        w: d.laid.bound.0,
+                        h: d.laid.bound.1,
+                        scale: out.scale,
+                        output: None,
+                        scheme: scheme_name(scheme).into(),
+                        // Rounded, so a box that moves a little isn't
+                        // drawn again.
+                        backdrop: Some(wl_shell_lua::Backdrop {
+                            luminance: (b.luminance * 100.0).round() / 100.0,
+                            color: b.color,
+                        }),
+                    },
+                ));
+            }
+        }
+        for (name, _) in &self.config.desktop.0 {
+            let instance = widgets::instance(name);
+            let f = frames.remove(&instance).unwrap_or_default();
+            self.widgets.want(&instance, f);
+        }
+        // Their trees.
+        let Some(assets) = self.assets.clone() else {
+            return;
+        };
+        let themes = [
+            self.config.ui_theme(Scheme::Dark),
+            self.config.ui_theme(Scheme::Light),
+        ];
+        let animations = self.config.widgets.animations;
+        let now = Instant::now();
+        for out in &mut self.outs {
+            let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
+                continue;
+            };
+            let root = out.surfaces[j].surface().clone();
+            let mut gone = false;
+            for d in &mut out.desks {
+                let theme = match d.scheme {
+                    Some(Scheme::Light) => themes[1].clone(),
+                    _ => themes[0].clone(),
+                };
+                let max = (d.laid.bound.0 as f32, d.laid.bound.1 as f32);
+                match (self.widgets.tree(&d.instance, &out.key), &mut d.view) {
+                    (Some(tree), Some(view)) => {
+                        view.set_theme(theme);
+                        view.set_max(max);
+                        view.set_scale(out.scale);
+                        view.set_tree(tree);
+                        view.attach(&root);
+                    }
+                    (Some(tree), None) => {
+                        let style = TreeStyle {
+                            theme,
+                            app: None,
+                            radius: 0.0,
+                            max,
+                            animations,
+                            initially_armed: true,
+                        };
+                        let g = core.g.clone();
+                        match TreeView::new(g, assets.clone(), &core.qh, tree, style, out.scale) {
+                            Ok(mut view) => {
+                                view.attach(&root);
+                                d.view = Some(view);
+                                d.at = None;
+                            }
+                            Err(e) => warn!("{}: {e}", d.instance),
+                        }
+                    }
+                    (None, Some(_)) => {
+                        d.view = None;
+                        gone = true;
+                    }
+                    (None, None) => {}
+                }
+            }
+            // A staged wallpaper shows once the widgets are drawn for it,
+            // with them; until then, they wait too.
+            let surface = &mut out.surfaces[j];
+            if let Some(staged) = &surface.staged {
+                let widgets = &self.widgets;
+                let key = &out.key;
+                let ready = now >= staged.until
+                    || (out.desks.iter()).all(|d| {
+                        !widgets.waiting(&d.instance, key)
+                            && d.view.as_ref().is_none_or(|v| v.ready())
+                    });
+                if !ready {
+                    continue;
+                }
+                present_desks(&mut out.desks, true);
+                let staged = surface.staged.take().expect("staged");
+                surface.present(staged.shown, staged.transition, &core.qh);
+                flush_desks(&mut out.desks);
+                continue;
+            }
+            if present_desks(&mut out.desks, false) || gone {
+                surface.commit_root();
+                flush_desks(&mut out.desks);
+            }
+        }
     }
 
     // -- requests ----------------------------------------------------------
@@ -666,6 +1233,10 @@ impl Program for WlWallpaper {
     fn layer_closed(&mut self, _: &mut Core<Self>, layer: &LayerSurface) {
         for out in &mut self.outs {
             if let Some(j) = out.surfaces.iter().position(|s| s.is(layer)) {
+                // The widgets' subsurfaces go before their parent.
+                if out.surfaces[j].kind == Kind::Wallpaper {
+                    out.desks.clear();
+                }
                 let surface = out.surfaces.remove(j);
                 self.closed.push((out.output.clone(), surface.kind));
             }
@@ -695,9 +1266,73 @@ impl Program for WlWallpaper {
 
     fn frame(&mut self, core: &mut Core<Self>, wl: &WlSurface, time: u32) {
         let qh = core.qh.clone();
-        if let Some(surface) = self.find(|s| s.surface() == wl) {
+        for out in &mut self.outs {
+            let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) else {
+                continue;
+            };
             surface.frame(time, &qh);
+            if surface.kind == Kind::Wallpaper {
+                for view in out.desks.iter_mut().filter_map(|d| d.view.as_mut()) {
+                    view.frame_done();
+                }
+            }
         }
+    }
+}
+
+/// Put the widgets' trees where they go on their root (all of them with
+/// `all`, else those painted anew or moved); whether any was. The owner
+/// commits the root, then flushes.
+fn present_desks(desks: &mut [Desk], all: bool) -> bool {
+    let mut any = false;
+    for d in desks {
+        let Some(view) = &mut d.view else { continue };
+        let Some(size) = view.size() else { continue };
+        let at = desktop::tree_origin(d.laid.rect, d.anchor, size);
+        if all || d.dirty || d.at != Some(at) {
+            view.present(at, &|r| r, 1.0);
+            d.at = Some(at);
+            d.dirty = false;
+            any = true;
+        }
+    }
+    any
+}
+
+/// The root was committed: the widgets' replaced buffers go.
+fn flush_desks(desks: &mut [Desk]) {
+    for view in desks.iter_mut().filter_map(|d| d.view.as_mut()) {
+        view.flush();
+    }
+}
+
+/// The scheme's name for plugins (`frame.scheme`).
+fn scheme_name(scheme: Scheme) -> &'static str {
+    match scheme {
+        Scheme::Dark => "dark",
+        Scheme::Light => "light",
+    }
+}
+
+/// Buffer pixels per logical pixel of `surface`, once it has a size.
+fn factor(surface: &OutputSurface) -> Option<f64> {
+    let (lw, _) = surface.size?;
+    let (bw, _) = surface.buffer_size()?;
+    Some(bw as f64 / lw.max(1) as f64)
+}
+
+/// Whether `a` and `b` are the same wallpaper but for the widgets' dims.
+fn same_but_dims(a: &Content, b: &Content) -> bool {
+    let undimmed = |k: &Key| Key {
+        dims: Vec::new(),
+        ..k.clone()
+    };
+    match (a, b) {
+        (Content::Image(a), Content::Image(b)) => undimmed(a) == undimmed(b),
+        (Content::Color(c), Content::Image(k)) | (Content::Image(k), Content::Color(c)) => {
+            k.path.is_none() && k.backdrop.is_none() && k.color == *c
+        }
+        _ => false,
     }
 }
 

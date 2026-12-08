@@ -390,6 +390,15 @@ impl<P: Program> TreeView<P> {
         }
     }
 
+    /// Paint it with `theme` (theme colors are resolved as it is painted,
+    /// so the tree needn't change).
+    pub fn set_theme(&mut self, theme: Arc<ui::Theme>) {
+        if *theme != *self.style.theme {
+            self.style.theme = theme;
+            self.paint();
+        }
+    }
+
     /// Let its buttons take clicks, or not (they are painted disabled).
     pub fn set_armed(&mut self, armed: bool) {
         if armed != self.armed {

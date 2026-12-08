@@ -39,7 +39,9 @@
 //!   tree, built from what the hook returned on the plugin's thread. A
 //!   standalone widget's item also hears its clicks (`on_click(button)`)
 //!   and the wheel (`on_scroll(dir, output)`), and an app's widget hears
-//!   `on_app()` when `dock.app` changes.
+//!   `on_app()` when `dock.app` changes. A desktop widget (wl-wallpaper's)
+//!   answers `desktop(frame)` with its tree ([`Frame`]: its box, scale,
+//!   output, and the contrast of the wallpaper under it).
 //! - Launcher actions: the host looks up the ones whose `when` holds for
 //!   a [`Subject`] in the [`Registry`] (in Rust), asks for an action's
 //!   `choices(s)` and runs its `run(s, choice)` (see `subject.rs`).
@@ -97,8 +99,8 @@ pub use caps::{
     API, ActionDecl, Capabilities, PopupOn, Registry, SourceDecl, Span, Spans, WidgetCaps,
 };
 pub use channel::{
-    Answer, Axis, InstanceId, MAX_HOPS, Message, MessageReply, Pending, Reply, Request, RequestId,
-    RequestKind, Ticket, Tile, Topic, topic_ok,
+    Answer, Axis, Backdrop, Frame, InstanceId, MAX_HOPS, Message, MessageReply, Pending, Reply,
+    Request, RequestId, RequestKind, Ticket, Tile, Topic, topic_ok,
 };
 pub use runtime::{Event, Runtime, Settings};
 pub use spec::{AppInfo, InstanceSpec, Role, Source};
