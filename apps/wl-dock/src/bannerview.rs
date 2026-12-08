@@ -4,7 +4,7 @@
 //! keyboard), over the whole output and transparent; its input region is
 //! the cards only. Each banner is a card: the popup's background and
 //! shadow in nine slices (`shapes::place_card`, so it can be any size),
-//! and the plugin's tree on it (treeview.rs), all subsurfaces.
+//! and the plugin's tree on it (`wl_shell_ui::tree::TreeView`), all subsurfaces.
 //!
 //! The cards stack above the dock's panel (beside a side dock), newest
 //! nearest it; with more waiting, a `+N` badge sits past the last one. On
@@ -60,10 +60,11 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 use crate::app::WlDock;
 use crate::banners::{BannerId, Timer};
 use crate::config::Position;
-use crate::treeview::{self, TreeStyle, TreeView};
 use crate::view::DockPlace;
+use wl_shell_ui::tree::{self as treeview, TreeStyle};
 
 type Qh = QueueHandle<Shell<WlDock>>;
+type TreeView = treeview::TreeView<WlDock>;
 
 /// Between the cards, and between the stack and the dock (or the edge).
 const GAP: f64 = 10.0;

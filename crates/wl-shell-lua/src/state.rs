@@ -299,7 +299,7 @@ impl State {
         lua.set_app_data(host.clone());
         host::install(&lua, settings).map_err(LoadError::fixed)?;
         // The app the widget backs, nil for a standalone one.
-        (lua.globals().get::<Table>(settings.namespace))
+        (host::namespace(&lua))
             .and_then(|ns| ns.set("app", app_table(&lua, app)?))
             .map_err(LoadError::fixed)?;
 
@@ -793,9 +793,9 @@ impl State {
     /// The dock knows the app by other names now: `dock.app` changes (in
     /// place, so tables kept from it see the change), `on_app()` hears
     /// of it, and the plugin redraws.
-    pub fn set_app(&self, app: &AppInfo, namespace: &str) -> Outcome<()> {
+    pub fn set_app(&self, app: &AppInfo) -> Outcome<()> {
         let set = (|| {
-            let ns: Table = self.lua.globals().get(namespace)?;
+            let ns = host::namespace(&self.lua)?;
             let Value::Table(new) = app_table(&self.lua, Some(app))? else {
                 return Ok(());
             };

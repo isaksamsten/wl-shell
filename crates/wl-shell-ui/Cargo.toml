@@ -14,4 +14,6 @@ wl-shell-render.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+# Button shortcuts in plugin trees, by keysym name.
+xkbcommon = "0.8"
 

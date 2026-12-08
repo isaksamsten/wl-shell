@@ -2820,6 +2820,7 @@ dependencies = [
  "wl-shell-daemon",
  "wl-shell-log",
  "wl-shell-lua",
+ "wl-shell-plugins",
  "wl-shell-render",
  "wl-shell-ui",
  "xkbcommon",
@@ -2934,6 +2935,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wl-shell-plugins"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+ "wl-shell-config",
+ "wl-shell-lua",
+]
+
+[[package]]
 name = "wl-shell-render"
 version = "0.1.0"
 dependencies = [
@@ -2962,6 +2974,7 @@ dependencies = [
  "wl-shell-core",
  "wl-shell-log",
  "wl-shell-render",
+ "xkbcommon",
 ]
 
 [[package]]

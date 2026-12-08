@@ -1,11 +1,12 @@
--- MPRIS media players, on dock.dbus: a bundled module (`require 'mpris'`).
+-- MPRIS media players, on shell.dbus: a module every host bundles
+-- (`require 'mpris'`).
 --
 --   local mpris = require 'mpris'
---   local w = mpris.watch({ app = dock.app, player = opts.player }, function(p)
+--   local w = mpris.watch({ app = shell.app, player = opts.player }, function(p)
 --     -- p: the player this widget shows now, or nil; called again when
 --     -- the choice changes or the player does.
 --   end)
---   w:refresh()  -- choose again (when dock.app changed: on_app)
+--   w:refresh()  -- choose again (when shell.app changed: on_app)
 --   w:sync()     -- ask the player where it is now
 --   w:cancel()
 --
@@ -19,7 +20,7 @@
 -- A player has `name` (its bus name), `id` (the suffix), `identity`,
 -- `desktop`, `status` ('Playing', 'Paused' or 'Stopped'), `playing`,
 -- `title`, `artist` (artists joined with ", "), `album`, `art` (a URL),
--- `length` and `position` (seconds; `position` as of `at`, a dock.now()
+-- `length` and `position` (seconds; `position` as of `at`, a shell.now()
 -- time), `rate`, `track`, `volume`, and `can_play`, `can_pause`,
 -- `can_seek`, `can_next`, `can_previous`, `can_control` and `can_raise`.
 -- `p:now()` is the position now. Methods: `play_pause`, `play`, `pause`,
@@ -38,7 +39,7 @@ local RESYNC = 10000
 -- A position this far off the estimate is news.
 local DRIFT = 0.75
 
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 -- Players by bus name, and the order they came in.
 local players, order = {}, {}
 local watchers = {}
@@ -55,7 +56,7 @@ Player.__index = Player
 function Player:now()
 	local pos = self.position or 0
 	if self.playing and self.at then
-		pos = pos + (self.rate or 1) * (dock.now() - self.at)
+		pos = pos + (self.rate or 1) * (shell.now() - self.at)
 	end
 	if self.length and self.length > 0 then
 		pos = math.min(pos, self.length)
@@ -113,7 +114,7 @@ function Player:set_position(seconds)
 		self:call("Seek", "x", { us - math.floor(self:now() * 1e6) })
 	end
 	-- Where it will be (the player says so with Seeked, if it does).
-	self.position, self.at = seconds, dock.now()
+	self.position, self.at = seconds, shell.now()
 	changed(self, false)
 end
 
@@ -176,7 +177,7 @@ end
 -- Player `p` changed (`news`: in a way that makes it the last to change).
 changed = function(p, news)
 	if news then
-		p.changed = dock.now()
+		p.changed = shell.now()
 	end
 	for _, w in pairs(watchers) do
 		update(w, p)
@@ -203,7 +204,7 @@ local function sync(p)
 		end
 		local pos = (tonumber(v) or 0) / 1e6
 		local off = math.abs(pos - p:now())
-		p.position, p.at = pos, dock.now()
+		p.position, p.at = pos, shell.now()
 		if off > DRIFT then
 			changed(p, false)
 		end
@@ -237,11 +238,11 @@ local function apply(p, props)
 			local len = tonumber(m["mpris:length"])
 			p.length = len and len / 1e6 or nil
 		elseif k == "Rate" then
-			p.position, p.at = p:now(), dock.now()
+			p.position, p.at = p:now(), shell.now()
 			p.rate = tonumber(v) or 1
 			resync = true
 		elseif k == "Position" then
-			p.position, p.at = (tonumber(v) or 0) / 1e6, dock.now()
+			p.position, p.at = (tonumber(v) or 0) / 1e6, shell.now()
 		elseif k == "Volume" then
 			p.volume = tonumber(v)
 		elseif k == "CanPlay" then
@@ -289,7 +290,7 @@ local function add(name)
 		changed = 0,
 		rate = 1,
 		position = 0,
-		at = dock.now(),
+		at = shell.now(),
 		ready = false,
 	}, Player)
 	players[name] = p
@@ -331,7 +332,7 @@ local function add(name)
 		member = "Seeked",
 		on_signal = function(args)
 			if alive() then
-				p.position, p.at = (tonumber(args[1]) or 0) / 1e6, dock.now()
+				p.position, p.at = (tonumber(args[1]) or 0) / 1e6, shell.now()
 				changed(p, false)
 			end
 		end,
@@ -401,7 +402,7 @@ function M.watch(opts, fn)
 	start()
 	local w = setmetatable({ opts = opts or {}, fn = fn }, Watcher)
 	watchers[w] = w
-	w.timer = dock.every(RESYNC, function()
+	w.timer = shell.every(RESYNC, function()
 		if w.chosen and w.chosen.playing then
 			sync(w.chosen)
 		end

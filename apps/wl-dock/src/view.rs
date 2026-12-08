@@ -168,10 +168,10 @@ use crate::stack;
 use crate::strip::{self, Key};
 use crate::stripview::{Place, StripInput, StripStyle, StripView};
 use crate::trash;
-use crate::treeview::TreeKey;
 use crate::widgets::{TileBase, WidgetIcon};
 use crate::widgetview::WidgetView;
 use crate::zoom;
+use wl_shell_ui::tree::TreeKey;
 
 type Qh = QueueHandle<Shell<WlDock>>;
 

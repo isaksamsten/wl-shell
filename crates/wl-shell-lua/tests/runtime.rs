@@ -79,6 +79,66 @@ fn label(rt: &Runtime, recv: &Receiver<Event>, id: &str) -> Result<Option<String
     })
 }
 
+/// The host functions are one table under `shell` and the host's own
+/// name, which `shell.host` gives; reassigning a global doesn't lose
+/// the app it backs (`set_app`).
+#[test]
+fn the_shell_namespace_is_the_hosts() {
+    let (rt, recv) = runtime();
+    rt.configure(vec![code(
+        "ns",
+        "return { label = function() \
+           return tostring(rawequal(shell, dock)) .. ',' .. shell.host .. ',' .. tostring(shell.ui == dock.ui) \
+         end }",
+    )]);
+    loaded(&recv, "ns");
+    assert_eq!(
+        label(&rt, &recv, "ns").unwrap().as_deref(),
+        Some("true,dock,true")
+    );
+
+    // Another host names its own global; `shell` is there too.
+    let (send, recv) = channel();
+    let send = Mutex::new(send);
+    let settings = Settings {
+        threads: 1,
+        namespace: &["shell", "wallpaper"],
+        host: "wallpaper",
+        ..Settings::default()
+    };
+    let rt = Runtime::new(settings, move |e| {
+        let _ = send.lock().unwrap().send(e);
+    })
+    .unwrap();
+    let mut spec = code(
+        "ns",
+        "local app = wallpaper.app; wallpaper = nil; return { label = function() \
+           return tostring(dock) .. ',' .. shell.host .. ',' .. tostring(app.name) \
+         end }",
+    );
+    spec.app = Some(AppInfo::new("foot"));
+    rt.configure(vec![spec]);
+    loaded(&recv, "ns");
+    assert_eq!(
+        label(&rt, &recv, "ns").unwrap().as_deref(),
+        Some("nil,wallpaper,foot")
+    );
+    rt.set_app(
+        "ns",
+        AppInfo {
+            name: Some("Foot".into()),
+            ..AppInfo::new("foot")
+        },
+    );
+    next(&recv, |e| {
+        matches!(e, Event::Redraw(i) if i == "ns").then_some(())
+    });
+    assert_eq!(
+        label(&rt, &recv, "ns").unwrap().as_deref(),
+        Some("nil,wallpaper,Foot")
+    );
+}
+
 #[test]
 fn popup_handlers_run_on_the_instance() {
     let (rt, recv) = runtime();

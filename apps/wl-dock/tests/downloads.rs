@@ -18,11 +18,11 @@ use wl_shell_lua::ui::{Drive, Kind, Node};
 use wl_shell_lua::{
     AppInfo, Axis, Event, InstanceSpec, Reply, RequestKind, Role, Runtime, Settings, Source, Tile,
 };
+use wl_shell_plugins::MODULES;
 use zbus::interface;
 use zbus::zvariant::Value;
 
 const DOWNLOADS: &str = include_str!("../plugins/downloads.lua");
-const MODULES: &[(&str, &str)] = &[("anim", include_str!("../plugins/anim.lua"))];
 const WAIT: Duration = Duration::from_secs(10);
 
 fn texts(tree: &Node) -> Vec<String> {

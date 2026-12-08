@@ -1,6 +1,6 @@
 //! A widget's popup on screen: an xdg_popup of the dock surface, a speech
 //! bubble like the menu's (menuview.rs) pointing at the widget's icon,
-//! with the plugin's tree painted inside (treeview.rs).
+//! with the plugin's tree painted inside (`wl_shell_ui::tree::TreeView`).
 //!
 //! Opening takes a few steps, none blocking: the tree is painted first
 //! (its size is the bubble's body), then the popup is created next to the
@@ -53,9 +53,10 @@ use crate::app::WlDock;
 use crate::config::Position;
 use crate::menu::{self, Metrics, Place};
 use crate::menuview::MenuStyle;
-use crate::treeview::{self, TreeKey, TreeStyle, TreeView};
+use wl_shell_ui::tree::{self as treeview, TreeKey, TreeStyle};
 
 type Qh = QueueHandle<Shell<WlDock>>;
+type TreeView = treeview::TreeView<WlDock>;
 
 /// Opening: the scale and fade, ms.
 const OPEN_RESPONSE: f64 = 120.0;

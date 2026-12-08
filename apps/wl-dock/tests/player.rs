@@ -17,12 +17,12 @@ use wl_shell_lua::{
     AppInfo, Axis, Event, InstanceSpec, Reply, RequestKind, Role, Runtime, Settings, Source, Span,
     Tile,
 };
+use wl_shell_plugins::MODULES;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 const PLAYER: &str = include_str!("../plugins/player.lua");
-const MODULES: &[(&str, &str)] = &[("mpris", include_str!("../plugins/mpris.lua"))];
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const WAIT: Duration = Duration::from_secs(10);
 

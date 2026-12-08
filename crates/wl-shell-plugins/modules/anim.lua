@@ -1,4 +1,4 @@
--- Drawing animated canvases: a bundled module (`require 'anim'`).
+-- Drawing animated canvases: a module every host bundles (`require 'anim'`).
 --
 --   local anim = require 'anim'
 --   ui.canvas({ key = "busy", frames = 24, loop = 1.2, draw = anim.spinner({}) })
@@ -6,8 +6,8 @@
 --   ui.canvas({ key = "rec", frames = 16, loop = 0.8, mirror = true, draw = anim.pulse({}) })
 --   ui.canvas({ key = "wait", frames = 24, loop = 1.6, mirror = true, draw = anim.bar({}) })
 --
--- Each returns a `draw(c, t)` for a canvas with `frames` (PLUGINS.md,
--- Animation): the dock samples it at `frames` values of `t` and plays them,
+-- Each returns a `draw(c, t)` for a canvas with `frames` (wl-dock's
+-- PLUGINS.md, Animation): the host samples it at `frames` values of `t` and plays them,
 -- so it costs nothing after that. A still canvas (no `frames`) calls it with
 -- `t` nil, drawn as 0. The draw functions can be called from a plugin's own,
 -- to draw more around them.
@@ -39,7 +39,7 @@ end
 
 -- The round shapes' options, with their defaults.
 local function round(o)
-	local theme = dock.theme
+	local theme = shell.theme
 	local track = o.track
 	if track == nil then
 		track = theme.track
@@ -124,7 +124,7 @@ end
 
 function M.bar(o)
 	o = o or {}
-	local theme = dock.theme
+	local theme = shell.theme
 	local x, y, w, h = o.x or 10, o.y or 45, o.w or 80, o.h or 10
 	local color = o.color or theme.accent
 	local track = o.track

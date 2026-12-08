@@ -1,7 +1,6 @@
 //! A plugin's tree on screen: painting it, its live layers and animated
-//! canvases, and its interaction state. The widget popup (widgetview.rs),
-//! banners (bannerview.rs) and areas (areaview.rs) all show their trees
-//! with one.
+//! canvases, and its interaction state. wl-dock's widget popups, banners
+//! and areas show their trees with one.
 //!
 //! The tree is painted by the worker `apart`: without its live and
 //! animated nodes, which are shown on subsurfaces of their own at their
@@ -23,7 +22,9 @@
 //!
 //! The subsurfaces go on a parent the owner gives (`attach`), and are
 //! placed where it says (`present`); the owner commits the parent, then
-//! lets the replaced buffers go (`flush`).
+//! lets the replaced buffers go (`flush`). While something moves, the
+//! view asks for the parent's frame callbacks; the owner routes them
+//! back (`frame_done`) from its `Program::frame`.
 //!
 //! Disarmed (`set_armed(false)`, a prompt's buttons right after it
 //! opens), its buttons are painted disabled and take no clicks.
@@ -31,7 +32,7 @@
 //! Inputs are edited here, never waiting for the plugin: a click puts
 //! the caret in one (a double click selects a word, a drag selects),
 //! and once the surface has the keyboard (`set_keyboard`) keys edit it
-//! (`key`; `wl_shell_ui::field`), the caret blinks, and an `autofocus`
+//! (`key`; `crate::field`), the caret blinks, and an `autofocus`
 //! input takes the caret if none has it. The focused input is a live
 //! layer, so typing and blinking repaint only it. A new tree's `value`
 //! replaces what was typed only when it differs from the value given
@@ -53,20 +54,19 @@ use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEventKind};
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 
-use wl_shell_core::Shell;
 use wl_shell_core::globals::Globals;
+use wl_shell_core::{Program, Shell};
 use wl_shell_log::warn;
-use wl_shell_lua::channel::{PopupEvent, Swipe};
-use wl_shell_render::ui::{self, Kind};
+use wl_shell_render::ui::{self, Kind, PopupEvent, Swipe};
 use wl_shell_render::worker::Assets;
-use wl_shell_ui::cache;
-use wl_shell_ui::field::{Field, FieldKey};
-use wl_shell_ui::{Rect, Spring, Sub};
 
-use crate::anim::{self, Pacer, Sheets};
-use crate::app::WlDock;
+use crate::cache;
+use crate::field::{Field, FieldKey};
+use crate::{Rect, Spring, Sub};
 
-type Qh = QueueHandle<Shell<WlDock>>;
+pub mod anim;
+
+use anim::{Pacer, Sheets};
 
 /// A dragged slider's `on_change` at most this often.
 const CHANGE_EVERY: Duration = Duration::from_millis(33);
@@ -217,7 +217,7 @@ pub struct TreeStyle {
     pub initially_armed: bool,
 }
 
-pub struct TreeView {
+pub struct TreeView<P: Program> {
     layers: Option<Layers>,
     content: Option<Painted>,
     /// The tree's paint in flight, and whether another is due after it.
@@ -228,7 +228,7 @@ pub struct TreeView {
     no_input: Region,
     g: Rc<Globals>,
     assets: Rc<Assets>,
-    qh: Qh,
+    qh: QueueHandle<Shell<P>>,
 
     style: TreeStyle,
     scale: i32,
@@ -279,13 +279,13 @@ pub struct TreeView {
     outbox: Vec<(String, PopupEvent)>,
 }
 
-impl TreeView {
+impl<P: Program> TreeView<P> {
     /// A view of `tree`, painted at once; it shows once it is attached
     /// and presented.
     pub fn new(
         g: Rc<Globals>,
         assets: Rc<Assets>,
-        qh: &Qh,
+        qh: &QueueHandle<Shell<P>>,
         tree: Arc<ui::Node>,
         style: TreeStyle,
         scale: i32,
@@ -299,7 +299,7 @@ impl TreeView {
     fn unpainted(
         g: Rc<Globals>,
         assets: Rc<Assets>,
-        qh: &Qh,
+        qh: &QueueHandle<Shell<P>>,
         tree: Arc<ui::Node>,
         style: TreeStyle,
         scale: i32,
@@ -444,7 +444,7 @@ impl TreeView {
 
     /// Take over `other`'s inputs, caret, scroll offsets and hover (a
     /// popup opened again in its place).
-    pub fn adopt(&mut self, other: &TreeView) {
+    pub fn adopt(&mut self, other: &TreeView<P>) {
         let before = self.state.clone();
         self.typed = other.typed.clone();
         self.fields = other.fields.clone();
@@ -969,7 +969,10 @@ impl TreeView {
                 self.sheets.asked(i, tag);
             }
         }
-        (self.player).sync(parts.iter().map(|p| &p.node).chain(self.sheets.nodes()), now);
+        (self.player).sync(
+            parts.iter().map(|p| &p.node).chain(self.sheets.nodes()),
+            now,
+        );
         // Layers go on top, in tree order.
         while layers.lives.len() > parts.len() {
             if let Some(mut l) = layers.lives.pop() {
@@ -1646,7 +1649,7 @@ impl TreeView {
     }
 }
 
-impl Drop for TreeView {
+impl<P: Program> Drop for TreeView<P> {
     fn drop(&mut self) {
         // The subsurfaces go first.
         self.detach();
@@ -1677,7 +1680,12 @@ fn snap_step(snaps: &[f32], at: f32, max: f32, steps: i32) -> f32 {
     for _ in 0..steps.unsigned_abs() {
         at = match steps > 0 {
             true => stops.iter().copied().find(|&s| s > at + 0.5).unwrap_or(max),
-            false => stops.iter().rev().copied().find(|&s| s < at - 0.5).unwrap_or(0.0),
+            false => stops
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < at - 0.5)
+                .unwrap_or(0.0),
         };
     }
     at

@@ -7,10 +7,11 @@
 //! capabilities, takes messages or owns bus names). A standalone widget
 //! of a plugin with a `[plugin.<name>]` table is shared: if the plugin
 //! takes messages or owns bus names, it uses that table's state rather
-//! than one of its own, so the plugin runs once. A plugin name is looked up as
-//! `plugins/<name>.lua` next to the config file, then among the bundled
-//! plugins (`BUNDLED`); `[plugin.<name>] path` overrides that. A
-//! placement's options are its plugin table's, with its own over them.
+//! than one of its own, so the plugin runs once. Plugins are looked up
+//! and their options merged as in every host (wl-shell-plugins):
+//! `[plugin.<name>] path`, then `plugins/<name>.lua` next to the config
+//! file, then the bundled plugins (`BUNDLED`); a placement's options are
+//! its plugin table's, with its own over them.
 //!
 //! `Widgets` is the dock's side of the runtime: what each instance
 //! provides (the registry), its open requests, and what the widgets show
@@ -32,8 +33,9 @@
 //! An app's widget knows the app by its names (`dock.app`): its ID and
 //! configured name from the start, and the desktop entry it matched (and
 //! that entry's `StartupWMClass` and name) once the worker has looked it
-//! up (`set_app`). Plugins `require` the bundled modules (`MODULES`) when
-//! their own folder has no such file.
+//! up (`set_app`). Plugins `require` the modules every host bundles
+//! (`wl_shell_plugins::MODULES`) when their own folder has no such file;
+//! the plugins in `BUNDLED` are the dock's alone.
 //!
 //! The launcher's Tab levels take the launcher actions of the
 //! `[plugin.<name>]` instances (`launcher_actions`; actions.rs filters
@@ -87,6 +89,7 @@ use wl_shell_lua::{
     PopupOn, Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl,
     Span, Spans, Ticket, Tile, Topic, View,
 };
+use wl_shell_plugins::{MODULES, Plugins, json};
 use wl_shell_render::icons::AppEntry;
 
 use crate::actions::{self, PluginAction, PluginRun};
@@ -113,12 +116,6 @@ pub const BUNDLED: &[(&str, &str)] = &[
         include_str!("../plugins/notifications.lua"),
     ),
     ("urgency", include_str!("../plugins/urgency.lua")),
-];
-
-/// Modules built into the dock that plugins `require`, by name.
-pub const MODULES: &[(&str, &str)] = &[
-    ("anim", include_str!("../plugins/anim.lua")),
-    ("mpris", include_str!("../plugins/mpris.lua")),
 ];
 
 /// How long a label may take.
@@ -185,59 +182,26 @@ fn plugin_instance(name: &str) -> String {
     format!("plugin:{name}")
 }
 
-/// Where plugins live: `plugins` next to the config file.
-pub fn plugin_dir(config_path: Option<&Path>) -> Option<PathBuf> {
-    Some(config_path?.parent()?.join("plugins"))
-}
+pub use wl_shell_plugins::plugin_dir;
 
-/// The file plugin `name` is looked for in first: `[plugin.<name>]
-/// path` (`~/` expands; relative to the config's folder), else
-/// `<dir>/<name>.lua`.
-fn user_path(config: &Config, dir: Option<&Path>, name: &str) -> Option<PathBuf> {
-    let explicit = config.plugin.get(name).and_then(|p| p.path.as_deref());
-    match explicit {
-        Some(path) => {
-            let base = dir.and_then(Path::parent);
-            let home = std::env::var_os("HOME");
-            Some(wl_shell_config::file::resolve(
-                Path::new(path.trim()),
-                base,
-                home.as_deref(),
-            ))
-        }
-        None => Some(dir?.join(format!("{name}.lua"))),
+/// Where the config's plugins come from, with plugins in `dir`.
+fn plugins<'a>(config: &'a Config, dir: Option<&'a Path>) -> Plugins<'a> {
+    Plugins {
+        tables: &config.plugin,
+        dir,
+        bundled: BUNDLED,
     }
 }
 
-/// Where plugin `name`'s code comes from: its file if there is one (or
-/// `path` names it), else the bundled plugin, else the file it would be
-/// (which fails to load until it exists).
+/// Where plugin `name`'s code comes from (`Plugins::source`).
 pub fn source(config: &Config, dir: Option<&Path>, name: &str) -> Option<Source> {
-    let user = user_path(config, dir, name);
-    let explicit = (config.plugin.get(name)).is_some_and(|p| p.path.is_some());
-    if let Some(path) = &user
-        && (explicit || path.exists())
-    {
-        return Some(Source::File(path.clone()));
-    }
-    match BUNDLED.iter().find(|(n, _)| *n == name) {
-        Some((n, code)) => Some(Source::Code {
-            name: n.to_string(),
-            code: Arc::from(*code),
-        }),
-        None => user.map(Source::File),
-    }
+    plugins(config, dir).source(name)
 }
 
 /// The files to watch: each plugin's own file, whether or not it exists
 /// yet (one appearing replaces the bundled plugin).
 pub fn watched(config: &Config, dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = names(config)
-        .filter_map(|name| user_path(config, dir, name))
-        .collect();
-    paths.sort();
-    paths.dedup();
-    paths
+    plugins(config, dir).watched(names(config))
 }
 
 /// The plugins the config names.
@@ -247,7 +211,6 @@ fn names(config: &Config) -> impl Iterator<Item = &str> {
     (config.plugin.keys().map(String::as_str))
         .chain(placed)
         .chain(standalone)
-        .filter(|n| plugin_name_ok(n))
 }
 
 /// Whether the standalone widget `name` is shown when it is pinned: it
@@ -258,16 +221,7 @@ pub fn standalone(config: &Config, name: &str) -> bool {
 
 /// `[plugin.<name>]`'s options for plugin `plugin`, with `own` over them.
 fn merged(config: &Config, plugin: &str, own: &toml::Table) -> serde_json::Value {
-    let mut options = (config.plugin.get(plugin))
-        .map(|p| p.options.clone())
-        .unwrap_or_default();
-    options.extend(own.clone());
-    json(&options)
-}
-
-/// `t` as JSON, for `setup(opts)`.
-fn json(t: &toml::Table) -> serde_json::Value {
-    serde_json::to_value(t).unwrap_or_else(|_| serde_json::Value::Object(Default::default()))
+    plugins(config, None).options(plugin, own)
 }
 
 /// The names app `app_id` goes by: its ID, its configured name, and

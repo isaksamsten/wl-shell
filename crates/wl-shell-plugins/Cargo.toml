@@ -1,0 +1,16 @@
+[package]
+name = "wl-shell-plugins"
+description = "Finding wl-shell-lua plugins and their options from a host's config: [plugin.<name>] tables, plugins/ folders, bundled plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wl-shell-config.workspace = true
+wl-shell-lua.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+

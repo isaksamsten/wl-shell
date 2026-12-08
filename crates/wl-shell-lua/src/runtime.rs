@@ -135,8 +135,13 @@ pub enum Event {
 pub struct Settings {
     /// Worker threads.
     pub threads: usize,
-    /// The global table of host functions (`dock`).
-    pub namespace: &'static str,
+    /// The globals the table of host functions goes by, all the same
+    /// table: a neutral `shell` for plugins meant for every host, and
+    /// the host's own name (`dock`).
+    pub namespace: &'static [&'static str],
+    /// Which host this is, for plugins (`shell.host`): `dock` or
+    /// `wallpaper`.
+    pub host: &'static str,
     /// Bytes of memory per state.
     pub memory: usize,
     /// Modules `require` finds after the plugin's own folder: (name,
@@ -149,7 +154,8 @@ impl Default for Settings {
         let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
         Settings {
             threads: cpus.clamp(2, 4),
-            namespace: "dock",
+            namespace: &["shell", "dock"],
+            host: "dock",
             memory: 64 << 20,
             modules: &[],
         }
@@ -599,7 +605,7 @@ impl Slot {
             }
             Job::App(app) => {
                 if let Some(state) = &life.state {
-                    let outcome = state.set_app(&app, shared.settings.namespace);
+                    let outcome = state.set_app(&app);
                     let _ = self.settle(life, shared, outcome);
                 }
             }

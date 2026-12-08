@@ -1298,6 +1298,10 @@ error in `items()`, or in the `emit` call.
 
 ### The `dock` API
 
+The same table is also the global `shell`, the name to use in a plugin
+meant for other wl-shell hosts too, and `shell.host` says which host
+runs it: `'dock'` here.
+
 | Function                           | Does                                                                                                                                                                |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dock.redraw()`                    | Ask the hooks again (once the current call returns)                                                                                                                 |
@@ -1369,8 +1373,10 @@ reloads or stops, or when you call `:cancel()`.
 
 `require('name')` loads `name.lua` from the plugin's folder, where dots in
 the name are subfolders (`require('lib.util')` loads `lib/util.lua`). If
-there is no such file, it loads the bundled module of that name, currently
-only [`mpris`](#the-mpris-module).
+there is no such file, it loads the bundled module of that name:
+[`mpris`](#the-mpris-module) or `anim` (spinners, rings, pulses and bars
+for animated canvases). The modules are the same in every wl-shell
+program that runs plugins; the bundled plugins are each program's own.
 
 #### Time zones
 

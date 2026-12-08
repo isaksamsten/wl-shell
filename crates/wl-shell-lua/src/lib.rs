@@ -20,7 +20,9 @@
 //!   `time`. No `io`, `debug` or `package`; `require` loads modules from
 //!   the plugin's own folder, then the host's bundled ones
 //!   ([`Settings::modules`]). `print` goes to the host's log.
-//! - Host functions, in the namespace the host names (`dock`):
+//! - Host functions, in one table under each of the globals the host
+//!   names ([`Settings::namespace`]: `shell` and the host's own, `dock`),
+//!   with `host` saying which host it is ([`Settings::host`]):
 //!   `redraw()`, `invalidate()`, `timer(ms, fn)`, `every(ms, fn)`,
 //!   `spawn(argv, {on_line, on_exit})`, `run(argv)`, `json.decode`,
 //!   `json.encode`, `read(path)`, `write(path, text)`, `clipboard(text)`,

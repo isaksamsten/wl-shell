@@ -32,6 +32,8 @@ use wl_shell_config::output::{self, Ident, Mode, Overlay, Tables, overlay_option
 use wl_shell_config::{ConfigFile, Scheme, de};
 use wl_shell_render::{files, shadow, text, ui};
 
+pub use wl_shell_plugins::{PluginConfig, name_ok as plugin_name_ok};
+
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
@@ -666,18 +668,6 @@ pub struct WidgetConfig {
     pub options: toml::Table,
 }
 
-/// A `[plugin.<name>]` table.
-#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(default)]
-pub struct PluginConfig {
-    /// The plugin's file; default: `plugins/<name>.lua` next to the
-    /// config, else a bundled plugin of that name.
-    pub path: Option<String>,
-    /// The rest: options for `setup(opts)`.
-    #[serde(flatten)]
-    pub options: toml::Table,
-}
-
 /// A `[widget.<name>]` table: a standalone widget. `plugin` (default:
 /// the table's name), `name` (its label and menu title; default: the
 /// table's name) and `popup-delay`; the rest are the plugin's options for
@@ -738,7 +728,7 @@ pub struct WidgetsConfig {
     #[serde(deserialize_with = "de::duration")]
     pub popup_delay: u32,
     /// Lua instructions per hook call.
-    #[serde(deserialize_with = "budget")]
+    #[serde(deserialize_with = "wl_shell_plugins::budget")]
     pub budget: u32,
     /// Off: animated canvases show their still frame, values jump, and
     /// indeterminate progress bars stand still.
@@ -750,7 +740,7 @@ impl Default for WidgetsConfig {
         Self {
             enabled: true,
             popup_delay: 300,
-            budget: 1_000_000,
+            budget: wl_shell_plugins::DEFAULT_BUDGET,
             animations: true,
         }
     }
@@ -929,11 +919,6 @@ fn arm<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     }
 }
 
-/// Whether `name` can name a plugin (and its file).
-pub fn plugin_name_ok(name: &str) -> bool {
-    !name.is_empty() && (name.chars()).all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 fn some_widget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WidgetConfig>, D::Error> {
     use serde::de::Error;
     let (plugin, options) = match toml::Value::deserialize(d)? {
@@ -959,11 +944,6 @@ fn some_widget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WidgetConfig>, 
 
 fn some_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     de::duration(d).map(Some)
-}
-
-/// Instructions per hook call, 10 thousand to 1 billion.
-fn budget<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    de::bounded(d, 10_000, 1_000_000_000)
 }
 
 /// A `[folder."<path>"]` table.

@@ -229,11 +229,11 @@ use crate::search::Search;
 use crate::sources::SourceKey;
 use crate::strip::{self, Key};
 use crate::trash;
-use crate::treeview::{self, TreeKey};
 use crate::view::{DockView, MenuEvent, Offer, Style};
 use crate::websuggest;
 use crate::widgets::{self, Asker, DockTile, Effect, ItemRun, Widgets};
 use crate::windowsearch;
+use wl_shell_ui::tree::{self as treeview, TreeKey};
 
 /// How long the launcher (or the activate surface) waits for the
 /// compositor to say which output it is on before it takes the first

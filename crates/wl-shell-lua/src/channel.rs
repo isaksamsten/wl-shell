@@ -233,50 +233,7 @@ impl MessageReply {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum PopupEvent {
-    Click,
-    Toggle(bool),
-    Change(f64),
-    Commit(f64),
-    Link(std::sync::Arc<str>),
-    Swipe(Swipe),
-    /// The wheel over a node with `on_scroll`, one per notch.
-    Scroll(Swipe),
-    /// An input's text changed (its `on_change`).
-    Text(std::sync::Arc<str>),
-    /// Enter on an input (its `on_submit`), with its text.
-    Submit(std::sync::Arc<str>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Swipe {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl Swipe {
-    pub fn from_delta(dx: f32, dy: f32) -> Self {
-        if dx.abs() >= dy.abs() {
-            if dx < 0.0 { Self::Left } else { Self::Right }
-        } else if dy < 0.0 {
-            Self::Up
-        } else {
-            Self::Down
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Up => "up",
-            Self::Down => "down",
-        }
-    }
-}
+pub use wl_shell_render::ui::{PopupEvent, Swipe};
 
 impl RequestKind {
     pub fn topic(&self) -> Topic {

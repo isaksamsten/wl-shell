@@ -58,10 +58,11 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 use crate::app::WlDock;
 use crate::areas::AreaId;
 use crate::config::Position;
-use crate::treeview::{TreeKey, TreeStyle, TreeView};
 use crate::view::{DockPlace, Handover};
+use wl_shell_ui::tree::{self as treeview, TreeKey, TreeStyle};
 
 type Qh = QueueHandle<Shell<WlDock>>;
+type TreeView = treeview::TreeView<WlDock>;
 
 /// Around the tree.
 const PAD: f64 = 14.0;
@@ -222,7 +223,7 @@ impl AreaView {
             cache,
             id,
             kind,
-            serial: crate::treeview::next_tag(),
+            serial: treeview::next_tag(),
             open: Spring::new(0.0, style.response),
             style,
             output: None,

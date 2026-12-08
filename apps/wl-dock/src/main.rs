@@ -38,7 +38,6 @@ mod stack;
 mod strip;
 mod stripview;
 mod trash;
-mod treeview;
 mod view;
 mod websuggest;
 mod widgets;

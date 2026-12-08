@@ -12,6 +12,7 @@
 
 pub mod anim;
 pub mod canvas;
+pub mod event;
 pub mod images;
 pub mod layout;
 mod markup;
@@ -21,6 +22,7 @@ pub mod tree;
 
 pub use anim::{Player, Sheet, render_sheet};
 pub use canvas::{Cap, Cmd, ImageSource, Ink, Seg};
+pub use event::{PopupEvent, Swipe};
 pub use layout::{Bounds, Laid, Rect};
 pub use paint::{
     Caret, FieldInfo, Hit, LivePart, NoResources, Rendered, Request, Resources, State, render,

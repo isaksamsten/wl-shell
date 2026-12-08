@@ -1,5 +1,5 @@
 //! Scene building blocks shared by wl-shell programs that draw in software
-//! onto subsurfaces (wl-switcher, wl-dock):
+//! onto subsurfaces (wl-switcher, wl-dock, wl-wallpaper):
 //!
 //! - [`anim`]: springs, for everything that moves.
 //! - [`geom`]: rects in logical pixels, and their rounding for the protocol.
@@ -10,6 +10,8 @@
 //! - [`card`]: window preview cards: a capture's frames, and the card's
 //!   subsurfaces with its shadow.
 //! - [`field`]: a one-line text field's text, caret, selection and keys.
+//! - [`tree`]: a plugin's UI tree on screen (`TreeView`): its painting,
+//!   live layers, frame sheets ([`tree::anim`]) and interaction.
 
 pub mod anim;
 pub mod cache;
@@ -18,6 +20,7 @@ pub mod field;
 pub mod geom;
 pub mod shapes;
 pub mod sub;
+pub mod tree;
 
 pub use anim::{Spring, lerp};
 pub use cache::Cache;
