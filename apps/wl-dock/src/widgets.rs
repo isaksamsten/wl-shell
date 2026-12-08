@@ -861,14 +861,19 @@ impl Widgets {
         }
     }
 
-    /// The popup of the item `key` opens (None: the open one closes).
-    pub fn select_popup(&mut self, key: Option<&str>) {
+    /// The popup of the item `key` opens on the dock on `output` (its
+    /// connector name; None: the open one closes).
+    pub fn select_popup(&mut self, key: Option<&str>, output: Option<String>) {
         if let Some(old) = self.open.take() {
-            self.notify(&old, RequestKind::Visibility(false));
+            let kind = RequestKind::Visibility {
+                open: false,
+                output: None,
+            };
+            self.notify(&old, kind);
         }
         self.open = key.map(str::to_owned);
         if let Some(key) = key {
-            self.notify(key, RequestKind::Visibility(true));
+            self.notify(key, RequestKind::Visibility { open: true, output });
             self.ask_popup(&key_instance(key));
         }
     }
@@ -2379,7 +2384,7 @@ mod tests {
             Kind::Canvas { anim: Some(a), .. }
                 if a.frames.len() == 24 && matches!(a.drive, Drive::Loop { .. })
         ));
-        w.select_popup(Some("demo"));
+        w.select_popup(Some("demo"), None);
         let popup = |w: &mut Widgets| loop {
             let e = recv.recv_timeout(end - Instant::now()).unwrap();
             if let Event::Answer(a) = &e {
@@ -3128,7 +3133,7 @@ mod tests {
         assert!(w.supports_popup(&key) && !w.takes_clicks(&key));
         // Its popup comes with a tree; the app's with none.
         for (item, some) in [(key.as_str(), true), ("foot", false)] {
-            w.select_popup(Some(item));
+            w.select_popup(Some(item), None);
             let tree = loop {
                 let e = recv.recv_timeout(end - Instant::now()).expect("no popup");
                 if let Some((k, tree)) = w.event(e).popup {

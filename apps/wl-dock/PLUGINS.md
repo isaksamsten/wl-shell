@@ -1128,7 +1128,7 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | `label()`                    | On load and after `dock.redraw()`                               | A string (trimmed, at most 200 characters), or `nil` for the item's own    |
 | `icon(tile)`                 | On load, after `dock.redraw()`, on tile changes                 | A [UI tree](#ui-trees), or `nil` for the item's own                        |
 | `popup()`                    | When the popup opens and after `dock.redraw()` while it is open | A UI tree, or `nil` for no popup                                           |
-| `on_open()`                  | When the popup opens                                            |                                                                            |
+| `on_open(output)`            | When the popup opens                                            | `output`: the connector of the dock it opens on (`'DP-1'`), as in `tile.output` |
 | `on_close()`                 | When the popup closes                                           |                                                                            |
 | `on_click(btn)`              | A standalone widget's item is clicked (left: see `popup_on`)    | `btn`: `'left'` or `'middle'`                                              |
 | `on_scroll(dir, output)`     | The wheel over a standalone widget's item, once per notch       | `dir`: `'up'`, `'down'`, `'left'` or `'right'`; `output`: the dock's connector (`'DP-1'`) |

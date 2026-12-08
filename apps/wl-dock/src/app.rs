@@ -4716,8 +4716,7 @@ impl WlDock {
         };
         add(&mut tx, sx);
         add(&mut ty, sy);
-        let connector = (self.docks.iter().find(|d| d.output == *output))
-            .map(|d| d.connector.clone().unwrap_or_else(|| d.name.clone()));
+        let connector = self.connector(output);
         let fire = |total: &mut f64, ahead: &'static str, back: &'static str| {
             let mut dirs = Vec::new();
             while total.abs() >= 1.0 - 1e-6 {
@@ -4815,7 +4814,8 @@ impl WlDock {
         } else if !was_open && self.widgets.supports_popup(key) {
             // With an input, it grabs with this click.
             self.widget_click = Some((key.clone(), serial));
-            self.widgets.select_popup(Some(key));
+            let connector = self.connector(output);
+            self.widgets.select_popup(Some(key), connector);
         }
         self.sync_label_hold();
     }
@@ -4841,7 +4841,7 @@ impl WlDock {
         self.widget_epoch = self.widget_epoch.wrapping_add(1);
         self.widget_target = None;
         self.widget_click = None;
-        self.widgets.select_popup(None);
+        self.widgets.select_popup(None, None);
         for d in &mut self.docks {
             d.close_widget(core);
         }
@@ -4932,7 +4932,8 @@ impl WlDock {
                     && s.dock_mut(&output)
                         .is_some_and(|d| !d.menu_open() && !d.strip_open() && !d.dragging())
                 {
-                    s.widgets.select_popup(Some(&app));
+                    let connector = s.connector(&output);
+                    s.widgets.select_popup(Some(&app), connector);
                 }
             },
         );
@@ -4943,6 +4944,13 @@ impl WlDock {
         self.hide_widget(core);
         self.close_strips(core);
         self.close_menus(core);
+    }
+
+    /// The connector name of the dock on `output` (`DP-1`), else its name,
+    /// as plugins know it (`tile.output`).
+    fn connector(&self, output: &WlOutput) -> Option<String> {
+        (self.docks.iter().find(|d| d.output == *output))
+            .map(|d| d.connector.clone().unwrap_or_else(|| d.name.clone()))
     }
 
     // -- dragging --------------------------------------------------------------

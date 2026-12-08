@@ -2,9 +2,10 @@
 -- each with its windows where they are and their apps' icons. Switching
 -- turns the wheel, and a scrolling layout's strip slides along in its
 -- screen, with a bar under it showing where the view is on the strip.
--- The popup lists every workspace with a map of its whole strip; a click
--- switches to one, a click on an app focuses its window, and the wheel
--- sideways over a card pans its map along the strip.
+-- The popup lists the workspaces of the dock's output, each with a map
+-- of its whole strip; a click switches to one, a click on an app focuses
+-- its window, and the wheel sideways over a card pans its map along the
+-- strip.
 --
 --   [widget.workspaces]
 --   name = "Workspaces"
@@ -72,6 +73,7 @@ local M = {} -- output -> its workspaces in order: { ws =, windows = }
 local scenes = {} -- output -> { cur =, prev =, at =, gen =, sig = }
 local label_text
 local popup_open = false
+local popup_output -- the output of the dock the popup opened on
 local flush_timer
 
 local function warn(key, text)
@@ -1204,8 +1206,16 @@ end
 
 -- -- the popup ------------------------------------------------------------------
 
-local MAP_W, MAP_H = 296, 100
-local PEEK = 24 -- px of the strip shown on each side of the view
+-- Each card's view is VIEW_W wide (less on a tall monitor, to stay within
+-- MAX_H), with PEEK of the strip beside it on either side. The peek takes
+-- the place of the card's side padding: the view lines up with the card's
+-- title, and the strip runs out to the card's edges.
+local VIEW_W, MAX_H = 200, 150
+local PEEK = 14 -- px of the strip shown on each side of the view
+local MAP_W = VIEW_W + 2 * PEEK
+local BORDER = 2 -- the card's outline
+local PAD = 8 -- around the list
+local POPUP_W = MAP_W + 2 * BORDER + 2 * PAD
 
 -- How far the map of each workspace is panned along its strip, in the
 -- monitor's pixels (by ID; the wheel sideways over a card), and how far
@@ -1246,25 +1256,27 @@ local function strip_map(e, o)
 		return ka < kb
 	end)
 	-- Scaled to the view, not the strip: a lone window fills the map, and
-	-- every card's view lines up with the others'.
-	local f = math.min(MAP_H / view.h, (MAP_W - 2 * PEEK) / view.w)
-	local W, H = view.w * f + 2 * PEEK, view.h * f
+	-- every card's view lines up with the others' and with its title. The
+	-- map is always MAP_W wide; a tall monitor's narrower view is centred.
+	local f = math.min(MAX_H / view.h, VIEW_W / view.w)
+	local W, H = MAP_W, view.h * f
+	local side = (MAP_W - view.w * f) / 2 -- the view's left edge on the map
 	-- Panned this far along the strip, within it.
 	local lo, hi = math.min(0, l), math.max(0, r - view.w)
 	pan_range[e.ws.id] = { lo, hi, view.w / 2 }
 	local pan = clamp(pans[e.ws.id] or 0, lo, hi)
 	pans[e.ws.id] = pan ~= 0 and pan or nil
-	-- The part of the strip shown: the panned view and up to PEEK beside it.
-	local x_lo = PEEK + math.max((l - pan) * f, -PEEK)
-	local x_hi = PEEK + math.min((r - pan) * f, view.w * f + PEEK)
+	-- The part of the strip shown: the panned view and what is beside it.
+	local x_lo = side + math.max((l - pan) * f, -side)
+	local x_hi = side + math.min((r - pan) * f, view.w * f + side)
 	local wider = r - l > view.w + 2
 	-- The view on the map, as much of it as is shown.
-	local v_lo = clamp(PEEK - pan * f, x_lo, x_hi)
-	local v_hi = clamp(PEEK + (view.w - pan) * f, x_lo, x_hi)
+	local v_lo = clamp(side - pan * f, x_lo, x_hi)
+	local v_hi = clamp(side + (view.w - pan) * f, x_lo, x_hi)
 	-- Each tile's rect on the map, cut off at the ends of what is shown.
 	for _, p in ipairs(placed) do
-		local x0 = clamp(PEEK + (p.x - pan) * f + 1, x_lo, x_hi)
-		local x1 = clamp(PEEK + (p.x + p.w - pan) * f - 1, x_lo, x_hi)
+		local x0 = clamp(side + (p.x - pan) * f + 1, x_lo, x_hi)
+		local x1 = clamp(side + (p.x + p.w - pan) * f - 1, x_lo, x_hi)
 		local y0 = clamp(clamp(p.y, 0, view.h) * f + 1, 0, H)
 		local y1 = clamp(y0 + math.min(p.h, view.h) * f - 2, 0, H)
 		p.rect = { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
@@ -1348,39 +1360,42 @@ local function strip_map(e, o)
 	return ui.stack(layers)
 end
 
-local function card(e, o, out_name)
+local function card(e, o)
 	local ws = e.ws
 	local map = strip_map(e, o)
 	local count = #e.windows
 	local head = {
 		align = "center",
 		gap = 6,
+		-- Inset as far as the view, so the title lines up with it.
+		padding = { 0, PEEK },
 		ui.text({ ws_title(ws), weight = "bold", max_lines = 1 }),
 		ws.urgent and ui.box({ width = 8, height = 8, radius = 4, background = URGENT }) or nil,
 		ui.spacer({}),
 	}
 	local what = count == 0 and "Empty" or (count == 1 and "1 window" or count .. " windows")
-	-- The output's name goes in the head of its first card, not above it:
-	-- every card is as tall as the next, so the scroll area, which snaps to
-	-- them, shows whole ones wherever it stops.
-	head[#head + 1] = ui.text({ out_name and (out_name .. " · " .. what) or what, style = "caption", max_lines = 1 })
-	-- The map's row is as tall as the tallest map (a monitor's shape changes it).
+	-- Every card is as tall as the next, so the scroll area, which snaps
+	-- to them, shows whole ones wherever it stops.
+	head[#head + 1] = ui.text({ what, style = "caption", max_lines = 1 })
+	-- Every card on an output is as tall as the next: the map's height
+	-- follows only the monitor's shape.
 	local body = {
 		gap = 6,
 		width = MAP_W,
 		ui.row(head),
-		ui.row({ justify = "center", align = "center", height = MAP_H, map }),
+		map,
 	}
 	-- A box with a click rather than a button: a button lights up under the
 	-- pointer, and would flicker as the pointer crosses the window tiles.
 	return ui.box({
 		key = "ws:" .. ws.id,
-		padding = { 6, 12 },
+		-- No side padding: the map's peek at the strip runs out to the edges.
+		padding = { top = 8, bottom = 12, left = 0, right = 0 },
 		radius = 8,
 		background = not ws.active and theme.card or nil,
 		-- The one with the focus is outlined; the others shown now are plain.
 		-- Each has a border, so the outline doesn't make one taller.
-		border = { width = 2, color = ws.focused and theme.accent or "transparent" },
+		border = { width = BORDER, color = ws.focused and theme.accent or "transparent" },
 		-- The list follows the focus to it.
 		reveal = ws.focused == true,
 		on_click = function()
@@ -1406,47 +1421,37 @@ end
 
 function P.popup()
 	if problem then
-		return ui.col({ padding = 16, width = 300, ui.text({ problem, style = "muted" }) })
+		return ui.col({ padding = 16, width = POPUP_W, ui.text({ problem, style = "muted" }) })
 	end
 	if not heard then
-		return ui.col({ padding = 16, width = 300, ui.text({ "Waiting for the compositor…", style = "muted" }) })
+		return ui.col({ padding = 16, width = POPUP_W, ui.text({ "Waiting for the compositor…", style = "muted" }) })
 	end
-	local outs = {}
-	for o in pairs(M) do
-		outs[#outs + 1] = o
-	end
-	local first = focused_output()
-	table.sort(outs, function(a, b)
-		if (a == first) ~= (b == first) then
-			return a == first
-		end
-		return a < b
-	end)
+	-- The workspaces of the dock's output, the one the popup opened on.
+	local o = pick(popup_output)
 	-- Each card a child of the scroll area, which snaps to them.
 	local list = { key = "list", snap = true, max_height = 520, gap = 6 }
-	for _, o in ipairs(outs) do
-		for i, e in ipairs(M[o]) do
-			list[#list + 1] = card(e, o, (i == 1 and #outs > 1) and o or nil)
-		end
+	for _, e in ipairs(o and M[o] or {}) do
+		list[#list + 1] = card(e, o)
 	end
-	if #outs == 0 then
+	if #list == 0 then
 		list[#list + 1] = ui.text({ "No workspaces", style = "muted" })
 	end
 	return ui.col({
-		padding = 12,
-		gap = 8,
-		width = MAP_W + 40,
+		padding = PAD,
+		width = POPUP_W,
 		ui.scroll(list),
 	})
 end
 
-function P.on_open()
+function P.on_open(output)
 	popup_open = true
+	popup_output = output
 	pans = {}
 end
 
 function P.on_close()
 	popup_open = false
+	popup_output = nil
 	pans = {}
 end
 

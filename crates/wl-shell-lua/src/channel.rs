@@ -85,7 +85,12 @@ pub enum RequestKind {
         key: String,
         event: PopupEvent,
     },
-    Visibility(bool),
+    /// The widget's popup opened (on the dock on `output`, its connector
+    /// name) or closed: its `on_open(output)` or `on_close()`.
+    Visibility {
+        open: bool,
+        output: Option<String>,
+    },
     /// A standalone widget's item was clicked with this button
     /// (`"left"` or `"middle"`): its `on_click(button)`.
     Click(String),
@@ -280,7 +285,7 @@ impl RequestKind {
             RequestKind::Icon(_) => Topic::Icon,
             RequestKind::Popup => Topic::Popup,
             RequestKind::Interaction { .. }
-            | RequestKind::Visibility(_)
+            | RequestKind::Visibility { .. }
             | RequestKind::Click(_)
             | RequestKind::Scroll { .. } => Topic::Interaction,
             RequestKind::Choices { .. } => Topic::Choices,

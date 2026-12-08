@@ -460,12 +460,17 @@ impl State {
         })
     }
 
-    pub fn visibility(&self, open: bool) -> Outcome<()> {
+    /// The popup opened on the dock on `output` (`on_open(output)`), or
+    /// closed (`on_close()`).
+    pub fn visibility(&self, open: bool, output: Option<&str>) -> Outcome<()> {
         let name = if open { "on_open" } else { "on_close" };
         let Some(f) = self.hook(name) else {
             return Outcome::Ok(());
         };
-        self.enter(name, || f.call::<()>(()))
+        match open {
+            true => self.enter(name, || f.call::<()>(output)),
+            false => self.enter(name, || f.call::<()>(())),
+        }
     }
 
     /// A standalone widget's item was clicked: `on_click(button)`.

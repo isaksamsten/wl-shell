@@ -8,9 +8,10 @@ wheel. On a scrolling layout (umbriel's, niri's), a strip wider than the
 monitor slides along inside its screen, and a bar under it shows where
 the view is on the strip.
 
-A click opens a popup with every workspace, each with a map of its view
-and a peek at the strip on either side. Click a workspace to switch to it,
-or a window on its map to focus that window (which scrolls the strip to it).
+A click opens a popup with the workspaces of that dock's monitor, each
+with a map of its view and a peek at the strip on either side. Click a
+workspace to switch to it, or a window on its map to focus that window
+(which scrolls the strip to it).
 
 The wheel works on the tile too: up and down switch to the workspace
 above or below on that dock's monitor, and sideways (a touchpad, a
@@ -44,8 +45,8 @@ name = "Workspaces"
 wl-dock pin @workspaces
 ```
 
-Each monitor's dock shows that monitor's workspaces. The popup lists
-every monitor's, the focused one's first.
+Each monitor's dock shows that monitor's workspaces, on the tile and in
+the popup.
 
 ## Options
 

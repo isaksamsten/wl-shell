@@ -493,8 +493,8 @@ impl Slot {
                             let outcome = state.interaction(&key, event, request.activation);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
-                        RequestKind::Visibility(open) => {
-                            let outcome = state.visibility(open);
+                        RequestKind::Visibility { open, output } => {
+                            let outcome = state.visibility(open, output.as_deref());
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Click(button) => {
