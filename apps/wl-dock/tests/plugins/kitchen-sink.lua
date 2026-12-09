@@ -4,7 +4,7 @@
 -- "kitchen-sink". Set image to a local
 -- file in the placement options to include your own picture.
 local ui = shell.ui
-local anim = require 'anim'
+local anim = require 'shell.anim'
 local enabled, value, clicks, image = true, 25, 0, ''
 -- A made-up track: 3 minutes, playing from when the plugin loaded.
 local length, position, at, playing = 180, 0, os.time(), true

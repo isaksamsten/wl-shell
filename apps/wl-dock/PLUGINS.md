@@ -6,12 +6,12 @@ hover) and icon, make the tile longer and add a popup. It can also be an item
 of its own (a _standalone_ widget) that you pin, drag and remove like an app.
 
 This document covers [using widgets](#using-widgets), the
-[bundled plugins](#bundled-plugins), and
+[included plugins](#included-plugins), and
 [writing your own](#writing-a-plugin), followed by a
 [reference](#reference) for the hooks, the `shell` API, UI trees and D-Bus.
 
 - [Using widgets](#using-widgets)
-- [Bundled plugins](#bundled-plugins)
+- [Included plugins](#included-plugins)
 - [Optional plugins](#optional-plugins)
 - [Writing a plugin](#writing-a-plugin)
 - [How a plugin runs](#how-a-plugin-runs)
@@ -107,12 +107,14 @@ would load. wl-dock looks it up in this order:
    4. `wl-shell/plugins/` in `$XDG_DATA_HOME` (`~/.local/share`), then in
       each folder of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`):
       where packages install plugins
-2. the bundled plugin of that name
 
-A file found earlier replaces one found later, even if you create (or
-remove) it while the dock is running: a file in `wl-dock/plugins/` replaces
-a shared one of the same name, which replaces an installed one, which
-replaces a bundled one. Plugin names use letters, digits, `-` and `_`.
+No plugin is built into the dock: the [included plugins](#included-plugins)
+are files that wl-shell's packages install to
+`/usr/share/wl-shell/plugins/`. A file found earlier replaces one found
+later, even if you create (or remove) it while the dock is running: a file
+in `wl-dock/plugins/` replaces a shared one of the same name, which
+replaces an installed one. Plugin names use letters, digits, `-` and `_`,
+and `shell` is taken (by the [libraries](#modules)).
 
 A plugin with helpers of its own is a folder: `<name>/init.lua` is the
 plugin, and it loads the rest with its full name, as in Lua
@@ -122,11 +124,12 @@ plugin, and it loads the rest with its full name, as in Lua
 To work on plugins from a checkout, put its folders first:
 
 ```sh
-WL_SHELL_PLUGIN_PATH=$PWD/plugins:$PWD/apps/wl-dock/plugins wl-dock
+WL_SHELL_PLUGIN_PATH=$PWD/plugins wl-dock
 ```
 
-Then every plugin in them, including a bundled one, loads from your copy
-and reloads when you save it.
+Then every plugin in them, and the libraries, load from your copy, and a
+plugin reloads when you save it. Without packages installed, this is also
+how the dock finds the included plugins at all.
 
 A shared plugin can serve both programs from one file: the dock asks for
 `icon`, `label` and `popup`, wl-wallpaper for `desktop`. A plugin missing
@@ -157,7 +160,7 @@ A placement names a plugin table the same way (`widget = "light"`), and
 gets its module and options. There is no `path` key: to load a plugin
 from elsewhere, put its folder on `$WL_SHELL_PLUGIN_PATH`.
 
-## Bundled plugins
+## Included plugins
 
 ### `clock`
 
@@ -326,9 +329,10 @@ calendars = ["Work", "Family"]   # optional: only these
 wl-dock pin @calendar
 ```
 
-The plugin is [`plugins/calendar.lua`](plugins/calendar.lua). If your dock
-doesn't find it by name, copy it to `~/.config/wl-dock/plugins/` or put its
-folder on `$WL_SHELL_PLUGIN_PATH`.
+The plugin is [`plugins/calendar/init.lua`](../../plugins/calendar/init.lua).
+If your dock doesn't find it by name, copy its folder to
+`~/.config/wl-shell/plugins/` or put wl-shell's `plugins/` on
+`$WL_SHELL_PLUGIN_PATH`.
 
 | Option         | Default                                   | Meaning                                                                                                                                                                                                             |
 | -------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -588,14 +592,16 @@ focus [<id>]             it has the focus (no ID: nothing has)
 reset                    forget every window
 ```
 
-or an `adapter`: a Lua file that returns the stream to run and what to
-make of its lines. wl-shell has adapters for umbriel and niri in
-[`plugins/urgency/`](../../plugins/urgency/README.md), which also shows
-how to write one:
+or an `adapter`: a module that returns the stream to run and what to
+make of its lines, found along the search path as `urgency.<name>`, then
+`<name>`. wl-shell comes with adapters for umbriel and niri; yours is a
+file on the search path (`mycompositor.lua` for `adapter =
+"mycompositor"`). [`plugins/urgency/`](../../plugins/urgency/README.md)
+shows how to write one:
 
 ```toml
 [plugin.urgency]
-adapter = "~/.config/wl-dock/urgency/umbriel.lua"
+adapter = "umbriel"             # or "niri", or yours
 ```
 
 The same lines also come as messages on the `urgency` topic, for a
@@ -618,7 +624,7 @@ echo "urgent 0x5f2a foot" | wl-dock emit --topic urgency
 
 | Option    | Default       | Meaning                                                                                   |
 | --------- | ------------- | ----------------------------------------------------------------------------------------- |
-| `adapter` | —             | A Lua file (`~/` expands) returning `{ command =, line = function(line, s) }`             |
+| `adapter` | —             | A module (`urgency.<name>`, else `<name>`) returning `{ command =, line = function(line, s) }` |
 | `command` | The adapter's | The stream to run, a shell string or an argv list; without an adapter it prints the lines |
 | `color`   | `"accent"`    | A theme color or a CSS color                                                              |
 | `pulses`  | `3`           | Pulses before the light stays on; `0`: until the window is focused                        |
@@ -627,10 +633,11 @@ echo "urgent 0x5f2a foot" | wl-dock emit --topic urgency
 
 ## Optional plugins
 
-wl-shell's [`plugins/`](../../plugins) folder has plugins that aren't
-bundled, each a folder with its `init.lua` and a README on setting it up.
-Copy the folder to `~/.config/wl-shell/plugins/` (or install it to
-`/usr/share/wl-shell/plugins/`) and add its table:
+wl-shell's [`plugins/`](../../plugins) folder also has plugins that do
+nothing until you set them up, each a folder with its `init.lua` and a
+README on setting it up. They are installed with the others; add its table
+to use one. Without packages, copy the folder to
+`~/.config/wl-shell/plugins/` first:
 
 ```sh
 mkdir -p ~/.config/wl-shell/plugins
@@ -646,8 +653,8 @@ cp -r plugins/workspaces ~/.config/wl-shell/plugins/
 | [`osd`](../../plugins/osd/README.md)                  | System changes (volume, brightness…) in the on-screen display                                                |
 | [`agent`](../../plugins/agent/README.md)              | Claude Code and Codex permission prompts                                                                     |
 
-The sources in [`plugins/`](plugins) and these are good starting points
-for your own plugins.
+The plugins in [`plugins/`](../../plugins) are good starting points for
+your own.
 
 ## Writing a plugin
 
@@ -738,7 +745,7 @@ function P.setup(opts)
 end
 ```
 
-Document the options in a comment at the top of the plugin, as the bundled
+Document the options in a comment at the top of the plugin, as the included
 plugins do.
 
 ### Standalone or on an app
@@ -865,7 +872,7 @@ empty query, or Shift+Tab, goes back to the apps.
 A trigger already taken (by `'`, `@`, the web search's `!`, or an earlier
 source; plugins by name) is ignored. See the
 [reference](#launcher-sources-1) for the item tables.
-The bundled [`calc`](#calc) is a source too, and its file a fuller example.
+The included [`calc`](#calc) is a source too, and its file a fuller example.
 
 ### Messages
 
@@ -1366,6 +1373,7 @@ runs it: `'dock'` here.
 | `shell.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
 | `shell.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
 | `shell.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
+| `shell.searchpath(name)`            | The file module `name` is in along the search path, as `require` finds it, without loading it. Returns the path, or `nil, why` (where it looked). See [Modules](#modules) |
 | `shell.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |
 | `shell.json.encode(v)`              | Lua to JSON                                                                                                                                                         |
 | `shell.clipboard(text)`             | Copy `text` to the clipboard                                                                                                                                        |
@@ -1433,12 +1441,20 @@ else `name/init.lua`, from the first folder of the
 [search path](#plugin-tables-and-global-settings) that has either
 (`require('mine.lib.util')` loads `mine/lib/util.lua`). It doesn't look
 in the plugin's own folder first, so a plugin in a folder names its helpers
-in full. If no folder has the module, it loads the bundled module of that
-name: [`mpris`](#the-mpris-module) or `anim` (spinners, rings, pulses and
-bars for animated canvases). The modules
-are the same in every wl-shell program that runs plugins; the bundled
-plugins are each program's own. A file of yours with a bundled module's
-name replaces it.
+in full. Nothing is built in.
+
+The libraries that come with wl-shell are under `shell.`:
+[`shell.mpris`](#the-mpris-module) and `shell.anim` (spinners, rings,
+pulses and bars for animated canvases). They are files in
+`wl-shell/plugins/shell/`, installed with the plugins, and the same in
+every wl-shell program that runs plugins. A file of yours earlier on the
+search path replaces one (`~/.config/wl-shell/plugins/shell/anim.lua`
+replaces `shell.anim` and nothing else).
+
+`shell.searchpath(name)` says which file `require(name)` would load,
+without loading it: for a plugin that loads a file itself, to reload it
+when it is saved (`shell.watch`), as `urgency` and `workspaces` do with
+their adapters.
 
 Libraries that several plugins share are modules like any other: put
 `colors.lua` (or `colors/init.lua`) in a folder of the search path and
@@ -1889,11 +1905,11 @@ dest = sender })` sends one, to everyone or to `dest`.
 
 ### The `mpris` module
 
-`require('mpris')` provides the MPRIS logic that `player` uses, for plugins
+`require('shell.mpris')` provides the MPRIS logic that `player` uses, for plugins
 that want to show a player their own way:
 
 ```lua
-local mpris = require('mpris')
+local mpris = require('shell.mpris')
 local w = mpris.watch({ app = shell.app, player = opts.player }, function(p)
   -- p: the chosen player, or nil. Called again when the choice or the player changes.
 end)
@@ -2235,8 +2251,9 @@ return P
 
 - **Watch the log.** Run `wl-dock` in a terminal. Load errors, hook errors,
   budget overruns, restarts and `print` output all appear there.
-- **Start from a bundled plugin.** Copy one from [`plugins/`](plugins) to
-  `~/.config/wl-dock/plugins/` under the same name to replace it, or under a
+- **Start from an included plugin.** Copy one from
+  [`plugins/`](../../plugins) to `~/.config/wl-dock/plugins/` under the
+  same name to replace it, or under a
   new name to start your own. [`tests/plugins/kitchen-sink.lua`](tests/plugins/kitchen-sink.lua)
   uses every UI component.
 - **Keep hooks cheap and pure.** They should describe the current state, not

@@ -19,10 +19,14 @@ tilting wheel) scrolls the strip. umbriel pans the view; niri focuses
 the next column. A middle click goes back to the workspace you were on
 before.
 
-The plugin is not bundled with wl-dock. It follows umbriel and niri out
-of the box, and other compositors through an [adapter](#adapters).
+The plugin comes with wl-shell, and does nothing until you add it to your
+config. It follows umbriel and niri out of the box, and other compositors through an [adapter](#adapters).
 
 ## Install
+
+wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,
+so with them you only need the config below. From a checkout without
+packages, copy it first.
 
 From the root of the wl-shell checkout, copy
 this folder (its [`init.lua`](init.lua)) next to your wl-dock config, under
@@ -53,7 +57,7 @@ the popup.
 | Option       | Default        | Meaning                                                                                                   |
 | ------------ | -------------- | --------------------------------------------------------------------------------------------------------- |
 | `compositor` | `"auto"`       | `"umbriel"` or `"niri"`; `"auto"` tells them apart by `$UMBRIEL_SOCKET`, `$NIRI_SOCKET` or the desktop    |
-| `adapter`    | —              | A Lua file (`~/` expands) for another compositor; see [Adapters](#adapters)                               |
+| `adapter`    | —              | A module for another compositor (`"sway"`); see [Adapters](#adapters)                                     |
 | `command`    | the adapter's  | The event stream to run instead, a shell string or an argv list                                           |
 | `wheel`      | `"workspaces"` | What the wheel's up and down do: `"workspaces"`, or `"columns"` to scroll the strip (sideways switches)   |
 | `wrap`       | `false`        | The wheel goes round from the last workspace to the first                                                 |
@@ -80,15 +84,20 @@ to 30 s, and keeps showing what it last knew.
 
 ## Adapters
 
-An adapter is a Lua file that returns the compositor's event stream,
+An adapter is a Lua module that returns the compositor's event stream,
 what to make of its lines, and the commands that act on it. It runs in
 the plugin's sandbox, so `shell.json.decode`, `shell.spawn` and the rest
 of the [`shell` API](../../apps/wl-dock/PLUGINS.md#the-shell-api) are there.
 Saving the file reloads it and restarts the stream.
 
+`adapter` names the module, found along the plugin search path as
+`require` finds modules: `workspaces.<name>` first, then `<name>`. Save
+the sketch below as `~/.config/wl-shell/plugins/sway.lua` (or
+`workspaces/sway.lua` there) and set:
+
 ```toml
 [widget.workspaces]
-adapter = "~/.config/wl-dock/workspaces/sway.lua"
+adapter = "sway"
 ```
 
 A sketch for sway, which asks for the workspaces on each change (the

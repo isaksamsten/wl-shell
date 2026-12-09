@@ -14,6 +14,7 @@
 //! | `raise(app, title)`               | Brings the app's most recent window forward (one whose title contains `title`, if any). |
 //! | `span(s)`                         | Sets the tile's length along the dock: `'normal'`, `'wide'` or `'extra-wide'` (or `{horizontal = 'extra-wide', vertical = 'normal'}`). |
 //! | `now()`                           | Unix time in seconds, with a fraction: the clock of `live.at`.        |
+//! | `searchpath(name)`                | The file module `name` is in along the search path, as `require` finds it; or nil and where it looked. |
 //! | `watch(path, fn, {recursive})`    | Calls `fn(paths)` when the file, or anything in the folder, changes; returns a handle with `cancel()`, or nil and the error (`watch.rs`). |
 //! | `app`                             | The app the widget backs (`id`, `desktop`, `wm_class`, `name`); nil for a standalone widget. |
 //! | `dbus.session()`, `dbus.system()` | A D-Bus client (`dbus.rs`), and services: `own`, `export` (`service.rs`). |
@@ -25,9 +26,8 @@
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
 //!
 //! `argv` is a list of strings, or one string run with `sh -c`.
-//! `require(name)` loads `name.lua` from the plugin's folder, else from
-//! the host's other module folders (`Settings::dirs`), else the host's
-//! bundled module of that name.
+//! `require(name)` loads a module along the host's search path
+//! (`Settings::dirs`), not from the plugin's own folder first.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -62,7 +62,6 @@ pub(crate) fn namespace(lua: &Lua) -> mlua::Result<Table> {
 
 /// Sandbox the globals of `lua` and add the host functions, as `shell`.
 pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::Result<()> {
-    let modules = settings.modules;
     let g = lua.globals();
     for name in ["dofile", "loadfile"] {
         g.set(name, Value::Nil)?;
@@ -114,10 +113,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
             table.get::<Value>("concat")?
         },
     ))?;
-    g.set(
-        "require",
-        lua.create_function(move |lua, name: String| require(lua, name, modules))?,
-    )?;
+    g.set("require", lua.create_function(require)?)?;
 
     let ns = lua.create_table()?;
     ns.set(
@@ -223,6 +219,13 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
             Ok(now.map_or(0.0, |d| d.as_secs_f64()))
         })?,
     )?;
+    ns.set(
+        "searchpath",
+        lua.create_function(|lua, name: String| match search(lua, &name)? {
+            Ok(path) => Ok((Some(path.display().to_string()), None)),
+            Err(why) => Ok((None, Some(why))),
+        })?,
+    )?;
     crate::dbus::install(lua, &ns)?;
     crate::watch::install(lua, &ns)?;
     crate::tz::install(lua, &ns)?;
@@ -248,46 +251,37 @@ pub(crate) fn to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
     lua.to_value_with(v, options)
 }
 
+/// The file of module `name` along the host's search path
+/// (`Host::dirs`), as `require` finds it; else why not.
+fn search(lua: &Lua, name: &str) -> mlua::Result<Result<PathBuf, String>> {
+    if !crate::modules::name_ok(name) {
+        return Ok(Err(format!("bad module name {name:?}")));
+    }
+    let host = host(lua)?;
+    if let Some(path) = crate::modules::find(&host.dirs, name) {
+        return Ok(Ok(path));
+    }
+    let looked: Vec<String> = (crate::modules::files(&host.dirs, name).iter())
+        .map(|p| p.display().to_string())
+        .collect();
+    Ok(Err(match looked.is_empty() {
+        true => format!("no module {name:?} (no search path)"),
+        false => format!("no module {name:?} (not in {})", looked.join(", ")),
+    }))
+}
+
 /// `require(name)`: as Lua's with `?.lua;?/init.lua` along the host's
-/// search path (`Host::dirs`), else the bundled module `name` in
-/// `modules`.
-fn require(lua: &Lua, name: String, modules: &[(&str, &str)]) -> mlua::Result<Value> {
+/// search path (`Host::dirs`).
+fn require(lua: &Lua, name: String) -> mlua::Result<Value> {
     let loaded: Table = lua.named_registry_value(LOADED)?;
     match loaded.get::<Value>(name.as_str())? {
         Value::Nil => {}
         v => return Ok(v),
     }
-    if !crate::modules::name_ok(&name) {
-        return Err(mlua::Error::runtime(format!(
-            "require: bad module name {name:?}"
-        )));
-    }
-    let host = host(lua)?;
-    let found = crate::modules::find(&host.dirs, &name);
-    let bundled = modules
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, code)| *code);
-    let (code, chunk) = match (found, bundled) {
-        (Some(path), _) => {
-            let code = std::fs::read_to_string(&path)
-                .map_err(|e| mlua::Error::runtime(format!("require: {}: {e}", path.display())))?;
-            (code, format!("@{}", path.display()))
-        }
-        (None, Some(code)) => (code.to_string(), format!("@{name}.lua (bundled)")),
-        (None, None) => {
-            let looked: Vec<String> = (crate::modules::files(&host.dirs, &name).iter())
-                .map(|p| p.display().to_string())
-                .collect();
-            let why = match looked.is_empty() {
-                true => "no search path".to_string(),
-                false => format!("not in {}", looked.join(", ")),
-            };
-            return Err(mlua::Error::runtime(format!(
-                "require: no module {name:?} ({why})"
-            )));
-        }
-    };
+    let path = search(lua, &name)?.map_err(|why| mlua::Error::runtime(format!("require: {why}")))?;
+    let code = std::fs::read_to_string(&path)
+        .map_err(|e| mlua::Error::runtime(format!("require: {}: {e}", path.display())))?;
+    let chunk = format!("@{}", path.display());
     let v = (lua.load(code))
         .set_name(chunk)
         .set_mode(ChunkMode::Text)

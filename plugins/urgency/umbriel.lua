@@ -1,8 +1,10 @@
--- An urgency adapter for umbriel: copy it to ~/.config/wl-dock/urgency/
--- and set
+-- An urgency adapter for umbriel, the module `urgency.umbriel`:
 --
 --   [plugin.urgency]
---   adapter = "~/.config/wl-dock/urgency/umbriel.lua"
+--   adapter = "umbriel"
+--
+-- To change it, copy it to `urgency/umbriel.lua` in
+-- ~/.config/wl-shell/plugins/ (earlier on the search path).
 --
 -- `umbriel subscribe windows` sends every window on any change. `urgent`
 -- is umbriel's own (it clears it when the window is focused); `active` is

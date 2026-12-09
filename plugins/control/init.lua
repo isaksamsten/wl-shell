@@ -26,7 +26,7 @@
 -- Sources: NetworkManager and BlueZ (the system bus), PipeWire
 -- (`pw-dump --monitor` through `jq`; `wpctl` sets), the backlight
 -- (/sys/class/backlight, set through logind), power-profiles-daemon,
--- UPower, logind, the settings portal (dark style), and the bundled
+-- UPower, logind, the settings portal (dark style), and the included
 -- notifications plugin (do not disturb).
 
 local ui, theme = shell.ui, shell.theme

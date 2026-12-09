@@ -19,9 +19,8 @@
 //!   `coroutine`, and `os` with `clock`, `date`, `difftime`, `getenv` and
 //!   `time`. No `io`, `debug` or `package`; `require` loads modules as
 //!   Lua does with `?.lua;?/init.lua` (see [`modules`]) along the host's
-//!   search path ([`Settings::dirs`], [`Runtime::set_dirs`]), then the
-//!   host's bundled ones ([`Settings::modules`]). `print` goes to the
-//!   host's log.
+//!   search path ([`Settings::dirs`], [`Runtime::set_dirs`]); nothing is
+//!   built in. `print` goes to the host's log.
 //! - Host functions, in one table under the global `shell`, with
 //!   `host` saying which host it is ([`Settings::host`]):
 //!   `redraw()`, `invalidate()`, `timer(ms, fn)`, `every(ms, fn)`,

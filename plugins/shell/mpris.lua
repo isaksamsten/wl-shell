@@ -1,7 +1,7 @@
--- MPRIS media players, on shell.dbus: a module every host bundles
--- (`require 'mpris'`).
+-- MPRIS media players, on shell.dbus: a library for every host's plugins
+-- (`require 'shell.mpris'`).
 --
---   local mpris = require 'mpris'
+--   local mpris = require 'shell.mpris'
 --   local w = mpris.watch({ app = shell.app, player = opts.player }, function(p)
 --     -- p: the player this widget shows now, or nil; called again when
 --     -- the choice changes or the player does.

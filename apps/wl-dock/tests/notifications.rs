@@ -1,4 +1,4 @@
-//! The bundled notifications plugin as the notification server on a
+//! The notifications plugin as the notification server on a
 //! private bus (skipped without `dbus-daemon`): Notify shows banners and
 //! keeps a history, replaces in place, actions and closing say so on the
 //! bus, other plugins post, do not disturb holds banners back but for
@@ -26,7 +26,7 @@ use wl_shell_lua::{
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream};
 
-const NOTIFICATIONS: &str = include_str!("../plugins/notifications.lua");
+const NOTIFICATIONS: &str = include_str!("../../../plugins/notifications/init.lua");
 const ID: &str = "plugin:notifications";
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";

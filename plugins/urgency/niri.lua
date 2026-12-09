@@ -1,8 +1,10 @@
--- An urgency adapter for niri: copy it to ~/.config/wl-dock/urgency/ and
--- set
+-- An urgency adapter for niri, the module `urgency.niri`:
 --
 --   [plugin.urgency]
---   adapter = "~/.config/wl-dock/urgency/niri.lua"
+--   adapter = "niri"
+--
+-- To change it, copy it to `urgency/niri.lua` in
+-- ~/.config/wl-shell/plugins/ (earlier on the search path).
 --
 -- `niri msg -j event-stream` starts with every window, then sends what
 -- changes. niri clears a window's urgency when it is focused.

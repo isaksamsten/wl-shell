@@ -6,10 +6,11 @@
 //! module `name`. A module is found along the search path (`Dirs`), as
 //! Lua finds it with `?.lua;?/init.lua` (`<name>.lua`, else
 //! `<name>/init.lua`, in the first folder that has either;
-//! `wl_shell_lua::modules`), else it is the host's bundled plugin.
-//! `require` looks along the same path, so a plugin in a folder keeps its
-//! helpers there (`require 'name.lib.colors'`), and shared libraries are
-//! just modules. One module runs under two names with two tables:
+//! `wl_shell_lua::modules`). Nothing is built into the hosts: every
+//! plugin, and every library plugins share, is a file. `require` looks
+//! along the same path, so a plugin in a folder keeps its helpers there
+//! (`require 'name.lib.colors'`), and shared libraries are just modules.
+//! One module runs under two names with two tables:
 //!
 //! ```toml
 //! [plugin.light]
@@ -34,10 +35,13 @@
 //! A placement's options are its plugin table's (by the name it gives),
 //! with its own over them (`Plugins::options`).
 //!
-//! Each host bundles only its own plugins (wl-dock's in
-//! `apps/wl-dock/plugins/`), but the modules plugins `require` are
-//! shared: every host gives the runtime `MODULES`. They reach the host
-//! through `shell`, never a host's own name.
+//! The checkout's `plugins/` is what packages install
+//! (`/usr/share/wl-shell/plugins`): the plugins, and the libraries every
+//! plugin can `require` under `shell/` (`require 'shell.anim'`, `require
+//! 'shell.mpris'`). `shell/` has no `init.lua`, so it is no plugin, and no
+//! plugin may be named `shell` (`name_ok`). Plugins reach the host
+//! through `shell`, never a host's own name, so one file runs in every
+//! host.
 //!
 //! The `[widgets]` table differs per host; what its hosts share of it is
 //! the instruction budget's bounds (`budget`).
@@ -45,20 +49,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};
 use wl_shell_lua::{Source, modules};
 
 /// Lua instructions per hook call, unless `[widgets] budget` says.
 pub const DEFAULT_BUDGET: u32 = 1_000_000;
-
-/// Modules built into every host that plugins `require`, by name
-/// (`Settings::modules`).
-pub const MODULES: &[(&str, &str)] = &[
-    ("anim", include_str!("../modules/anim.lua")),
-    ("mpris", include_str!("../modules/mpris.lua")),
-];
 
 /// A `[plugin.<name>]` table.
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
@@ -95,9 +91,16 @@ impl TryFrom<toml::Table> for PluginConfig {
     }
 }
 
-/// Whether `name` can name a plugin: a top-level module (no dots).
+/// The folder of the libraries every plugin can `require` (`shell.<name>`),
+/// which no plugin may be named.
+pub const LIBRARIES: &str = "shell";
+
+/// Whether `name` can name a plugin: a top-level module (no dots), not
+/// the libraries' folder (`LIBRARIES`).
 pub fn name_ok(name: &str) -> bool {
-    !name.is_empty() && (name.chars()).all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !name.is_empty()
+        && name != LIBRARIES
+        && (name.chars()).all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `[widgets] budget`: Lua instructions per hook call, within bounds.
@@ -210,8 +213,6 @@ pub struct Plugins<'a> {
     pub tables: &'a BTreeMap<String, PluginConfig>,
     /// Its folders (`Dirs`).
     pub dirs: &'a Dirs,
-    /// The host's bundled plugins: (name, code).
-    pub bundled: &'a [(&'a str, &'a str)],
 }
 
 impl<'a> Plugins<'a> {
@@ -235,26 +236,18 @@ impl<'a> Plugins<'a> {
     }
 
     /// Where plugin `name`'s code comes from: the first of its module's
-    /// files that exists, else the bundled plugin, else the file it would
-    /// be in the first folder (which fails to load until it exists).
+    /// files that exists, else the file it would be in the first folder
+    /// (which fails to load until it exists). None without a search path.
     pub fn source(&self, name: &str) -> Option<Source> {
         let module = self.module(name);
-        if let Some(path) = modules::find(&self.dirs.search, module) {
-            return Some(Source::File(path));
-        }
-        match self.bundled.iter().find(|(n, _)| *n == module) {
-            Some((n, code)) => Some(Source::Code {
-                name: n.to_string(),
-                code: Arc::from(*code),
-            }),
-            None => (self.user_paths(name).into_iter().next()).map(Source::File),
-        }
+        (modules::find(&self.dirs.search, module))
+            .or_else(|| self.user_paths(name).into_iter().next())
+            .map(Source::File)
     }
 
     /// The files to watch for the plugins `names`: each one's module's
     /// files in every folder, whether or not they exist yet (one
-    /// appearing replaces a bundled plugin, or one further along the
-    /// path), and its folder in each (`<module>/`, which
+    /// appearing replaces one further along the path), and its folder in each (`<module>/`, which
     /// `<module>/init.lua` can't be watched in until it exists). Bad
     /// names are left out.
     pub fn watched<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<PathBuf> {
@@ -296,8 +289,6 @@ mod tests {
         toml::from_str::<Config>(s).unwrap().plugin
     }
 
-    const BUNDLED: &[(&str, &str)] = &[("clock", "return {}")];
-
     #[test]
     fn lookup() {
         let root = std::env::temp_dir().join(format!("wl-shell-plugins-{}", std::process::id()));
@@ -323,11 +314,11 @@ mod tests {
         let p = Plugins {
             tables: &t,
             dirs: &dirs,
-            bundled: BUNDLED,
         };
-        // A shared file replaces the bundled one, the host's own replaces
-        // that, and a folder in front replaces both.
-        assert!(matches!(p.source("clock"), Some(Source::Code { .. })));
+        // Nothing is built in: without a file, the one it would be. A
+        // shared file is found, the host's own replaces that, and a folder
+        // in front replaces both.
+        assert_eq!(p.source("clock"), Some(Source::File(dev.join("clock.lua"))));
         std::fs::write(shared.join("clock.lua"), "return {}").unwrap();
         assert_eq!(
             p.source("clock"),
@@ -442,7 +433,6 @@ mod tests {
         let p = Plugins {
             tables: &t,
             dirs: &dirs,
-            bundled: &[],
         };
         let own: toml::Table = toml::from_str("format = '%M'").unwrap();
         let o = p.options("clock", &own);
@@ -453,21 +443,59 @@ mod tests {
         );
     }
 
-    /// Shared modules work in every host: they never name one.
-    #[test]
-    fn modules_go_through_shell() {
-        for (name, code) in MODULES {
-            assert!(name_ok(name));
-            for host in ["dock", "wallpaper"] {
-                let used = code.match_indices(host).any(|(i, _)| {
-                    let before = code[..i].chars().next_back();
-                    let after = code[i + host.len()..].chars().next();
-                    !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
-                        && matches!(after, Some('.' | '[' | ':'))
-                });
-                assert!(!used, "module {name} uses `{host}`; use `shell`");
+    /// The checkout's plugins and libraries (`plugins/`), every Lua file.
+    fn checkout_lua() -> Vec<(PathBuf, String)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension() == Some(OsStr::new("lua")) {
+                    let code = std::fs::read_to_string(&path).unwrap();
+                    out.push((path, code));
+                }
             }
         }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let mut out = Vec::new();
+        walk(&root, &mut out);
+        out
+    }
+
+    /// Plugins and libraries work in every host: they never name one
+    /// (`dock.ui`), only `shell`.
+    #[test]
+    fn plugins_go_through_shell() {
+        let files = checkout_lua();
+        assert!(files.len() > 10, "{files:?}");
+        for (path, code) in files {
+            for host in ["dock", "wallpaper"] {
+                // `dock.ui`, `dock:x`, `dock["ui"]`; not "from the dock."
+                let used = code.match_indices(host).any(|(i, _)| {
+                    let before = code[..i].chars().next_back();
+                    let mut after = code[i + host.len()..].chars();
+                    let field = match (after.next(), after.next()) {
+                        (Some('.' | ':'), Some(c)) => c.is_ascii_lowercase(),
+                        (Some('['), Some(c)) => c == '"' || c == '\'',
+                        _ => false,
+                    };
+                    field && !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                });
+                assert!(!used, "{} uses `{host}`; use `shell`", path.display());
+            }
+        }
+    }
+
+    /// The libraries are under `shell/`, which is no plugin.
+    #[test]
+    fn libraries_are_no_plugins() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let libs = root.join(LIBRARIES);
+        for lib in ["anim", "mpris"] {
+            assert!(libs.join(format!("{lib}.lua")).is_file(), "{lib}");
+        }
+        assert!(!libs.join("init.lua").exists() && !root.join("shell.lua").exists());
+        assert!(!name_ok(LIBRARIES));
     }
 
     #[test]

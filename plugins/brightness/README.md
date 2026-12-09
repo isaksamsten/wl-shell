@@ -5,13 +5,17 @@ in an on-screen display: a small card with a sun, a bar and the
 percentage, just above the dock (beside a side dock). It shows at once,
 updates in place while a key is held, and goes by itself a moment after
 the last press. It doesn't catch the pointer. It can also be pinned as a
-tile with a slider in its popup. The plugin is not bundled with wl-dock.
+tile with a slider in its popup. The plugin comes with wl-shell, and does nothing until you add it to your config.
 
 It sets the level through logind (`SetBrightness` on your session), so it
 needs neither root nor `brightnessctl`. It reads the level from
 `/sys/class/backlight/<device>`.
 
 ## Install
+
+wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,
+so with them you only need the config below. From a checkout without
+packages, copy it first.
 
 From the root of the wl-shell checkout, copy
 this folder (its [`init.lua`](init.lua)) next to your wl-dock config, under

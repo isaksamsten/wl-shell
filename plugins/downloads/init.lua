@@ -36,7 +36,7 @@
 --             (default 1000, at least 250)
 
 local ui, theme = shell.ui, shell.theme
-local anim = require("anim")
+local anim = require("shell.anim")
 local P = {}
 
 local HOME = os.getenv("HOME") or ""

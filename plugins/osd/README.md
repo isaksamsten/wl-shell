@@ -5,8 +5,7 @@ icon, a bar and a value, just above the dock (beside a side dock), that goes
 by itself a moment after the last change. It listens and shows. It doesn't
 change anything, so your keys keep doing what they already do (`wpctl`,
 `brightnessctl`, the compositor, the firmware). It ports
-[noctalia](https://github.com/noctalia-dev/noctalia)'s OSD. The plugin is
-not bundled with wl-dock.
+[noctalia](https://github.com/noctalia-dev/noctalia)'s OSD. The plugin comes with wl-shell, and does nothing until you add it to your config.
 
 | Kind                 | Shows                                                       | Comes from                                              |
 | -------------------- | ----------------------------------------------------------- | ------------------------------------------------------- |
@@ -16,7 +15,7 @@ not bundled with wl-dock.
 | `keyboard_backlight` | The keyboard backlight's level                              | UPower (`KbdBacklight`)                                 |
 | `lock_keys`          | Caps, Num and Scroll Lock on or off                         | `/sys/class/leds/*::capslock` and the rest, polled      |
 | `keyboard_layout`    | The layout's name when it changes                           | The compositor: niri, umbriel, sway or Hyprland         |
-| `media`              | The track, with its cover, when the playing player's changes | MPRIS (the bundled `mpris` module)                     |
+| `media`              | The track, with its cover, when the playing player's changes | MPRIS (the `shell.mpris` library)                     |
 | `media_volume`       | A player's own volume                                       | MPRIS                                                   |
 | `privacy`            | A microphone, camera or screen capture starting or stopping | PipeWire links, and the camera's privacy LED            |
 | `wifi`               | Wi-Fi on or off                                             | NetworkManager (`WirelessEnabled`)                      |
@@ -29,6 +28,10 @@ PipeWire restarts) is the baseline. One OSD shows at a time. A newer one
 takes the place of the old one.
 
 ## Install
+
+wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,
+so with them you only need the config below. From a checkout without
+packages, copy it first.
 
 You need `pw-dump` (part of PipeWire) and `jq` for volume and privacy. Copy
 this folder (its [`init.lua`](init.lua)) next to your wl-dock config, under `plugins/`:

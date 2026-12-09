@@ -1,9 +1,9 @@
-# Urgency adapters for wl-dock
+# Urgency plugin for wl-dock
 
-Example adapters for the bundled
-[`urgency`](../../apps/wl-dock/PLUGINS.md#urgency) plugin, which lights an
-app's item on the dock while one of its windows asks for attention. The
-plugin knows no compositor. An adapter runs the compositor's event stream
+The [`urgency`](../../apps/wl-dock/PLUGINS.md#urgency) plugin
+([`init.lua`](init.lua)) lights an app's item on the dock while one of its
+windows asks for attention, and this folder has example adapters for it.
+The plugin knows no compositor. An adapter runs the compositor's event stream
 and tells the plugin which windows are urgent and which one has the focus.
 
 | File                         | Compositor | Stream                      |
@@ -13,27 +13,35 @@ and tells the plugin which windows are urgent and which one has the focus.
 
 ## Install
 
-From the root of the wl-shell checkout, copy the adapter for your
-compositor next to your wl-dock config:
-
-```sh
-dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
-mkdir -p "$dock_config/urgency"
-cp -i plugins/urgency/umbriel.lua "$dock_config/urgency/umbriel.lua"
-```
-
-Then point the plugin at it:
+wl-shell's packages install the plugin and its adapters to
+`/usr/share/wl-shell/plugins/urgency/`. Name the adapter for your
+compositor:
 
 ```toml
 [plugin.urgency]
-adapter = "~/.config/wl-dock/urgency/umbriel.lua"
+adapter = "umbriel"            # or "niri"
+```
+
+`adapter` is a module name, found along the plugin search path as
+`require` finds modules: `urgency.<name>` first (the adapters in this
+folder), then `<name>`. Your own adapter is a file on the search path,
+`~/.config/wl-shell/plugins/mycompositor.lua` for `adapter =
+"mycompositor"`. To change one that comes with wl-shell, copy it to
+`urgency/<name>.lua` in that folder, which comes before the installed
+one:
+
+```sh
+mkdir -p ~/.config/wl-shell/plugins/urgency
+cp -i plugins/urgency/umbriel.lua ~/.config/wl-shell/plugins/urgency/
 ```
 
 When you save the file, the plugin loads it again and restarts the stream.
+From a checkout without packages, put its `plugins/` on
+`$WL_SHELL_PLUGIN_PATH`.
 
 ## Writing one
 
-An adapter is a Lua file that returns the command to run and a function
+An adapter is a Lua module that returns the command to run and a function
 that reads each line the command prints. It runs in the plugin's sandbox,
 so `shell.json.decode` and the rest of the [`shell` API](../../apps/wl-dock/PLUGINS.md#the-shell-api)
 are there. For sway:

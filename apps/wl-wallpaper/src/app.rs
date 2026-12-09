@@ -350,8 +350,8 @@ impl WlWallpaper {
         }
         let plugins = std::mem::take(&mut self.widgets.touched);
         if !plugins.is_empty() {
-            // A file appearing (or going) may replace a bundled plugin,
-            // or one in a folder further along the search path.
+            // A file appearing (or going) may replace one in a folder
+            // further along the search path.
             self.configure_widgets(core);
             for path in &plugins {
                 self.widgets.reload(path);

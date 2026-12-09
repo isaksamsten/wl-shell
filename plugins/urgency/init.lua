@@ -3,7 +3,7 @@
 -- dock, until the compositor says it no longer does (it was focused).
 --
 --   [plugin.urgency]
---   adapter = "~/.config/wl-dock/urgency/umbriel.lua"   # Reads the compositor's IPC
+--   adapter = "umbriel"   # Reads the compositor's IPC (umbriel, niri, or yours)
 --   command = "..."       # The stream to run; default: the adapter's
 --   color = "accent"      # A theme color or a CSS color
 --   pulses = 3            # Then steady until it is focused; 0: for ever
@@ -19,8 +19,12 @@
 --     clear <id>               it doesn't (or it closed)
 --     focus [<id>]             it has the focus (none: nothing has)
 --     reset                    forget every window
--- - or `adapter` is a Lua file (`~/` expands) returning the stream and
---   what to make of its lines:
+-- - or `adapter` is a module returning the stream and what to make of
+--   its lines. It is found along the plugin search path as `require`
+--   finds modules: `urgency.<name>` (the ones that come with wl-shell,
+--   `umbriel` and `niri`, are in this folder), then `<name>` (yours:
+--   `mycompositor.lua` in `~/.config/wl-shell/plugins/` is
+--   `adapter = "mycompositor"`):
 --     return {
 --       command = { "umbriel", "subscribe", "windows" },
 --       line = function(line, s)   -- each line of its output
@@ -31,8 +35,7 @@
 --       end,
 --     }
 --   `s:window` keeps what was known of the fields it leaves out. Saving
---   the file restarts the stream with it. Examples for umbriel and niri
---   are in wl-shell's `plugins/urgency/`.
+--   the file restarts the stream with it.
 --
 -- The lines also come as messages, from a compositor's hooks or another
 -- plugin (a stream's next snapshot overrides them):
@@ -51,7 +54,7 @@ local FIRST, LAST, STABLE = 1, 30, 60 -- restart backoff, s
 local color, pulses, reveal = "accent", 3, false
 local ignored = {}
 
-local adapter_path -- the `adapter` option
+local adapter_path -- the `adapter` option's file
 local command_opt -- the `command` option
 local adapter -- { command =, line = }
 local gen = 0 -- the stream's generation: an older one's exit is no news
@@ -261,6 +264,27 @@ local function rerun()
 	start()
 end
 
+-- The file of the adapter `name`: the module `urgency.<name>` along the
+-- search path, else `<name>`; or nil and why not.
+local function find_adapter(name)
+	if name:find("[/~]") or name:find("%.lua$") then
+		return nil,
+			"adapter = " .. string.format("%q", name)
+				.. ": adapters are module names now: put the file on the plugin search path"
+				.. " (~/.config/wl-shell/plugins/) and name it without `.lua`"
+	end
+	local path = not name:find(".", 1, true) and shell.searchpath("urgency." .. name)
+	if path then
+		return path
+	end
+	local why
+	path, why = shell.searchpath(name)
+	if not path then
+		return nil, "adapter: " .. tostring(why)
+	end
+	return path
+end
+
 -- The adapter in `path`, or nil and why not.
 local function load_adapter(path)
 	local text, err = shell.read(path)
@@ -314,8 +338,11 @@ function P.setup(opts)
 		command_opt = opts.command
 	end
 	if type(opts.adapter) == "string" then
-		adapter_path = opts.adapter
 		local err
+		adapter_path, err = find_adapter(opts.adapter)
+		if not adapter_path then
+			return print(err)
+		end
 		adapter, err = load_adapter(adapter_path)
 		shell.watch(adapter_path, reload)
 		if not adapter then

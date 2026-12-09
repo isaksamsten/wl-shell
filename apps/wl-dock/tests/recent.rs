@@ -1,4 +1,4 @@
-//! The bundled recent plugin reading a recently-used.xbel: an app's own
+//! The recent plugin reading a recently-used.xbel: an app's own
 //! files only, newest first, without those that are gone, with their
 //! thumbnails from the cache; following the file as it changes
 //! (`shell.watch`); and opening a file on click.
@@ -15,7 +15,7 @@ use wl_shell_lua::{
 };
 use wl_shell_render::files::{file_uri, thumbnail_name};
 
-const RECENT: &str = include_str!("../plugins/recent.lua");
+const RECENT: &str = include_str!("../../../plugins/recent/init.lua");
 const WAIT: Duration = Duration::from_secs(10);
 
 /// What the popup shows: each row's file name and image (if any), and the

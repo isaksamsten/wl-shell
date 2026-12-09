@@ -268,8 +268,11 @@
 # --- Widgets (examples) ---------------------------------------------------
 # A widget is a Lua plugin behind an app's item, or an item of its own: it
 # can set the item's label, draw its icon and show a popup. A plugin name
-# is looked up as plugins/<name>.lua next to this file, then among the
-# bundled plugins (calc, calendar, clock, convert, player, recent, unread). Plugin files are reloaded on save.
+# is looked up as plugins/<name>.lua (or <name>/init.lua) next to this
+# file, then in ~/.config/wl-shell/plugins/, then where packages install
+# them, /usr/share/wl-shell/plugins/ (calc, calendar, clock, convert,
+# downloads, notifications, player, recent, unread, urgency, ...). Plugin
+# files are reloaded on save.
 
 #[app.foot]
 #widget = { plugin = "clock", format = "%H:%M:%S", face = true }  # Or a name: widget = "clock"

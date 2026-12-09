@@ -1,4 +1,4 @@
-//! The bundled player plugin (and its `mpris` module) against fake MPRIS
+//! The player plugin (and its `mpris` module) against fake MPRIS
 //! players on a private bus (skipped without `dbus-daemon`): matching
 //! players to apps by their names or the `player` option, a standalone
 //! widget following whichever plays last, players coming and going, and
@@ -17,12 +17,11 @@ use wl_shell_lua::{
     AppInfo, Axis, Event, InstanceSpec, Reply, RequestKind, Role, Runtime, Settings, Source, Span,
     Tile,
 };
-use wl_shell_plugins::MODULES;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-const PLAYER: &str = include_str!("../plugins/player.lua");
+const PLAYER: &str = include_str!("../../../plugins/player/init.lua");
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -459,7 +458,7 @@ fn players_are_matched_followed_and_controlled() {
     let (send, recv) = channel();
     let send = Mutex::new(send);
     let settings = Settings {
-        modules: MODULES,
+        dirs: vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
         ..Settings::default()
     };
     let rt = Runtime::new(settings, move |e| {

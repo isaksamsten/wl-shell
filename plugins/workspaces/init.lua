@@ -10,7 +10,7 @@
 --   [widget.workspaces]
 --   name = "Workspaces"
 --   # compositor = "auto"  # "umbriel" or "niri"; auto: from the environment
---   # adapter = "~/.config/wl-dock/workspaces/sway.lua"   # Any other compositor
+--   # adapter = "sway"     # Any other compositor: a module (see below)
 --   # command = "..."      # The event stream to run; default: the adapter's
 --   # wheel = "workspaces" # What the wheel's up and down do: "workspaces" or "columns"
 --   # wrap = false         # The wheel goes round from the last workspace to the first
@@ -22,8 +22,11 @@
 -- middle click goes back to the workspace before. With `wheel =
 -- "columns"`, up and down scroll the strip and sideways switches.
 --
--- An adapter is a Lua file returning the compositor's event stream and
--- what to make of it (see the README for the full interface):
+-- An adapter is a module returning the compositor's event stream and
+-- what to make of it (see the README for the full interface). It is
+-- found along the plugin search path as `require` finds modules:
+-- `workspaces.<name>`, then `<name>` (`sway.lua` in
+-- `~/.config/wl-shell/plugins/` is `adapter = "sway"`):
 --
 --   return {
 --     command = { "umbriel", "subscribe", "outputs,workspaces,windows" },
@@ -1095,6 +1098,27 @@ local function rerun()
 	start()
 end
 
+-- The file of the adapter `name`: the module `workspaces.<name>` along
+-- the search path, else `<name>`; or nil and why not.
+local function find_adapter(name)
+	if name:find("[/~]") or name:find("%.lua$") then
+		return nil,
+			"adapter = " .. string.format("%q", name)
+				.. ": adapters are module names now: put the file on the plugin search path"
+				.. " (~/.config/wl-shell/plugins/) and name it without `.lua`"
+	end
+	local path = not name:find(".", 1, true) and shell.searchpath("workspaces." .. name)
+	if path then
+		return path
+	end
+	local why
+	path, why = shell.searchpath(name)
+	if not path then
+		return nil, "adapter: " .. tostring(why)
+	end
+	return path
+end
+
 local function load_adapter(path)
 	local text, err = shell.read(path)
 	if not text then
@@ -1143,7 +1167,11 @@ function P.setup(opts)
 		command_opt = opts.command
 	end
 	if type(opts.adapter) == "string" then
-		adapter_path = opts.adapter
+		adapter_path, problem = find_adapter(opts.adapter)
+		if not adapter_path then
+			print(problem)
+			return
+		end
 		adapter, problem = load_adapter(adapter_path)
 		shell.watch(adapter_path, function()
 			local m, err = load_adapter(adapter_path)

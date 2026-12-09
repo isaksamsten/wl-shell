@@ -12,9 +12,10 @@
 //! `name` runs the module `[plugin.<name>] plugin` (default: `name`),
 //! `<module>.lua` or `<module>/init.lua` along the search path
 //! (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to the config file, the
-//! folder every host shares, the data folders packages install to),
-//! else a bundled plugin (`BUNDLED`); a placement's options are its
-//! plugin table's, with its own over them.
+//! folder every host shares, the data folders packages install to); a
+//! placement's options are its plugin table's, with its own over them.
+//! No plugin is built in: they are files, in the checkout's `plugins/`,
+//! which packages install to the data folders.
 //!
 //! `Widgets` is the dock's side of the runtime: what each instance
 //! provides (the registry), its open requests, and what the widgets show
@@ -37,9 +38,8 @@
 //! configured name from the start, and the desktop entry it matched (and
 //! that entry's `StartupWMClass` and name) once the worker has looked it
 //! up (`set_app`). Plugins `require` modules along the same search path
-//! (`set_dirs`), then those every host bundles
-//! (`wl_shell_plugins::MODULES`); the plugins in `BUNDLED` are the
-//! dock's alone.
+//! (`set_dirs`), where the libraries every host's plugins share are
+//! (`shell.anim`, `shell.mpris`).
 //!
 //! The launcher's Tab levels take the launcher actions of the
 //! `[plugin.<name>]` instances (`launcher_actions`; actions.rs filters
@@ -93,7 +93,7 @@ use wl_shell_lua::{
     PopupOn, Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl,
     Span, Spans, Ticket, Tile, Topic, View,
 };
-use wl_shell_plugins::{Dirs, MODULES, Plugins, json};
+use wl_shell_plugins::{Dirs, Plugins, json};
 use wl_shell_render::icons::AppEntry;
 
 use crate::actions::{self, PluginAction, PluginRun};
@@ -104,23 +104,6 @@ use crate::banners::{self, BannerId};
 use crate::config::{Config, plugin_name_ok};
 use crate::dock;
 use crate::sources::{SourceEntry, SourceKey, Sources};
-
-/// Plugins built into the dock, by name.
-pub const BUNDLED: &[(&str, &str)] = &[
-    ("calc", include_str!("../plugins/calc.lua")),
-    ("clock", include_str!("../plugins/clock.lua")),
-    ("convert", include_str!("../plugins/convert.lua")),
-    ("player", include_str!("../plugins/player.lua")),
-    ("unread", include_str!("../plugins/unread.lua")),
-    ("calendar", include_str!("../plugins/calendar.lua")),
-    ("recent", include_str!("../plugins/recent.lua")),
-    ("downloads", include_str!("../plugins/downloads.lua")),
-    (
-        "notifications",
-        include_str!("../plugins/notifications.lua"),
-    ),
-    ("urgency", include_str!("../plugins/urgency.lua")),
-];
 
 /// How long a label may take.
 const LABEL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -191,7 +174,6 @@ fn plugins<'a>(config: &'a Config, dirs: &'a Dirs) -> Plugins<'a> {
     Plugins {
         tables: &config.plugin,
         dirs,
-        bundled: BUNDLED,
     }
 }
 
@@ -201,8 +183,8 @@ pub fn source(config: &Config, dirs: &Dirs, name: &str) -> Option<Source> {
 }
 
 /// The files to watch: each plugin's files in every folder, whether or
-/// not they exist yet (one appearing replaces the bundled plugin, or one
-/// further along the path).
+/// not they exist yet (one appearing replaces one further along the
+/// path).
 pub fn watched(config: &Config, dirs: &Dirs) -> Vec<PathBuf> {
     plugins(config, dirs).watched(names(config))
 }
@@ -467,10 +449,7 @@ pub struct Widgets {
 impl Widgets {
     /// Start the runtime; its events go to `sink`.
     pub fn start(&mut self, sink: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<()> {
-        let settings = Settings {
-            modules: MODULES,
-            ..Settings::default()
-        };
+        let settings = Settings::default();
         self.runtime = Some(Runtime::new(settings, sink)?);
         Ok(())
     }
@@ -1549,9 +1528,17 @@ mod tests {
         Dirs::with(None, &[dir.to_path_buf()], &[])
     }
 
-    /// The test plugins (`tests/plugins/`) on the search path.
+    /// The test plugins (`tests/plugins/`) on the search path, then the
+    /// checkout's (`shared`), for the libraries they `require`.
     fn test_plugins() -> Dirs {
-        on_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plugins"))
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        Dirs::with(None, &[dir.join("tests/plugins")], &[dir.join("../../plugins")])
+    }
+
+    /// The checkout's plugins (`plugins/`: the clock, the player, ...) on
+    /// the search path, as a package installs them.
+    fn shared() -> Dirs {
+        on_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins"))
     }
 
     #[test]
@@ -1559,13 +1546,12 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         // On the search path, as `$WL_SHELL_PLUGIN_PATH` puts it: a
         // plugin is `<name>.lua` or `<name>/init.lua` (a folder without
-        // one, like `urgency/`'s adapters, is not a plugin).
+        // one, like the libraries in `shell/`, is not a plugin).
         let dirs = Dirs::with(None, std::slice::from_ref(&root), &[]);
         let tables = BTreeMap::new();
         let found = Plugins {
             tables: &tables,
             dirs: &dirs,
-            bundled: &[],
         };
         let mut plugins: Vec<(String, PathBuf)> = std::fs::read_dir(&root)
             .unwrap_or_else(|err| panic!("{}: {err}", root.display()))
@@ -1585,16 +1571,20 @@ mod tests {
         );
         plugins.sort();
         plugins.dedup();
-        // Plugins in folders are packages: `<name>/init.lua`.
-        assert!(
-            (plugins.iter()).any(|(n, p)| n == "workspaces" && p.ends_with("workspaces/init.lua")),
-            "{plugins:?}"
-        );
+        // Plugins in folders are packages: `<name>/init.lua`; every one
+        // the dock used to build in is among them.
+        for name in ["workspaces", "calc", "clock", "notifications", "urgency"] {
+            let init = format!("{name}/init.lua");
+            assert!(
+                (plugins.iter()).any(|(n, p)| n == name && p.ends_with(&init)),
+                "{name}: {plugins:?}"
+            );
+        }
+        assert!(!plugins.iter().any(|(n, _)| n == "shell"));
 
         for (name, path) in plugins {
             let (send, recv) = std::sync::mpsc::channel();
             let settings = Settings {
-                modules: MODULES,
                 dirs: dirs.search.clone(),
                 ..Settings::default()
             };
@@ -1645,8 +1635,8 @@ mod tests {
         let specs = specs(&c, &dirs, &[]);
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["plugin:clock", "app:firefox", "app:foot"]);
-        // The bundled clock, since there is no file.
-        assert!(matches!(&specs[0].source, Source::Code { name, .. } if name == "clock"));
+        // The file it would be, since there is none: nothing is built in.
+        assert_eq!(specs[0].source, Source::File(dir.join("clock.lua")));
         assert_eq!(specs[0].role, Role::Plugin);
         assert_eq!(specs[1].role, Role::Widget);
         // The placement's options over the plugin table's.
@@ -1726,16 +1716,20 @@ mod tests {
             plugin = "other"
             "#,
         );
-        let dirs = Dirs::with(None, std::slice::from_ref(&dir), &[]);
-        // A user file replaces the bundled one.
-        assert!(matches!(
-            source(&c, &dirs, "clock"),
-            Some(Source::Code { .. })
-        ));
-        std::fs::write(dir.join("clock.lua"), "return {}").unwrap();
+        let installed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let dirs = Dirs::with(None, std::slice::from_ref(&dir), &[installed]);
+        // A user file replaces the installed one; nothing is built in.
+        for name in ["calc", "clock", "player", "calendar"] {
+            assert_eq!(source(&c, &Dirs::default(), name), None);
+            assert!(matches!(
+                source(&c, &dirs, name),
+                Some(Source::File(f)) if f.ends_with(format!("{name}/init.lua"))
+            ));
+        }
+        std::fs::write(dir.join("calc.lua"), "return {}").unwrap();
         assert_eq!(
-            source(&c, &dirs, "clock"),
-            Some(Source::File(dir.join("clock.lua")))
+            source(&c, &dirs, "calc"),
+            Some(Source::File(dir.join("calc.lua")))
         );
         // A table runs its `plugin`, found along the path.
         assert_eq!(
@@ -1760,7 +1754,7 @@ mod tests {
             "[app.firefox]\nwidget = 'player'\n[app.foot]\nname = ' Terminal '\nwidget = 'player'",
         );
         // Before its entry is known: its ID (and configured name).
-        let specs = specs(&c, &Dirs::default(), &[]);
+        let specs = specs(&c, &shared(), &[]);
         assert_eq!(specs[0].app, Some(AppInfo::new("firefox")));
         assert_eq!(
             specs[1].app.as_ref().unwrap().name.as_deref(),
@@ -2287,10 +2281,10 @@ mod tests {
         assert_eq!(w.banners().keys_of("plugin:light"), ["a", "b", "heard"]);
     }
 
-    /// The bundled player loads (whatever the session bus has), with its
+    /// The player loads (whatever the session bus has), with its
     /// `mpris` module.
     #[test]
-    fn the_bundled_player_loads() {
+    fn the_player_loads() {
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -2299,7 +2293,8 @@ mod tests {
         })
         .unwrap();
         let c = parse("[widget.nowplaying]\nplugin = 'player'\n[app.spotify]\nwidget = 'player'");
-        w.configure(specs(&c, &Dirs::default(), &["nowplaying".to_string()]));
+        w.set_dirs(&shared());
+        w.configure(specs(&c, &shared(), &["nowplaying".to_string()]));
         let end = Instant::now() + Duration::from_secs(5);
         let mut loaded = 0;
         while loaded < 2 {
@@ -2344,9 +2339,10 @@ mod tests {
             axis: Axis::Horizontal,
             scale: 1,
         }));
-        // Not bundled: loaded from its file under tests/.
+        // A test plugin: loaded from its file under tests/.
         let c = parse("[plugin.kitchen-sink]\n[app.demo]\nwidget = 'kitchen-sink'");
         let specs = specs(&c, &test_plugins(), &[]);
+        w.set_dirs(&test_plugins());
         w.configure(specs);
         let end = Instant::now() + Duration::from_secs(5);
         while !(w.supports_popup("demo") && w.icons().contains_key("demo")) {
@@ -2468,9 +2464,9 @@ mod tests {
         assert!(matches!(&note(&added).kind, Kind::Input { value, .. } if value.is_empty()));
     }
 
-    /// The bundled clock, through the runtime and back into the labels.
+    /// The clock, through the runtime and back into the labels.
     #[test]
-    fn the_bundled_clock_labels_its_app() {
+    fn the_clock_labels_its_app() {
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -2479,7 +2475,8 @@ mod tests {
         })
         .unwrap();
         let c = parse("[app.foot]\nwidget = { plugin = 'clock', format = 'at %Y' }");
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        w.set_dirs(&shared());
+        w.configure(specs(&c, &shared(), &[]));
         let year = std::process::Command::new("date")
             .arg("+%Y")
             .output()
@@ -2617,11 +2614,11 @@ mod tests {
         assert_eq!(slow.placeholder, actions::NO_CHOICES);
     }
 
-    /// The bundled `convert`: offered on images, not their own format,
+    /// The `convert` plugin: offered on images, not their own format,
     /// and writing the copy next to the original under a free name (with
     /// `cp` standing in for ImageMagick).
     #[test]
-    fn the_bundled_converter() {
+    fn the_converter() {
         use crate::actions::{self, Context, Does, FileType, Subject};
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
@@ -2633,7 +2630,8 @@ mod tests {
         let c = parse(
             "[plugin.convert]\ncommand = ['cp']\nnotify = false\nformats = ['png', '.JPEG', 'webp']",
         );
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        w.set_dirs(&shared());
+        w.configure(specs(&c, &shared(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let next = || recv.recv_timeout(end - Instant::now()).expect("no event");
         while w.launcher_actions().is_empty() {
@@ -2872,10 +2870,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The bundled calculator: arithmetic, functions, percentages, bases,
+    /// The calculator: arithmetic, functions, percentages, bases,
     /// units, variables and its history, through the runtime.
     #[test]
-    fn the_bundled_calculator() {
+    fn the_calculator() {
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -2883,7 +2881,8 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        w.configure(specs(&parse("[plugin.calc]"), &Dirs::default(), &[]));
+        w.set_dirs(&shared());
+        w.configure(specs(&parse("[plugin.calc]"), &shared(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         while w.launcher_sources().is_empty() {
             w.event(recv.recv_timeout(end - Instant::now()).expect("not loaded"));
@@ -3055,7 +3054,7 @@ mod tests {
         // In degrees, and with fewer digits: options.
         w.configure(specs(
             &parse("[plugin.calc]\nangle = 'deg'\nprecision = 4\ngrouping = false"),
-            &Dirs::default(),
+            &shared(),
             &[],
         ));
         loop {
@@ -3077,10 +3076,10 @@ mod tests {
         assert_eq!(ask(&mut w, "").unwrap()[0].0, "Calculator");
     }
 
-    /// The bundled clock standalone: its face, its label and its popup,
+    /// The clock standalone: its face, its label and its popup,
     /// by its item's key; on an app, neither face nor popup.
     #[test]
-    fn the_bundled_clock_stands_alone() {
+    fn the_clock_stands_alone() {
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -3094,7 +3093,8 @@ mod tests {
             scale: 1,
         }));
         let c = parse("[widget.clock]\n[app.foot]\nwidget = 'clock'");
-        w.configure(specs(&c, &Dirs::default(), &["clock".to_string()]));
+        w.set_dirs(&shared());
+        w.configure(specs(&c, &shared(), &["clock".to_string()]));
         let key = dock::widget_key("clock");
         let end = Instant::now() + Duration::from_secs(5);
         while !(w.icons().contains_key(&key) && w.labels().contains_key(&key)) {
@@ -3349,10 +3349,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The bundled clock's face, through the runtime, painted as the
+    /// The clock's face, through the runtime, painted as the
     /// worker would.
     #[test]
-    fn the_bundled_clock_draws_its_face() {
+    fn the_clock_draws_its_face() {
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -3366,7 +3366,8 @@ mod tests {
             scale: 2,
         }));
         let c = parse("[app.foot]\nwidget = { plugin = 'clock', face = true }");
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        w.set_dirs(&shared());
+        w.configure(specs(&c, &shared(), &[]));
         let end = Instant::now() + Duration::from_secs(5);
         while !w.icons().contains_key("foot") {
             let e = recv.recv_timeout(end - Instant::now()).expect("no icon");

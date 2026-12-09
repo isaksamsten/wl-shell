@@ -4,10 +4,13 @@ Shows the battery as a ring on a dock tile. The ring moves smoothly when
 the charge changes, a glint runs along it while charging, and it pulses
 red when the battery is critically low. The plugin also sends a warning
 when the battery runs low. It reads UPower's display device over D-Bus,
-so it updates only when the battery changes. The plugin is not bundled
-with wl-dock.
+so it updates only when the battery changes. The plugin comes with wl-shell, and does nothing until you add it to your config.
 
 ## Install
+
+wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,
+so with them you only need the config below. From a checkout without
+packages, copy it first.
 
 From the root of the wl-shell checkout, copy this folder (its [`init.lua`](init.lua))
 next to your wl-dock config, under `plugins/`:
@@ -45,7 +48,7 @@ time, the power draw and the energy.
 
 ## Notifications
 
-Warnings go to the bundled [`notifications`](../../apps/wl-dock/PLUGINS.md#notifications)
+Warnings go to the included [`notifications`](../../apps/wl-dock/PLUGINS.md#notifications)
 plugin, so enable it with a `[plugin.notifications]` table. Each warning
 is sent once per discharge. The critical one replaces the low one, gets
 through do not disturb, and stays until the charger is plugged in.

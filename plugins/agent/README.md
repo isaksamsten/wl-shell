@@ -1,10 +1,13 @@
 # Agent plugin for wl-dock
 
 Answer Claude Code and Codex permission prompts from the dock. The prompt
-previews the command, diff, patch, or other tool input. The plugin is not
-bundled with wl-dock.
+previews the command, diff, patch, or other tool input. The plugin comes with wl-shell, and does nothing until you add it to your config.
 
 ## Install
+
+wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,
+so with them you only need the config below. From a checkout without
+packages, copy it first.
 
 From the root of the wl-shell checkout, copy this folder (its [`init.lua`](init.lua)) next
 to your wl-dock config, under `plugins/`:
@@ -15,9 +18,7 @@ mkdir -p "$dock_config/plugins"
 cp -ri plugins/agent "$dock_config/plugins/"
 ```
 
-If you use a custom config file, use its parent directory instead. If you
-previously used the bundled version, copy the file as above and keep your
-existing settings and hooks.
+If you use a custom config file, use its parent directory instead.
 
 Add these settings to your wl-dock config (merge with any existing tables
 and keep any other allowed topics):
@@ -113,7 +114,7 @@ wl-dock isn't running, the prompt is dismissed (`wl-dock area --dismiss`),
 or the request times out. `wl-dock ask` times out after 300 seconds by
 default, before the hooks' 600-second limit. No answer is not approval.
 
-With the bundled [`notifications`](../../apps/wl-dock/PLUGINS.md#notifications)
+With the included [`notifications`](../../apps/wl-dock/PLUGINS.md#notifications)
 plugin enabled, decisions go into its history and `agent.notify` messages
 appear as notifications. Without it, `agent.notify` lights up the dock.
 **Terminal** and notification clicks look for a terminal window whose title

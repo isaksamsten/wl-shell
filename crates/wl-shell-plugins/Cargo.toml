@@ -1,6 +1,6 @@
 [package]
 name = "wl-shell-plugins"
-description = "Finding wl-shell-lua plugins and their options from a host's config: [plugin.<name>] tables, plugins/ folders, bundled plugins"
+description = "Finding wl-shell-lua plugins and their options from a host's config: [plugin.<name>] tables, plugins/ folders and the search path"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

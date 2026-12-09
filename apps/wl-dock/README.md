@@ -85,7 +85,7 @@ Tab on a file or application shows what you can do with it. Lua plugins can
 add their own actions there, and searches of their own behind a trigger
 character (say, `>` for SSH hosts); see
 [PLUGINS.md](PLUGINS.md#launcher-actions) and
-[launcher sources](PLUGINS.md#launcher-sources). The bundled `calc` is one:
+[launcher sources](PLUGINS.md#launcher-sources). The included `calc` is one:
 with `[plugin.calc]` in the config, `=` followed by `2^10`, `sqrt 2`,
 `15% of 80`, `0xff in bin` or `10 km in mi` shows the result as you type,
 and Enter copies it.
@@ -385,7 +385,7 @@ https://github.com/user-attachments/assets/91522fbc-8969-4ef7-8cc0-24655f02054d
 A widget is a Lua plugin that sits behind an app's item, where it can replace
 the app's label and icon, make its tile longer and add a popup shown on hover.
 It can also be an item of its own that you pin with `wl-dock pin @<name>`.
-The bundled plugins include `clock`, `player` for MPRIS playback,
+The plugins that come with wl-shell include `clock`, `player` for MPRIS playback,
 `unread` for apps that publish a launcher count, progress or urgency over D-Bus,
 `downloads` for a browser's download progress and finished downloads, `convert`,
 which adds Convert image… to the launcher's actions on images, and `calc`, a
@@ -417,15 +417,17 @@ budget = 1000000               # Lua instructions per hook call
 Your own plugins go in `~/.config/wl-dock/plugins/`, or in
 `~/.config/wl-shell/plugins/` to share them with wl-wallpaper's desktop
 widgets, as `<name>.lua` or as a folder with `<name>/init.lua`; packages
-install them to `/usr/share/wl-shell/plugins/`. They reload when you save
-them. Set `WL_SHELL_PLUGIN_PATH` to folders that come first, such as a
-checkout's `plugins/`, while you work on them. See [PLUGINS.md](PLUGINS.md)
-for the widget settings, the bundled plugins' options, and a guide and
+install them to `/usr/share/wl-shell/plugins/`, with the included ones (no
+plugin is built into the dock). They reload when you save them. Set
+`WL_SHELL_PLUGIN_PATH` to folders that come first, such as a checkout's
+`plugins/`, while you work on them, or to run the dock from a checkout
+without packages. See [PLUGINS.md](PLUGINS.md)
+for the widget settings, the included plugins' options, and a guide and
 reference for writing plugins.
 
 ### Notifications
 
-The bundled `notifications` plugin is a notification server, in place of
+The included `notifications` plugin is a notification server, in place of
 mako, dunst or swaync (stop yours first: only one program can own the
 name). Notifications rise out of the dock as banners, stack above it, and
 go into a history that opens out of the dock, with do not disturb. The

@@ -1,7 +1,7 @@
 # Control center plugin for wl-dock
 
 A control center on a dock tile, in the spirit of noctalia's and GNOME's
-quick settings. The plugin is not bundled with wl-dock.
+quick settings. The plugin comes with wl-shell, and does nothing until you add it to your config.
 
 - **The tile** is a small copy of the panel. The Wi-Fi signal, Bluetooth
   (with a dot for each connected device) and the battery's charge are
@@ -37,13 +37,17 @@ quick settings. The plugin is not bundled with wl-dock.
 | Battery           | UPower                                                                            |
 | Session           | logind; logging out asks niri, Hyprland or Sway, else ends the session            |
 | Dark style        | The settings portal (`color-scheme`), set with `gsettings`                        |
-| Do not disturb    | The bundled [`notifications`](../../apps/wl-dock/PLUGINS.md#notifications) plugin |
+| Do not disturb    | The included [`notifications`](../../apps/wl-dock/PLUGINS.md#notifications) plugin |
 | Keep awake        | `systemd-inhibit --what=idle`                                                     |
 
 A part whose source isn't there leaves its tiles and sections out or
 says so. For example, without NetworkManager there is no Wi-Fi tile.
 
 ## Install
+
+wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,
+so with them you only need the config below. From a checkout without
+packages, copy it first.
 
 From the root of the wl-shell checkout, copy this folder (its [`init.lua`](init.lua))
 next to your wl-dock config, under `plugins/`:
@@ -228,7 +232,7 @@ and mice pair without one.
 - **Wi-Fi or Bluetooth switches do nothing.** polkit decides whether
   you may change them. A local, active session normally may. The panel
   shows the error.
-- **No do not disturb tile.** It needs the bundled `notifications`
+- **No do not disturb tile.** It needs the included `notifications`
   plugin (`[plugin.notifications]`).
 - **No brightness slider.** There is no backlight under
   `/sys/class/backlight` (a desktop monitor), or `brightness = false`.

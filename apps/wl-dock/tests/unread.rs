@@ -1,4 +1,4 @@
-//! The bundled unread plugin against Unity LauncherEntry updates on a
+//! The unread plugin against Unity LauncherEntry updates on a
 //! private bus (skipped without `dbus-daemon`): the count badge, the
 //! progress arc, the urgent badge, updates for other apps, and the
 //! publisher going away.
@@ -17,7 +17,7 @@ use wl_shell_lua::{
 };
 use zbus::zvariant::Value;
 
-const UNREAD: &str = include_str!("../plugins/unread.lua");
+const UNREAD: &str = include_str!("../../../plugins/unread/init.lua");
 const WAIT: Duration = Duration::from_secs(10);
 const URI: &str = "application://chat.desktop";
 

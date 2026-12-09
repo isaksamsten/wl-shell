@@ -6,9 +6,8 @@
 //! plugin` (default: `<name>`), `<module>.lua` or `<module>/init.lua`
 //! along the search path (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to
 //! the config file, the folder every host shares, the data folders
-//! packages install to),
-//! else the bundled ones (`BUNDLED`); `require` looks along the same
-//! path (`set_dirs`). A placement's options are its plugin table's, with
+//! packages install to); nothing is built in. `require` looks along the
+//! same path (`set_dirs`). A placement's options are its plugin table's, with
 //! its own over them. The runtime only exists while there are placements
 //! (the app starts and stops it): without widgets, no threads and no Lua.
 //!
@@ -47,12 +46,9 @@ use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
     Event, Frame, InstanceSpec, Reply, RequestId, RequestKind, Role, Runtime, Settings, Ticket,
 };
-use wl_shell_plugins::{Dirs, MODULES, Plugins};
+use wl_shell_plugins::{Dirs, Plugins};
 
 use crate::config::Config;
-
-/// Plugins built into wl-wallpaper, by name.
-pub const BUNDLED: &[(&str, &str)] = &[];
 
 /// How long a tree may take; a crossfade waits for widgets this long at
 /// most.
@@ -71,7 +67,6 @@ fn plugins<'a>(config: &'a Config, dirs: &'a Dirs) -> Plugins<'a> {
     Plugins {
         tables: &config.plugin,
         dirs,
-        bundled: BUNDLED,
     }
 }
 
@@ -102,8 +97,7 @@ pub fn specs(config: &Config, dirs: &Dirs) -> Vec<InstanceSpec> {
 }
 
 /// The plugin files to watch, whether or not they exist yet (one
-/// appearing replaces the bundled plugin, or one further along the
-/// path).
+/// appearing replaces one further along the path).
 pub fn watched(config: &Config, dirs: &Dirs) -> Vec<PathBuf> {
     if !config.widgets.enabled {
         return Vec::new();
@@ -167,7 +161,6 @@ impl Widgets {
             threads: 2,
             host: "wallpaper",
             without: WITHOUT,
-            modules: MODULES,
             ..Settings::default()
         };
         self.runtime = Some(Runtime::new(settings, sink)?);

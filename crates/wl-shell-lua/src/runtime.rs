@@ -143,9 +143,6 @@ pub struct Settings {
     pub without: &'static [&'static str],
     /// Bytes of memory per state.
     pub memory: usize,
-    /// Modules `require` finds when no folder of `dirs` has them:
-    /// (name, code).
-    pub modules: &'static [(&'static str, &'static str)],
     /// The search path `require` looks along (as Lua's `package.path`
     /// with `?.lua;?/init.lua`; see [`crate::modules`]), until
     /// [`Runtime::set_dirs`] changes it.
@@ -160,7 +157,6 @@ impl Default for Settings {
             host: "dock",
             memory: 64 << 20,
             without: &[],
-            modules: &[],
             dirs: Vec::new(),
         }
     }

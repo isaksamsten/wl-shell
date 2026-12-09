@@ -459,12 +459,19 @@ fn item_scrolling() {
 }
 
 #[test]
-fn bundled_modules_and_the_clock() {
+fn modules_load_once_and_the_clock() {
+    let dir = std::env::temp_dir().join(format!("wl-shell-lua-greet-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("greet.lua"),
+        "return { hi = function() return 'hi' end }",
+    )
+    .unwrap();
     let (send, recv) = channel();
     let send = Mutex::new(send);
     let settings = Settings {
         threads: 1,
-        modules: &[("greet", "return { hi = function() return 'hi' end }")],
+        dirs: vec![dir.clone()],
         ..Settings::default()
     };
     let rt = Runtime::new(settings, move |e| {
@@ -484,11 +491,12 @@ fn bundled_modules_and_the_clock() {
     )]);
     loaded(&recv, "a");
     assert_eq!(label(&rt, &recv, "a"), Ok(Some("hi".into())));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `require` looks along the search path as Lua does (`?.lua`, then
-/// `?/init.lua`), then the bundled modules; not in the plugin's folder,
-/// unless that is on the path.
+/// `?/init.lua`), and nowhere else: not in the plugin's folder, unless
+/// that is on the path, and nothing is built in.
 #[test]
 fn modules_along_the_search_path() {
     let root = std::env::temp_dir().join(format!("wl-shell-lua-dirs-{}", std::process::id()));
@@ -505,7 +513,6 @@ fn modules_along_the_search_path() {
     let send = Mutex::new(send);
     let settings = Settings {
         threads: 1,
-        modules: &[("b", "return 'bundled'"), ("c", "return 'bundled'")],
         dirs: vec![first.clone(), second.clone()],
         ..Settings::default()
     };
@@ -517,9 +524,16 @@ fn modules_along_the_search_path() {
     std::fs::write(
         &path,
         "local got = table.concat({ require('pkg'), require('pkg.private.color'),
-                                    require('b'), require('c') }, ',')
+                                    require('b') }, ',')
          assert(not pcall(require, 'a'))
+         assert(not pcall(require, 'c'))
          assert(not pcall(require, '../a'))
+         -- Where `require` finds a module, without loading it.
+         local found = shell.searchpath('pkg.private.color')
+         assert(found:find('pkg/private/color.lua', 1, true), found)
+         local none, why = shell.searchpath('c')
+         assert(none == nil and why:find('no module \"c\"', 1, true), why)
+         assert(shell.searchpath('../a') == nil)
          return { label = function() return got end }",
     )
     .unwrap();
@@ -530,14 +544,14 @@ fn modules_along_the_search_path() {
     loaded(&recv, "p");
     assert_eq!(
         label(&rt, &recv, "p"),
-        Ok(Some("first,private,second,bundled".into()))
+        Ok(Some("first,private,second".into()))
     );
     // Another path: the instance starts again, along it.
     rt.set_dirs(vec![second.clone(), first.clone()]);
     loaded(&recv, "p");
     assert_eq!(
         label(&rt, &recv, "p"),
-        Ok(Some("second,private,second,bundled".into()))
+        Ok(Some("second,private,second".into()))
     );
     std::fs::remove_dir_all(&root).unwrap();
 }

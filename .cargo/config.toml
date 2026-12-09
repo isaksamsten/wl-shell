@@ -1,0 +1,5 @@
+# Builds run from the checkout find its plugins (`cargo run -p wl-dock`):
+# installed ones come from /usr/share/wl-shell/plugins. A value already in
+# the environment wins.
+[env]
+WL_SHELL_PLUGIN_PATH = { value = "plugins", relative = true }

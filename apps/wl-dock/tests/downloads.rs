@@ -1,4 +1,4 @@
-//! The bundled downloads plugin watching a folder: Firefox's `.part` and
+//! The downloads plugin watching a folder: Firefox's `.part` and
 //! Chromium's `.crdownload` files show as downloads in progress, with a
 //! disc at the icon's corner that turns, fills or waits; a finished one
 //! lists in the popup, opens on a click and shows in its folder through
@@ -18,11 +18,10 @@ use wl_shell_lua::ui::{Drive, Kind, Node};
 use wl_shell_lua::{
     AppInfo, Axis, Event, InstanceSpec, Reply, RequestKind, Role, Runtime, Settings, Source, Tile,
 };
-use wl_shell_plugins::MODULES;
 use zbus::interface;
 use zbus::zvariant::Value;
 
-const DOWNLOADS: &str = include_str!("../plugins/downloads.lua");
+const DOWNLOADS: &str = include_str!("../../../plugins/downloads/init.lua");
 const WAIT: Duration = Duration::from_secs(10);
 
 fn texts(tree: &Node) -> Vec<String> {
@@ -149,7 +148,7 @@ fn start_with(app: Option<AppInfo>, options: serde_json::Value) -> Plugin {
     let send = Mutex::new(send);
     let settings = Settings {
         threads: 2,
-        modules: MODULES,
+        dirs: vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
         ..Settings::default()
     };
     let rt = Runtime::new(settings, move |e| {

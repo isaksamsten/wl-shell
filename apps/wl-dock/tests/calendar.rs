@@ -1,4 +1,4 @@
-//! The bundled calendar plugin against a fake Evolution Data Server on a
+//! The calendar plugin against a fake Evolution Data Server on a
 //! private bus (skipped without `dbus-daemon`): the calendars to show come
 //! from the source registry, their events from a view, and the view's
 //! changes show up; times in other zones are read in them, including a
@@ -19,7 +19,7 @@ use wl_shell_lua::{
 use zbus::interface;
 use zbus::zvariant::OwnedObjectPath;
 
-const CALENDAR: &str = include_str!("../plugins/calendar.lua");
+const CALENDAR: &str = include_str!("../../../plugins/calendar/init.lua");
 const WAIT: Duration = Duration::from_secs(10);
 const SOURCES: &str = "/org/gnome/evolution/dataserver/SourceManager";
 const VIEW_IFACE: &str = "org.gnome.evolution.dataserver.CalendarView";

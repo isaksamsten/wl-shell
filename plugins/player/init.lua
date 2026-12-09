@@ -24,7 +24,7 @@
 -- title (and when extra-wide, the artist) next to the cover.
 
 local ui, theme = shell.ui, shell.theme
-local mpris = require("mpris")
+local mpris = require("shell.mpris")
 
 local P = {}
 local p, watcher, ticking

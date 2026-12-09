@@ -1,6 +1,7 @@
--- Drawing animated canvases: a module every host bundles (`require 'anim'`).
+-- Drawing animated canvases: a library for every host's plugins
+-- (`require 'shell.anim'`).
 --
---   local anim = require 'anim'
+--   local anim = require 'shell.anim'
 --   ui.canvas({ key = "busy", frames = 24, loop = 1.2, draw = anim.spinner({}) })
 --   ui.canvas({ key = "done", frames = 60, value = p, transition = 300, draw = anim.ring({}) })
 --   ui.canvas({ key = "rec", frames = 16, loop = 0.8, mirror = true, draw = anim.pulse({}) })
