@@ -674,7 +674,7 @@ local chosen -- the bus name of the player followed last
 local track_timer, track_pending
 
 local function media_start()
-	local ok, mpris = pcall(require, "mpris")
+	local ok, mpris = pcall(require, "shell.mpris")
 	if not ok then
 		print("osd: " .. tostring(mpris))
 		return
