@@ -22,6 +22,16 @@
 //! if any, so glass changes with the fade; a widget with glass waits
 //! while its wallpaper's glass is on its way, and isn't moved before it
 //! is painted where it goes.
+//!
+//! The pointer: the root takes it only at the widgets that do (a node
+//! that takes the pointer or hovers, or `on_click` or `on_scroll`), as
+//! shown, so a click beside them isn't the wallpaper's. Events go to the
+//! widget under the pointer, or the one a button is held on
+//! (pointer.rs), in its tree's coordinates: its `TreeView` keeps hover,
+//! presses, drags and scroll areas, and what its nodes' handlers are to
+//! hear goes to the plugin (`Widgets::interact`), with an activation
+//! token for clicks. A click or the wheel outside its nodes goes to its
+//! `on_click(button, output)` or `on_scroll(dir, output)`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{RegistrationToken, channel};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::wlr_layer::{LayerSurface, LayerSurfaceConfigure};
 use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 use wl_shell_config::desktop::DesktopScheme;
@@ -40,9 +51,11 @@ use wl_shell_core::{Core, Program, Shell};
 use wl_shell_daemon::{Incoming, Listener, Reply};
 use wl_shell_log::{info, warn};
 use wl_shell_lua::Frame;
+use wl_shell_lua::channel::{Activation, PopupEvent};
 use wl_shell_render::Image;
 use wl_shell_render::ui::{self, BoxVariant, Kind as NodeKind};
 use wl_shell_render::worker::{Assets, Done};
+use wl_shell_ui::IRect;
 use wl_shell_ui::cache::{color_buffer, shm_buffer};
 use wl_shell_ui::tree::{TreeStyle, TreeView};
 
@@ -51,6 +64,7 @@ use crate::contrast::{self, Backdrop, Dim};
 use crate::desktop::{self, Align, Anchor, Laid};
 use crate::ipc::WallpaperRequest;
 use crate::loader::{Blur, Key, Loaded, Loader};
+use crate::pointer::{self, DeskId, Pointer};
 use crate::resolve::{Source, Wallpaper, resolve};
 use crate::state::{self, State, Value};
 use crate::surface::{Buffer, Content, Kind, OutputSurface, Shown, Staged};
@@ -142,6 +156,8 @@ pub struct WlWallpaper {
     sizes: HashMap<(String, String), (f64, f64)>,
     /// The config's placements changed (or their files): run them again.
     reconfigure: bool,
+    /// The pointer over the widgets.
+    pointer: Pointer,
 }
 
 impl WlWallpaper {
@@ -170,6 +186,7 @@ impl WlWallpaper {
             plugin_watches: Vec::new(),
             sizes: HashMap::new(),
             reconfigure: true,
+            pointer: Pointer::default(),
         }
     }
 
@@ -862,10 +879,13 @@ impl WlWallpaper {
         for out in &mut self.outs {
             let shown = out.desks.iter().any(|d| d.view.is_some());
             out.desks.clear();
-            if shown && let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper) {
+            if let Some(s) = (out.surfaces.iter_mut()).find(|s| s.kind == Kind::Wallpaper)
+                && (s.set_input(Vec::new()) || shown)
+            {
                 s.commit_root();
             }
         }
+        self.pointer = Pointer::default();
         for token in self
             .widget_sources
             .drain(..)
@@ -1164,15 +1184,142 @@ impl WlWallpaper {
                 }
                 present_desks(&mut out.desks, true);
                 let staged = surface.staged.take().expect("staged");
+                surface.set_input(input_rects(&out.desks, &self.widgets));
                 surface.present(staged.shown, staged.transition, &core.qh);
                 flush_desks(&mut out.desks);
                 continue;
             }
-            if present_desks(&mut out.desks, false) || gone {
+            let presented = present_desks(&mut out.desks, false) || gone;
+            // Where they take the pointer, with where they are.
+            let input = surface.set_input(input_rects(&out.desks, &self.widgets));
+            if presented || input {
                 surface.commit_root();
+            }
+            if presented {
                 flush_desks(&mut out.desks);
             }
         }
+    }
+
+    // -- the pointer -------------------------------------------------------
+
+    /// A pointer event on a wallpaper's root: to the widget it is for
+    /// (see `pointer.rs`), in its tree's coordinates.
+    fn pointer_event(&mut self, core: &Core<Self>, event: &PointerEvent) {
+        let Some(i) = (self.outs.iter()).position(|o| {
+            (o.surfaces.iter()).any(|s| s.kind == Kind::Wallpaper && *s.surface() == event.surface)
+        }) else {
+            return;
+        };
+        if let PointerEventKind::Leave { .. } = event.kind {
+            if let Some((desk, grabbed)) = self.pointer.left() {
+                self.leave_desk(&desk, grabbed);
+            }
+            return;
+        }
+        let (x, y) = event.position;
+        let out = &self.outs[i];
+        let under: Option<DeskId> = (desk_at(&out.desks, &self.widgets, x, y))
+            .map(|k| (out.key.clone(), out.desks[k].name.clone()));
+        let (target, left) = self.pointer.moved(under.clone());
+        if let Some(desk) = left {
+            self.leave_desk(&desk, false);
+        }
+        let released = match event.kind {
+            PointerEventKind::Release { button, .. } => Some(button),
+            _ => None,
+        };
+        self.pointer_on(core, event, i, target.as_ref(), under.as_ref());
+        // Released off the widget it was pressed on: the one under the
+        // pointer has it now.
+        if let Some(button) = released {
+            self.pointer.release(button, None);
+            if let (_, Some(desk)) = self.pointer.moved(under) {
+                self.leave_desk(&desk, false);
+            }
+        }
+    }
+
+    /// `event` on output `i`, for the widget `target` (with `under` the
+    /// one under the pointer): to its tree, and what that makes of it to
+    /// its plugin.
+    fn pointer_on(
+        &mut self,
+        core: &Core<Self>,
+        event: &PointerEvent,
+        i: usize,
+        target: Option<&DeskId>,
+        under: Option<&DeskId>,
+    ) {
+        let Some(target) = target.filter(|t| t.0 == self.outs[i].key) else {
+            return;
+        };
+        let output = self.outs[i].key.clone();
+        let Some(d) = (self.outs[i].desks.iter_mut()).find(|d| d.name == target.1) else {
+            return;
+        };
+        let instance = d.instance.clone();
+        let hooks = self.widgets.hooks(&instance).unwrap_or_default();
+        let (Some(view), Some((ax, ay))) = (d.view.as_mut(), d.at) else {
+            return;
+        };
+        let (x, y) = event.position;
+        let (lx, ly) = ((x - ax) as f32, (y - ay) as f32);
+        let mut told = None;
+        let mut click = None;
+        let mut steps = Vec::new();
+        match &event.kind {
+            PointerEventKind::Press { button, .. } => {
+                let node = *button == pointer::BTN_LEFT && view.takes_press(lx, ly);
+                self.pointer.press(target.clone(), *button, !node);
+                told = view.pointer(&event.kind, lx, ly);
+            }
+            PointerEventKind::Release { button, .. } => {
+                told = view.pointer(&event.kind, lx, ly);
+                click = (self.pointer.release(*button, under)).filter(|_| hooks.on_click);
+            }
+            PointerEventKind::Axis {
+                horizontal,
+                vertical,
+                ..
+            } if !view.takes_wheel(lx, ly) => {
+                if hooks.on_scroll {
+                    steps = self.pointer.wheel(target, horizontal, vertical);
+                }
+            }
+            _ => told = view.pointer(&event.kind, lx, ly),
+        }
+        if let Some((key, ev)) = told {
+            let activation = match ev {
+                PopupEvent::Click | PopupEvent::Link(_) | PopupEvent::Toggle(_) => {
+                    activation(core, &event.surface)
+                }
+                _ => None,
+            };
+            (self.widgets).interact(&instance, &output, key, ev, activation);
+        }
+        if let Some(button) = click {
+            let activation = activation(core, &event.surface);
+            self.widgets.click(&instance, &output, button, activation);
+        }
+        for dir in steps {
+            self.widgets.scroll(&instance, &output, dir);
+        }
+    }
+
+    /// The pointer left widget `desk`: its hover ends, and with
+    /// `grabbed`, the press on it.
+    fn leave_desk(&mut self, (key, name): &DeskId, grabbed: bool) {
+        let view = (self.outs.iter_mut())
+            .filter(|o| o.key == *key)
+            .flat_map(|o| &mut o.desks)
+            .find(|d| d.name == *name)
+            .and_then(|d| d.view.as_mut());
+        let Some(view) = view else { return };
+        if grabbed {
+            view.cancel_press();
+        }
+        view.pointer(&PointerEventKind::Leave { serial: 0 }, -1.0, -1.0);
     }
 
     // -- requests ----------------------------------------------------------
@@ -1353,6 +1500,61 @@ impl Program for WlWallpaper {
             }
         }
     }
+
+    fn pointer(&mut self, core: &mut Core<Self>, event: &PointerEvent) {
+        self.pointer_event(core, event);
+    }
+}
+
+/// An activation token for the last press on `surface`, for a handler
+/// that starts or raises something.
+fn activation(core: &Core<WlWallpaper>, surface: &WlSurface) -> Option<Activation> {
+    wl_shell_core::activation::requester(core, surface).map(Activation::new)
+}
+
+impl Desk {
+    /// Where its tree shows on its output, once it does.
+    fn shown(&self) -> Option<desktop::Rect> {
+        let (x, y) = self.at?;
+        let (w, h) = self.view.as_ref()?.size()?;
+        Some(desktop::Rect::new(x, y, w, h))
+    }
+
+    /// Whether it takes the pointer: a node of its tree does (or
+    /// hovers), or its plugin hears clicks or the wheel.
+    fn takes_pointer(&self, widgets: &Widgets) -> bool {
+        self.view.as_ref().is_some_and(|v| v.has_hits())
+            || (widgets.hooks(&self.instance)).is_some_and(|h| h.on_click || h.on_scroll)
+    }
+}
+
+/// The rects where the widgets shown take the pointer: the root's input
+/// region.
+fn input_rects(desks: &[Desk], widgets: &Widgets) -> Vec<IRect> {
+    (desks.iter())
+        .filter(|d| d.takes_pointer(widgets))
+        .filter_map(Desk::shown)
+        .map(|r| {
+            let (x, y) = (r.x.floor() as i32, r.y.floor() as i32);
+            IRect {
+                x,
+                y,
+                w: (r.x + r.w).ceil() as i32 - x,
+                h: (r.y + r.h).ceil() as i32 - y,
+            }
+        })
+        .collect()
+}
+
+/// The widget at (`x`, `y`) that takes the pointer: the one on top
+/// (the last), if they overlap.
+fn desk_at(desks: &[Desk], widgets: &Widgets, x: f64, y: f64) -> Option<usize> {
+    (0..desks.len()).rev().find(|&k| {
+        let d = &desks[k];
+        d.takes_pointer(widgets)
+            && d.shown()
+                .is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    })
 }
 
 /// Put the widgets' trees where they go on their root (all of them with

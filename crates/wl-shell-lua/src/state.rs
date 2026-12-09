@@ -104,6 +104,16 @@ fn over() -> mlua::Error {
     mlua::Error::runtime("instruction budget exceeded")
 }
 
+/// Where the handlers of a desktop tree are kept: one per output for a
+/// plugin drawn per output, so a click on one output's tree finds its
+/// own nodes.
+fn desktop_handlers(output: Option<&str>) -> String {
+    match output {
+        Some(output) => format!("desktop:{output}"),
+        None => "desktop".into(),
+    }
+}
+
 /// What the host functions of a state reach, kept in its app data.
 pub(crate) struct Host {
     pub instance: InstanceId,
@@ -461,7 +471,8 @@ impl State {
     }
 
     /// `desktop(frame)`: a desktop widget's tree, or None for nothing.
-    /// Its handlers replace the last tree's.
+    /// Its handlers replace the last tree's for the same output (see
+    /// `desktop_handlers`).
     pub fn desktop(&self, frame: &Frame) -> Outcome<Option<Node>> {
         let Some(desktop) = self.hook("desktop") else {
             return Outcome::Ok(None);
@@ -484,7 +495,10 @@ impl State {
                 .root(desktop.call::<Value>(t)?)
                 .map_err(mlua::Error::runtime)?;
             let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
-            handlers.set("desktop", builder.handlers())?;
+            handlers.set(
+                desktop_handlers(frame.output.as_deref()),
+                builder.handlers(),
+            )?;
             Ok(tree)
         })
     }
@@ -502,12 +516,13 @@ impl State {
         }
     }
 
-    /// A standalone widget's item was clicked: `on_click(button)`.
-    pub fn click(&self, button: &str) -> Outcome<()> {
+    /// A standalone widget's item was clicked, or a desktop widget on
+    /// `output` outside its nodes' handlers: `on_click(button, output)`.
+    pub fn click(&self, button: &str, output: Option<&str>) -> Outcome<()> {
         let Some(f) = self.hook("on_click") else {
             return Outcome::Ok(());
         };
-        self.enter("on_click", || f.call::<()>(button))
+        self.enter("on_click", || f.call::<()>((button, output)))
     }
 
     /// The wheel turned (or a touchpad scrolled) one step over a
@@ -644,6 +659,18 @@ impl State {
         activation: Option<crate::channel::Activation>,
     ) -> Outcome<()> {
         self.handle("popup", key, event, activation)
+    }
+
+    /// Node `key` of the desktop tree drawn for `output` (None: the one
+    /// for every output) heard `event`.
+    pub fn desktop_interaction(
+        &self,
+        output: Option<&str>,
+        key: &str,
+        event: crate::channel::PopupEvent,
+        activation: Option<crate::channel::Activation>,
+    ) -> Outcome<()> {
+        self.handle(&desktop_handlers(output), key, event, activation)
     }
 
     /// Node `key` of the tree last shown at `handlers` (`popup`, or a

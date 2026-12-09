@@ -274,6 +274,31 @@ function C.desktop(frame)
 end
 ```
 
+**Interaction.** Buttons, sliders, toggles, links, scroll areas and
+`hover` work as in wl-dock's popups, and their handlers (`on_click`,
+`on_change`, `on_commit`, `on_scroll`, …) run in the plugin; with
+`per_output = true`, each output's tree has its own. A click on the
+widget outside them goes to `on_click(button, output)` (`'left'`,
+`'middle'` or `'right'`, released on the widget it was pressed on), and
+the wheel to `on_scroll(dir, output)`, a step at a time. Only widgets
+that take the pointer (a node that does or hovers, or one of those two
+hooks) take it, and only where they are: a click beside them, or on a
+clock that has neither, is the compositor's. `ui.input` is drawn but
+takes no keys yet.
+
+```lua
+local function playerctl(...) shell.run { 'playerctl', ... } end
+function C.desktop(frame)
+  return ui.box { variant = 'glass', radius = 16, padding = 12,
+    ui.row { gap = 8,
+      ui.button { icon = 'media-skip-backward', on_click = function() playerctl('previous') end },
+      ui.button { icon = 'media-playback-start', on_click = function() playerctl('play-pause') end },
+      ui.button { icon = 'media-skip-forward', on_click = function() playerctl('next') end },
+    } }
+end
+function C.on_scroll(dir) playerctl('volume', dir == 'up' and '0.05+' or '0.05-') end
+```
+
 ```toml
 [widgets]
 enabled = true                 # false: no widgets anywhere
@@ -288,7 +313,8 @@ Lua.
 
 ## How it works
 
-Each output gets a background layer surface with no input. It shows
+Each output gets a background layer surface that takes no input but at
+its widgets. It shows
 `color` at once, then the image as soon as it is decoded and scaled,
 without a transition. Images are decoded and scaled on a worker thread, so
 the daemon never blocks, to the output's mode in pixels, so the compositor

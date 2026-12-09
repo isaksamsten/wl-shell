@@ -508,7 +508,20 @@ impl Slot {
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Click(button) => {
-                            let outcome = state.click(&button);
+                            let outcome = state.click(&button, None);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::DesktopClick { button, output } => {
+                            let outcome = state.click(&button, output.as_deref());
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::DesktopInteraction { output, key, event } => {
+                            let outcome = state.desktop_interaction(
+                                output.as_deref(),
+                                &key,
+                                event,
+                                request.activation,
+                            );
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Scroll { dir, output } => {

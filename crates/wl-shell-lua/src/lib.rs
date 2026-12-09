@@ -41,7 +41,10 @@
 //!   and the wheel (`on_scroll(dir, output)`), and an app's widget hears
 //!   `on_app()` when `dock.app` changes. A desktop widget (wl-wallpaper's)
 //!   answers `desktop(frame)` with its tree ([`Frame`]: its box, scale,
-//!   output, and the contrast of the wallpaper under it).
+//!   output, and the contrast of the wallpaper under it); its nodes hear
+//!   their events ([`RequestKind::DesktopInteraction`]), and the widget
+//!   clicks and the wheel outside them (`on_click(button, output)`,
+//!   [`RequestKind::DesktopClick`]; `on_scroll(dir, output)`).
 //! - Launcher actions: the host looks up the ones whose `when` holds for
 //!   a [`Subject`] in the [`Registry`] (in Rust), asks for an action's
 //!   `choices(s)` and runs its `run(s, choice)` (see `subject.rs`).

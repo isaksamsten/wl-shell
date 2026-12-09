@@ -1,6 +1,7 @@
 //! The Wayland runtime shared by wl-shell programs. See [`shell`] for how a
 //! program plugs in.
 
+pub mod activation;
 pub mod capture;
 pub mod dmabuf;
 pub mod dnd;

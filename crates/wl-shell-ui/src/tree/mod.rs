@@ -1220,6 +1220,25 @@ impl<P: Program> TreeView<P> {
         self.content.as_ref().is_some_and(|c| !c.hits.is_empty())
     }
 
+    /// Whether a press at (`x`, `y`) is a node's: one that takes presses
+    /// (a button, a slider, a toggle, an input, a link, `on_click`) or
+    /// swipes. Elsewhere it is the owner's.
+    pub fn takes_press(&self, x: f32, y: f32) -> bool {
+        (self.content.as_ref())
+            .is_some_and(|c| (c.hits.iter()).any(|h| (h.press || h.swipe) && h.rect.contains(x, y)))
+    }
+
+    /// Whether the wheel at (`x`, `y`) is a node's: one with `on_scroll`,
+    /// or a scroll area with more than it shows. Elsewhere it is the
+    /// owner's.
+    pub fn takes_wheel(&self, x: f32, y: f32) -> bool {
+        (self.content.as_ref()).is_some_and(|c| {
+            (c.hits.iter()).any(|h| {
+                h.rect.contains(x, y) && (h.wheel || (h.kind == "scroll" && h.content > h.rect.h))
+            })
+        })
+    }
+
     /// Whether a child control should take the press instead of dragging
     /// the banner. A clickable root may still be dragged to dismiss it.
     pub fn locks_swipe(&self, x: f32, y: f32) -> bool {

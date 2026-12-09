@@ -10,6 +10,7 @@ mod ipc;
 mod loader;
 mod options;
 mod outputs;
+mod pointer;
 mod resolve;
 mod state;
 mod surface;

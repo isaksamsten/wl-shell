@@ -20,6 +20,11 @@
 //! last tree; a plugin that fails (or has no `desktop` hook) shows
 //! nothing until it loads again, and one that never answered shows
 //! nothing.
+//!
+//! The app tells a plugin what the pointer did (`interact`: a node's
+//! event, to the handlers of the tree it happened on; `click` and
+//! `scroll`: outside them, to `on_click(button, output)` and
+//! `on_scroll(dir, output)`). Nothing waits for those answers.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wl_shell_log::warn;
+use wl_shell_lua::channel::{Activation, PopupEvent};
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
     Event, Frame, InstanceSpec, Reply, RequestId, RequestKind, Role, Runtime, Settings, Ticket,
@@ -99,12 +105,23 @@ pub fn watched(config: &Config, dir: Option<&Path>) -> Vec<PathBuf> {
 /// every output (None).
 type Slot = (String, Option<String>);
 
+/// What a loaded plugin has besides `desktop`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hooks {
+    /// One tree per output.
+    pub per_output: bool,
+    /// `on_click(button, output)`: clicks outside its nodes' handlers.
+    pub on_click: bool,
+    /// `on_scroll(dir, output)`: the wheel outside them.
+    pub on_scroll: bool,
+}
+
 /// The wallpaper's side of the plugin runtime.
 #[derive(Default)]
 pub struct Widgets {
     runtime: Option<Runtime>,
-    /// The placements loaded with a `desktop` hook: drawn per output?
-    loaded: HashMap<String, bool>,
+    /// The placements loaded with a `desktop` hook, and their hooks.
+    loaded: HashMap<String, Hooks>,
     /// What each placement is to be drawn for: (output key, frame), in
     /// output order.
     wanted: HashMap<String, Vec<(String, Frame)>>,
@@ -193,7 +210,7 @@ impl Widgets {
 
     /// The slots of `instance` and their frames, once it is loaded.
     fn slots(&self, instance: &str) -> Vec<(Slot, Frame)> {
-        let (Some(&per_output), Some(frames)) =
+        let (Some(&Hooks { per_output, .. }), Some(frames)) =
             (self.loaded.get(instance), self.wanted.get(instance))
         else {
             return Vec::new();
@@ -259,7 +276,7 @@ impl Widgets {
     }
 
     fn slot(&self, instance: &str, output: &str) -> Slot {
-        let per_output = self.loaded.get(instance).copied().unwrap_or(false);
+        let per_output = self.loaded.get(instance).is_some_and(|h| h.per_output);
         (instance.to_string(), per_output.then(|| output.to_string()))
     }
 
@@ -272,6 +289,61 @@ impl Widgets {
     pub fn waiting(&self, instance: &str, output: &str) -> bool {
         (self.tickets.get(&self.slot(instance, output)))
             .is_some_and(|t| Instant::now() <= t.deadline)
+    }
+
+    /// The hooks of `instance`, once it is loaded with a `desktop` hook.
+    pub fn hooks(&self, instance: &str) -> Option<Hooks> {
+        self.loaded.get(instance).copied()
+    }
+
+    /// Node `key` of the tree `instance` shows on `output` (its key)
+    /// heard `event`.
+    pub fn interact(
+        &self,
+        instance: &str,
+        output: &str,
+        key: String,
+        event: PopupEvent,
+        activation: Option<Activation>,
+    ) {
+        let (_, output) = self.slot(instance, output);
+        let kind = RequestKind::DesktopInteraction { output, key, event };
+        self.tell(instance, kind, activation);
+    }
+
+    /// `instance` was clicked on `output` outside its nodes' handlers,
+    /// with `button` (`"left"`, `"middle"`, `"right"`).
+    pub fn click(
+        &self,
+        instance: &str,
+        output: &str,
+        button: &str,
+        activation: Option<Activation>,
+    ) {
+        let kind = RequestKind::DesktopClick {
+            button: button.into(),
+            output: Some(output.into()),
+        };
+        self.tell(instance, kind, activation);
+    }
+
+    /// The wheel turned a step in `dir` over `instance` on `output`,
+    /// outside its nodes'.
+    pub fn scroll(&self, instance: &str, output: &str, dir: &str) {
+        let kind = RequestKind::Scroll {
+            dir: dir.into(),
+            output: Some(output.into()),
+        };
+        self.tell(instance, kind, None);
+    }
+
+    /// Tell `instance` something; nothing waits for its answer.
+    fn tell(&self, instance: &str, kind: RequestKind, activation: Option<Activation>) {
+        if self.loaded.contains_key(instance)
+            && let Some(runtime) = &self.runtime
+        {
+            runtime.request_with_activation(instance, kind, TREE_TIMEOUT, activation);
+        }
     }
 
     /// Take in a runtime event; true if trees changed.
@@ -288,7 +360,12 @@ impl Widgets {
                     return self.trees.len() != before;
                 };
                 self.warned.remove(&instance);
-                self.loaded.insert(instance.clone(), w.per_output);
+                let hooks = Hooks {
+                    per_output: w.per_output,
+                    on_click: w.on_click,
+                    on_scroll: w.on_scroll,
+                };
+                self.loaded.insert(instance.clone(), hooks);
                 // Drawn per output or not since it reloaded: the other
                 // kind's trees go; all are asked for again.
                 self.ask(&instance, true)
@@ -506,6 +583,81 @@ mod tests {
         w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
         until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
         assert!(text(w.tree(&id, "DP-1")).contains("Glass"));
+    }
+
+    /// The README's interaction example draws buttons and hears the
+    /// wheel.
+    #[test]
+    fn readme_interaction() {
+        let readme = include_str!("../README.md");
+        let at = readme.find("**Interaction.**").unwrap();
+        let from = at + readme[at..].find("```lua\n").unwrap() + "```lua\n".len();
+        let len = readme[from..].find("```").unwrap();
+        let code = format!(
+            "local ui = shell.ui\nlocal C = {{}}\n{}return C",
+            &readme[from..from + len]
+        );
+        let (mut w, recv) = start();
+        w.configure(vec![spec("player", &code)]);
+        let id = instance("player");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
+        assert!(w.hooks(&id).is_some_and(|h| h.on_scroll && !h.on_click));
+        let tree = w.tree(&id, "DP-1").unwrap();
+        let clickable = (tree.walk().into_iter()).filter(|n| n.handlers.click);
+        assert_eq!(clickable.count(), 3);
+    }
+
+    /// A node's handler hears its event on the tree it happened on;
+    /// clicks and the wheel outside go to `on_click` and `on_scroll`.
+    #[test]
+    fn interaction_reaches_the_tree_it_happened_on() {
+        let (mut w, recv) = start();
+        let code = "
+            local log = {}
+            return {
+              per_output = true,
+              desktop = function(f)
+                return shell.ui.col {
+                  shell.ui.text { table.concat(log, ',') },
+                  shell.ui.button { key = 'play', label = 'Play', on_click = function()
+                    log[#log + 1] = 'play@' .. f.output
+                    shell.redraw()
+                  end },
+                }
+              end,
+              on_click = function(btn, out) log[#log + 1] = btn .. '@' .. out; shell.redraw() end,
+              on_scroll = function(dir, out) log[#log + 1] = dir .. '@' .. out; shell.redraw() end,
+            }";
+        w.configure(vec![spec("p", code)]);
+        let id = instance("p");
+        w.want(
+            &id,
+            vec![
+                ("DP-1".into(), frame("dark", 1)),
+                ("eDP-1".into(), frame("dark", 2)),
+            ],
+        );
+        until(&mut w, &recv, |w| {
+            w.tree(&id, "DP-1").is_some() && w.tree(&id, "eDP-1").is_some()
+        });
+        assert_eq!(
+            w.hooks(&id),
+            Some(Hooks {
+                per_output: true,
+                on_click: true,
+                on_scroll: true
+            })
+        );
+        w.interact(&id, "eDP-1", "play".into(), PopupEvent::Click, None);
+        until(&mut w, &recv, |w| {
+            text(w.tree(&id, "DP-1")).contains("play@eDP-1")
+        });
+        w.click(&id, "DP-1", "right", None);
+        w.scroll(&id, "DP-1", "up");
+        until(&mut w, &recv, |w| {
+            text(w.tree(&id, "eDP-1")).contains("play@eDP-1,right@DP-1,up@DP-1")
+        });
     }
 
     #[test]

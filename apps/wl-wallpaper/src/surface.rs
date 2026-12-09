@@ -3,8 +3,8 @@
 //!
 //! ```text
 //! layer surface  (background, anchored to all edges, exclusive zone -1,
-//! │               no keyboard, no input, namespace "wl-wallpaper" or
-//! │               "wl-wallpaper-backdrop")
+//! │               no keyboard, namespace "wl-wallpaper" or
+//! │               "wl-wallpaper-backdrop"; input: only the widgets')
 //! │  buffer: single-pixel `color`, viewport → the output's size
 //! ├─ slot 0      subsurface: an output-sized opaque buffer (smaller for a
 //! │              backdrop, scaled up), or a color
@@ -19,7 +19,10 @@
 //! Desktop widgets' subsurfaces go on the root above the slots (made
 //! after them, and a raised slot is only raised above the other). A new
 //! wallpaper can wait (`staged`) for the widgets to be drawn for it, so
-//! their new colors and the fade start in one commit.
+//! their new colors and the fade start in one commit. No subsurface
+//! takes input: the root's input region is the rects of the widgets
+//! that take the pointer (none without them), so a click beside them is
+//! the compositor's, as with no widgets.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -254,6 +257,8 @@ pub struct OutputSurface {
     pub staged: Option<Staged>,
     clock: FrameClock,
     frame_pending: bool,
+    /// Where it takes the pointer: the widgets' rects, as set last.
+    input: Vec<IRect>,
 }
 
 impl OutputSurface {
@@ -305,6 +310,7 @@ impl OutputSurface {
             staged: None,
             clock: FrameClock::default(),
             frame_pending: false,
+            input: Vec::new(),
         })
     }
 
@@ -332,6 +338,29 @@ impl OutputSurface {
     pub fn commit_root(&self) {
         if self.size.is_some() {
             self.layer.wl_surface().commit();
+        }
+    }
+
+    /// Take the pointer at `rects` only (logical pixels; the widgets'),
+    /// from the next commit of the root. Whether they changed.
+    pub fn set_input(&mut self, rects: Vec<IRect>) -> bool {
+        if rects == self.input {
+            return false;
+        }
+        match Region::new(&self.g.compositor) {
+            Ok(region) => {
+                for r in &rects {
+                    region.add(r.x, r.y, r.w, r.h);
+                }
+                // Copied: the region goes at the end.
+                (self.layer.wl_surface()).set_input_region(Some(region.wl_region()));
+                self.input = rects;
+                true
+            }
+            Err(e) => {
+                warn!("input region: {e}");
+                false
+            }
         }
     }
 

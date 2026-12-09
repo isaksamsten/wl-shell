@@ -188,6 +188,21 @@ pub enum RequestKind {
     /// A desktop widget's `desktop(frame)`, answered as a
     /// [`Reply::Desktop`].
     Desktop(Frame),
+    /// Something happened to node `key` of a desktop widget's tree: the
+    /// one drawn for `output` (its `frame.output`: None for a plugin
+    /// with one tree for every output).
+    DesktopInteraction {
+        output: Option<String>,
+        key: String,
+        event: PopupEvent,
+    },
+    /// A desktop widget was clicked outside any of its nodes' handlers,
+    /// with `button` (`"left"`, `"middle"` or `"right"`), on `output`
+    /// (its connector name): its `on_click(button, output)`.
+    DesktopClick {
+        button: String,
+        output: Option<String>,
+    },
 }
 
 /// The longest topic.
@@ -275,7 +290,9 @@ impl RequestKind {
             RequestKind::Interaction { .. }
             | RequestKind::Visibility { .. }
             | RequestKind::Click(_)
-            | RequestKind::Scroll { .. } => Topic::Interaction,
+            | RequestKind::Scroll { .. }
+            | RequestKind::DesktopInteraction { .. }
+            | RequestKind::DesktopClick { .. } => Topic::Interaction,
             RequestKind::Choices { .. } => Topic::Choices,
             RequestKind::Run { .. } | RequestKind::Open { .. } => Topic::Run,
             RequestKind::Items { .. } => Topic::Items,

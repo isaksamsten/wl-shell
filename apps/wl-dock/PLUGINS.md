@@ -1521,7 +1521,9 @@ specific color, and a theme change won't need a new tree.
 
 #### Interaction
 
-Interactive nodes respond in popups, banners and areas.
+Interactive nodes respond in popups, banners and areas, and in
+wl-wallpaper's desktop widgets (see its
+[README](../wl-wallpaper/README.md#desktop-widgets)).
 
 | Node     | Handler            | Called                                    |
 | -------- | ------------------ | ----------------------------------------- |

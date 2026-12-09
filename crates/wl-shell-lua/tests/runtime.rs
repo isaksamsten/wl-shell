@@ -192,6 +192,73 @@ fn desktop_frames() {
     );
 }
 
+/// A desktop tree's nodes hear their events, each output's tree its own
+/// (`per_output`); clicks outside them go to `on_click(button, output)`.
+#[test]
+fn desktop_interaction() {
+    use wl_shell_lua::channel::PopupEvent;
+    let (rt, recv) = runtime();
+    rt.configure(vec![code(
+        "d",
+        "local log = {}
+         return {
+           per_output = true,
+           desktop = function(f)
+             return shell.ui.button { key = 'b', label = 'x', on_click = function()
+               log[#log + 1] = 'b@' .. f.output
+             end }
+           end,
+           on_click = function(btn, output) log[#log + 1] = btn .. '@' .. tostring(output) end,
+           label = function() return table.concat(log, ',') end,
+         }",
+    )]);
+    loaded(&recv, "d");
+    let ask = |kind| {
+        let ticket = rt.request("d", kind, WAIT).unwrap();
+        next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result.unwrap()),
+            _ => None,
+        })
+    };
+    for output in ["DP-1", "eDP-1"] {
+        let frame = wl_shell_lua::Frame {
+            w: 100.0,
+            h: 100.0,
+            scale: 1,
+            output: Some(output.into()),
+            scheme: "dark".into(),
+            backdrop: None,
+        };
+        assert!(matches!(
+            ask(RequestKind::Desktop(frame)),
+            Reply::Desktop(Some(_))
+        ));
+    }
+    let click = |output: &str| RequestKind::DesktopInteraction {
+        output: Some(output.into()),
+        key: "b".into(),
+        event: PopupEvent::Click,
+    };
+    assert_eq!(ask(click("DP-1")), Reply::Done);
+    assert_eq!(ask(click("eDP-1")), Reply::Done);
+    // No tree was drawn for every output: nothing hears it.
+    let shared = RequestKind::DesktopInteraction {
+        output: None,
+        key: "b".into(),
+        event: PopupEvent::Click,
+    };
+    assert_eq!(ask(shared), Reply::Done);
+    let outside = RequestKind::DesktopClick {
+        button: "right".into(),
+        output: Some("DP-1".into()),
+    };
+    assert_eq!(ask(outside), Reply::Done);
+    assert_eq!(
+        label(&rt, &recv, "d"),
+        Ok(Some("b@DP-1,b@eDP-1,right@DP-1".into()))
+    );
+}
+
 #[test]
 fn popup_handlers_run_on_the_instance() {
     let (rt, recv) = runtime();
