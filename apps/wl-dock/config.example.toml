@@ -315,7 +315,7 @@
 # widget = { plugin = "recent", apps = ["soffice"], count = 8 }
 
 #[plugin.clock]                  # Defaults for every placement of the plugin
-#path = "~/src/clock.lua"        # Optional; default lookup by name
+#plugin = "clock"                # The module it runs; default: the table's name
 #format = "%H:%M"
 
 # Launcher actions: Tab on an image in the launcher offers Convert image…

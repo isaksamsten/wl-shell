@@ -82,7 +82,7 @@ icon, or while it is failing, the item shows a placeholder.
 
 ```toml
 [plugin.clock]                 # Defaults for every placement of this plugin
-# path = "~/src/clock.lua"     # Default: the module `clock` on the search path, else bundled
+# plugin = "clock"             # The module it runs; default: the table's name
 format = "%H:%M"
 
 [widgets]
@@ -94,9 +94,7 @@ budget = 1000000               # Lua instructions per hook call; 10000–1000000
 A plugin is a Lua module: the plugin `name` is the file `require('name')`
 would load. wl-dock looks it up in this order:
 
-1. `[plugin.<name>] path`, with `~/` expanded and relative paths taken from
-   the config's folder
-2. `<name>.lua`, else `<name>/init.lua`, in the first folder of the
+1. `<name>.lua`, else `<name>/init.lua`, in the first folder of the
    search path that has either:
    1. each folder in `$WL_SHELL_PLUGIN_PATH` (separated by `:`): for
       development, a checkout's plugins over the ones installed
@@ -109,7 +107,7 @@ would load. wl-dock looks it up in this order:
    4. `wl-shell/plugins/` in `$XDG_DATA_HOME` (`~/.local/share`), then in
       each folder of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`):
       where packages install plugins
-3. the bundled plugin of that name
+2. the bundled plugin of that name
 
 A file found earlier replaces one found later, even if you create (or
 remove) it while the dock is running: a file in `wl-dock/plugins/` replaces
@@ -141,6 +139,24 @@ applied key by key on top. A plugin table also adds the plugin's
 [launcher actions](#launcher-actions) and
 [launcher sources](#launcher-sources), if it has any; its `setup(opts)`
 gets the table's options.
+
+A plugin table's name is the name it runs under; its `plugin` key picks
+the module, found as above (default: the table's name). So one module can
+run twice, with different options:
+
+```toml
+[plugin.light]
+plugin = "osd"
+key = "light"
+
+[plugin.volume]
+plugin = "osd"
+key = "volume"
+```
+
+A placement names a plugin table the same way (`widget = "light"`), and
+gets its module and options. There is no `path` key: to load a plugin
+from elsewhere, put its folder on `$WL_SHELL_PLUGIN_PATH`.
 
 ## Bundled plugins
 
@@ -312,8 +328,8 @@ wl-dock pin @calendar
 ```
 
 The plugin is [`plugins/calendar.lua`](plugins/calendar.lua). If your dock
-doesn't find it by name, copy it to `~/.config/wl-dock/plugins/` or point
-`[plugin.calendar] path` at it.
+doesn't find it by name, copy it to `~/.config/wl-dock/plugins/` or put its
+folder on `$WL_SHELL_PLUGIN_PATH`.
 
 | Option         | Default                                   | Meaning                                                                                                                                                                                                             |
 | -------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1418,10 +1434,9 @@ else `name/init.lua`, from the first folder of the
 [search path](#plugin-tables-and-global-settings) that has either
 (`require('mine.lib.util')` loads `mine/lib/util.lua`). It doesn't look
 in the plugin's own folder first, so a plugin in a folder names its helpers
-in full, and a plugin set with `[plugin.<name>] path` outside the search
-path can only `require` modules on it. If no folder has the module, it
-loads the bundled module of that name: [`mpris`](#the-mpris-module) or
-`anim` (spinners, rings, pulses and bars for animated canvases). The modules
+in full. If no folder has the module, it loads the bundled module of that
+name: [`mpris`](#the-mpris-module) or `anim` (spinners, rings, pulses and
+bars for animated canvases). The modules
 are the same in every wl-shell program that runs plugins; the bundled
 plugins are each program's own. A file of yours with a bundled module's
 name replaces it.

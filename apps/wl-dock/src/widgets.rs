@@ -8,9 +8,9 @@
 //! of a plugin with a `[plugin.<name>]` table is shared: if the plugin
 //! takes messages or owns bus names, it uses that table's state rather
 //! than one of its own, so the plugin runs once. Plugins are looked up
-//! and their options merged as in every host (wl-shell-plugins): a
-//! plugin is `[plugin.<name>] path`, else the module `<name>`
-//! (`<name>.lua` or `<name>/init.lua`) along the search path
+//! and their options merged as in every host (wl-shell-plugins): plugin
+//! `name` runs the module `[plugin.<name>] plugin` (default: `name`),
+//! `<module>.lua` or `<module>/init.lua` along the search path
 //! (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to the config file, the
 //! folder every host shares, the data folders packages install to),
 //! else a bundled plugin (`BUNDLED`); a placement's options are its
@@ -1544,6 +1544,16 @@ mod tests {
         <Config as ConfigFile>::parse(s).unwrap()
     }
 
+    /// Plugin files in `dir` alone.
+    fn on_path(dir: &Path) -> Dirs {
+        Dirs::with(None, &[dir.to_path_buf()], &[])
+    }
+
+    /// The test plugins (`tests/plugins/`) on the search path.
+    fn test_plugins() -> Dirs {
+        on_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plugins"))
+    }
+
     #[test]
     fn optional_plugins_load() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
@@ -1713,14 +1723,10 @@ mod tests {
         let c = parse(
             r#"
             [plugin.mine]
-            path = "elsewhere/mine.lua"
+            plugin = "other"
             "#,
         );
-        let base = dir.parent().unwrap();
-        let dirs = Dirs {
-            config: Some(base.to_path_buf()),
-            search: vec![dir.clone()],
-        };
+        let dirs = Dirs::with(None, std::slice::from_ref(&dir), &[]);
         // A user file replaces the bundled one.
         assert!(matches!(
             source(&c, &dirs, "clock"),
@@ -1731,11 +1737,14 @@ mod tests {
             source(&c, &dirs, "clock"),
             Some(Source::File(dir.join("clock.lua")))
         );
-        // `path` is relative to the config's folder, even if missing.
+        // A table runs its `plugin`, found along the path.
         assert_eq!(
             source(&c, &dirs, "mine"),
-            Some(Source::File(base.join("elsewhere/mine.lua")))
+            Some(Source::File(dir.join("other.lua")))
         );
+        // `path` is gone: an error, not an option.
+        let err = <Config as ConfigFile>::parse("[plugin.mine]\npath = 'x.lua'").unwrap_err();
+        assert!(err.contains("path"), "{err}");
         // Unknown: the file it would be.
         assert_eq!(
             source(&c, &dirs, "other"),
@@ -1872,12 +1881,7 @@ mod tests {
              }",
         )
         .unwrap();
-        let config = format!(
-            "[plugin.agent]\npath = '{0}/agent.lua'\n[plugin.notes]\npath = '{0}/notes.lua'\n\
-             [widget.notes]\nname = 'Notes'",
-            dir.display()
-        );
-        let c = parse(&config);
+        let c = parse("[plugin.agent]\n[plugin.notes]\n[widget.notes]\nname = 'Notes'");
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -1885,7 +1889,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        let specs = specs(&c, &Dirs::default(), &["notes".to_string()]);
+        let specs = specs(&c, &on_path(&dir), &["notes".to_string()]);
         assert!(specs.iter().any(|s| s.id == "widget:notes" && s.shared));
         w.configure(specs);
         let end = Instant::now() + Duration::from_secs(10);
@@ -2024,13 +2028,10 @@ mod tests {
             "return { label = function() return 'late' end }",
         )
         .unwrap();
-        let config = format!(
-            "[plugin.bell]\npath = '{0}/bell.lua'\n[widget.bell]\n\
-             [plugin.app]\npath = '{0}/app.lua'\n[app.foot]\nwidget = 'app'\n\
-             [plugin.late]\npath = '{0}/late.lua'\n",
-            dir.display()
-        );
-        let c = parse(&config);
+        let config = "[plugin.bell]\n[widget.bell]\n[plugin.app]\n[app.foot]\nwidget = 'app'\n\
+                      [plugin.late]\n";
+        let c = parse(config);
+        let dirs = on_path(&dir);
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -2038,7 +2039,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        let specs = specs(&c, &Dirs::default(), &["bell".to_string()]);
+        let specs = specs(&c, &dirs, &["bell".to_string()]);
         w.configure(specs.clone());
         let end = Instant::now() + Duration::from_secs(10);
         let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
@@ -2091,7 +2092,7 @@ mod tests {
         ring(&mut w, serde_json::json!({ "plugin": "late" }));
         until(&mut w, &|w| last(w).items.is_empty());
         let later = format!("{config}[app.kitty]\nwidget = 'late'\n");
-        let more = super::specs(&parse(&later), &Dirs::default(), &["bell".to_string()]);
+        let more = super::specs(&parse(&later), &dirs, &["bell".to_string()]);
         w.configure(more);
         until(&mut w, &|w| last(w).items == ["kitty"]);
         w.configure(specs.clone());
@@ -2143,10 +2144,7 @@ mod tests {
              }",
         )
         .unwrap();
-        let c = parse(&format!(
-            "[plugin.bell]\npath = '{}/bell.lua'",
-            dir.display()
-        ));
+        let c = parse("[plugin.bell]");
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -2154,7 +2152,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        w.configure(specs(&c, &on_path(&dir), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
             while !done(w) {
@@ -2220,11 +2218,10 @@ mod tests {
     /// its tree comes, and the first hears `replaced`.
     #[test]
     fn osd_slot() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugins/osd.lua");
-        let c = parse(&format!(
-            "[plugin.light]\npath = '{path}'\nkey = 'light'\n\
-             [plugin.volume]\npath = '{path}'\nkey = 'volume'"
-        ));
+        let c = parse(
+            "[plugin.light]\nplugin = 'osd'\nkey = 'light'\n\
+             [plugin.volume]\nplugin = 'osd'\nkey = 'volume'",
+        );
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -2232,7 +2229,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        w.configure(specs(&c, &test_plugins(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
             while !done(w) {
@@ -2348,14 +2345,8 @@ mod tests {
             scale: 1,
         }));
         // Not bundled: loaded from its file under tests/.
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/plugins/kitchen-sink.lua"
-        );
-        let c = parse(&format!(
-            "[plugin.kitchen-sink]\npath = '{path}'\n[app.demo]\nwidget = 'kitchen-sink'"
-        ));
-        let specs = specs(&c, &Dirs::default(), &[]);
+        let c = parse("[plugin.kitchen-sink]\n[app.demo]\nwidget = 'kitchen-sink'");
+        let specs = specs(&c, &test_plugins(), &[]);
         w.configure(specs);
         let end = Instant::now() + Duration::from_secs(5);
         while !(w.supports_popup("demo") && w.icons().contains_key("demo")) {
@@ -2514,15 +2505,8 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/plugins/launcher-actions.lua"
-        );
-        let c = parse(&format!(
-            "[plugin.launcher-actions]\npath = '{path}'\ndry = true\n\
-             [widgets]\nbudget = 1000000000"
-        ));
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        let c = parse("[plugin.launcher-actions]\ndry = true\n[widgets]\nbudget = 1000000000");
+        w.configure(specs(&c, &test_plugins(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let next = || recv.recv_timeout(end - Instant::now()).expect("no event");
         while w.launcher_actions().is_empty() {
@@ -2746,17 +2730,12 @@ mod tests {
         std::fs::write(&ssh, "Host alpha\n  User me\nHost beta *.example.com\n").unwrap();
         let notes = dir.join("notes.pdf");
         std::fs::write(&notes, "%PDF").unwrap();
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/plugins/launcher-sources.lua"
-        );
         let c = parse(&format!(
-            "[plugin.launcher-sources]\npath = '{path}'\ndry = true\n\
-             ssh_config = '{}'\nnotes = '{}'",
+            "[plugin.launcher-sources]\ndry = true\nssh_config = '{}'\nnotes = '{}'",
             ssh.display(),
             notes.display()
         ));
-        w.configure(specs(&c, &Dirs::default(), &[]));
+        w.configure(specs(&c, &test_plugins(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let next = || recv.recv_timeout(end - Instant::now()).expect("no event");
         while w.launcher_sources().is_empty() {
@@ -2880,7 +2859,7 @@ mod tests {
 
         // Invalidated (here: reloaded), the hosts are asked for again.
         std::fs::write(&ssh, "Host alpha\nHost beta\nHost gamma\n").unwrap();
-        w.reload(Path::new(path));
+        w.reload(&test_plugins().search[0].join("launcher-sources.lua"));
         loop {
             if w.event(next()).sources.is_some() {
                 break;
@@ -3297,11 +3276,9 @@ mod tests {
             "return { icon = function(tile) return dock.ui.text{ tostring(tile.output) } end }",
         )
         .unwrap();
-        let c = parse(&format!(
-            "[widget.ws]\nplugin = 'ws'\n[plugin.ws]\npath = '{0}/ws.lua'\n\
-             [widget.one]\nplugin = 'one'\n[plugin.one]\npath = '{0}/one.lua'\n",
-            dir.display()
-        ));
+        let c = parse(
+            "[widget.ws]\nplugin = 'ws'\n[plugin.ws]\n[widget.one]\nplugin = 'one'\n[plugin.one]\n",
+        );
         let (send, recv) = std::sync::mpsc::channel();
         let send = std::sync::Mutex::new(send);
         let mut w = Widgets::default();
@@ -3329,7 +3306,7 @@ mod tests {
         ]);
         w.configure(specs(
             &c,
-            &Dirs::default(),
+            &on_path(&dir),
             &["ws".to_string(), "one".to_string()],
         ));
         let (ws, one) = (dock::widget_key("ws"), dock::widget_key("one"));

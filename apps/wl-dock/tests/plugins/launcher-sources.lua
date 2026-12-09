@@ -1,6 +1,7 @@
 -- The launcher sources of PLUGINS.md's examples, for tests (not
 -- bundled): SSH hosts from `~/.ssh/config` behind `>`, and a calculator
--- behind `=`. To try it, set [plugin.launcher-sources] path to this file.
+-- behind `=`. To try it, put this folder on $WL_SHELL_PLUGIN_PATH and add
+-- [plugin.launcher-sources].
 -- Options: `ssh_config` reads another file than ~/.ssh/config; `notes`
 -- names a file offered behind `#` (a file item: Tab gives its file
 -- actions); with `dry = true`, Enter copies the command it would run

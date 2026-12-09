@@ -2,10 +2,11 @@
 //!
 //! Each `[desktop.<name>]` placement runs a state of its own
 //! (`desktop:<name>`). Plugins are looked up and their options merged as
-//! in every host (wl-shell-plugins): `[plugin.<name>] path`, else the
-//! module `<name>` (`<name>.lua` or `<name>/init.lua`) along the search
-//! path (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to the config file,
-//! the folder every host shares, the data folders packages install to),
+//! in every host (wl-shell-plugins): the module `[plugin.<name>]
+//! plugin` (default: `<name>`), `<module>.lua` or `<module>/init.lua`
+//! along the search path (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to
+//! the config file, the folder every host shares, the data folders
+//! packages install to),
 //! else the bundled ones (`BUNDLED`); `require` looks along the same
 //! path (`set_dirs`). A placement's options are its plugin table's, with
 //! its own over them. The runtime only exists while there are placements
@@ -831,7 +832,7 @@ mod tests {
     fn specs_and_lookup() {
         let c = <Config as wl_shell_config::ConfigFile>::parse(
             "[desktop.clock]\nformat = '%H'\n[desktop.agenda]\nplugin = 'calendar'\n\
-             [plugin.calendar]\npath = '/x/cal.lua'\ndays = 3\n",
+             [plugin.calendar]\nplugin = 'cal'\ndays = 3\n",
         )
         .unwrap();
         let dirs = Dirs::with(
@@ -844,18 +845,23 @@ mod tests {
         assert_eq!(ids, ["desktop:clock", "desktop:agenda"]);
         assert_eq!(specs[0].options, serde_json::json!({"format": "%H"}));
         assert_eq!(specs[1].options, serde_json::json!({"days": 3}));
-        assert_eq!(specs[1].source, Source::File("/x/cal.lua".into()));
+        assert_eq!(specs[1].source, Source::File("/c/plugins/cal.lua".into()));
         let p = PathBuf::from;
         assert_eq!(
             watched(&c, &dirs),
             [
+                p("/c/plugins/cal"),
+                p("/c/plugins/cal/init.lua"),
+                p("/c/plugins/cal.lua"),
                 p("/c/plugins/clock"),
                 p("/c/plugins/clock/init.lua"),
                 p("/c/plugins/clock.lua"),
+                p("/s/plugins/cal"),
+                p("/s/plugins/cal/init.lua"),
+                p("/s/plugins/cal.lua"),
                 p("/s/plugins/clock"),
                 p("/s/plugins/clock/init.lua"),
                 p("/s/plugins/clock.lua"),
-                p("/x/cal.lua")
             ]
         );
     }

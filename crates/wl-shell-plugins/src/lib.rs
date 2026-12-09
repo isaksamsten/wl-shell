@@ -75,10 +75,12 @@ impl TryFrom<toml::Table> for PluginConfig {
 
     fn try_from(mut options: toml::Table) -> Result<Self, String> {
         if options.contains_key("path") {
-            return Err("`path` is gone: put the plugin's folder on the search path \
+            return Err(
+                "`path` is gone: put the plugin's folder on the search path \
                  ($WL_SHELL_PLUGIN_PATH, or plugins/ next to the config), and \
                  pick its module with `plugin`"
-                .into());
+                    .into(),
+            );
         }
         let plugin = match options.remove("plugin") {
             None => None,
@@ -188,7 +190,6 @@ impl Dirs {
     /// then `back`; each folder once, where it first comes.
     pub fn with(config_path: Option<&Path>, front: &[PathBuf], back: &[PathBuf]) -> Self {
         let own = (config_path.and_then(Path::parent)).map(|c| c.join("plugins"));
-        let own = config.iter().map(|c| c.join("plugins"));
         let mut search: Vec<PathBuf> = Vec::new();
         for dir in (front.iter().cloned())
             .chain(own)
@@ -285,12 +286,13 @@ impl<'a> Plugins<'a> {
 mod tests {
     use super::*;
 
+    #[derive(Deserialize, Debug)]
+    struct Config {
+        #[serde(default)]
+        plugin: BTreeMap<String, PluginConfig>,
+    }
+
     fn tables(s: &str) -> BTreeMap<String, PluginConfig> {
-        #[derive(Deserialize)]
-        struct Config {
-            #[serde(default)]
-            plugin: BTreeMap<String, PluginConfig>,
-        }
         toml::from_str::<Config>(s).unwrap().plugin
     }
 
@@ -307,7 +309,9 @@ mod tests {
         let t = tables(
             r#"
             [plugin.mine]
-            path = "elsewhere/mine.lua"
+            plugin = "other"
+            [plugin.utc]
+            plugin = "clock"
             "#,
         );
         let dirs = Dirs::with(
@@ -337,11 +341,9 @@ mod tests {
         );
         std::fs::write(dev.join("clock.lua"), "return {}").unwrap();
         assert_eq!(p.source("clock"), Some(Source::File(dev.join("clock.lua"))));
-        // `path` is relative to the config's folder, even if missing.
-        assert_eq!(
-            p.source("mine"),
-            Some(Source::File(host.join("elsewhere/mine.lua")))
-        );
+        // A table runs its `plugin`, found the same way.
+        assert_eq!(p.source("utc"), p.source("clock"));
+        assert_eq!(p.source("mine"), Some(Source::File(dev.join("other.lua"))));
         // Unknown: the file it would be in the first folder.
         assert_eq!(p.source("other"), Some(Source::File(dev.join("other.lua"))));
         let nowhere = Dirs::default();
@@ -350,7 +352,14 @@ mod tests {
             ..p
         };
         assert_eq!(nowhere.source("other"), None);
-        let mut want = vec![host.join("elsewhere/mine.lua")];
+        let mut want = Vec::new();
+        for d in [&dev, &dir, &shared] {
+            want.extend([
+                d.join("other.lua"),
+                d.join("other/init.lua"),
+                d.join("other"),
+            ]);
+        }
         for d in [&dev, &dir, &shared] {
             want.extend([
                 d.join("clock.lua"),
@@ -359,7 +368,7 @@ mod tests {
             ]);
         }
         want.sort();
-        assert_eq!(p.watched(["mine", "clock", "../bad", "clock"]), want);
+        assert_eq!(p.watched(["mine", "clock", "../bad", "utc"]), want);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -369,7 +378,7 @@ mod tests {
         let data = PathBuf::from("/usr/share/wl-shell/plugins");
         let back = [shared.clone(), data.clone()];
         let d = Dirs::with(Some(Path::new("/c/wl-dock/config.toml")), &[], &back);
-        assert_eq!(d.config, Some(PathBuf::from("/c/wl-dock")));
+        assert_eq!(d.search[0], PathBuf::from("/c/wl-dock/plugins"));
         assert_eq!(
             d.search,
             [
@@ -404,11 +413,27 @@ mod tests {
     }
 
     #[test]
+    fn plugin_keys() {
+        let t = tables("[plugin.light]\nplugin = 'osd'\nkey = 'light'\n[plugin.osd]");
+        assert_eq!(t["light"].plugin.as_deref(), Some("osd"));
+        assert_eq!(t["light"].options, toml::toml! { key = "light" });
+        assert_eq!(t["osd"], PluginConfig::default());
+        for bad in [
+            "[plugin.x]\npath = 'x.lua'",
+            "[plugin.x]\nplugin = '../x'",
+            "[plugin.x]\nplugin = 1",
+        ] {
+            let e = toml::from_str::<Config>(bad).unwrap_err().to_string();
+            assert!(e.contains("path") || e.contains("plugin ="), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn a_placements_options_go_over_its_plugin_tables() {
         let t = tables(
             r#"
             [plugin.clock]
-            path = "x.lua"
+            plugin = "x"
             format = "%H"
             zone = "UTC"
             "#,

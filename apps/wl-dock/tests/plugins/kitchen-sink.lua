@@ -1,6 +1,7 @@
 -- Every UI component, for tests (not bundled). To try it, copy it to
--- plugins/ next to the config, or set [plugin.kitchen-sink] path, and
--- place it with [app.<id>] widget = "kitchen-sink". Set image to a local
+-- plugins/ next to the config, or put this folder on
+-- $WL_SHELL_PLUGIN_PATH, and place it with [app.<id>] widget =
+-- "kitchen-sink". Set image to a local
 -- file in the placement options to include your own picture.
 local ui = dock.ui
 local anim = require 'anim'

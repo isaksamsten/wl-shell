@@ -231,8 +231,8 @@ format = "%H:%M"               # every other key is an option for the plugin
 | `height`  | `"auto"`      | likewise                                                   |
 | `dim`     | `0`           | 0–1: darken the wallpaper behind it (lighten, where it is light), feathered |
 
-Plugins are looked up as in wl-dock: `[plugin.<name>] path`, else
-`<name>.lua` or `<name>/init.lua` in the first folder that has it of
+Plugins are looked up as in wl-dock: `<name>.lua` or `<name>/init.lua` in
+the first folder that has it of
 `$WL_SHELL_PLUGIN_PATH`, `plugins/` next to the config
 (`~/.config/wl-wallpaper/plugins/`, for this program only),
 `~/.config/wl-shell/plugins/` (the folder wl-dock looks in too), and
@@ -240,8 +240,10 @@ Plugins are looked up as in wl-dock: `[plugin.<name>] path`, else
 packages install them. `require` looks in the same folders. One file can
 give the dock an icon and a popup and the desktop a widget; a plugin
 without a `desktop` hook just shows nothing here. A `[plugin.<name>]`
-table's other keys are options for
-every placement of the plugin, under the placement's own. Widgets at one
+table's keys are options for every placement that names it, under the
+placement's own; its `plugin` key picks the module it runs (default: the
+table's name), so `[plugin.utc] plugin = "clock"` with `zone = "UTC"`
+lets placements say `plugin = "utc"`. Widgets at one
 anchor stack away from its edge in the
 order of the file. A widget is kept on its output: a large margin on a
 small output shrinks it. Outputs without a wallpaper

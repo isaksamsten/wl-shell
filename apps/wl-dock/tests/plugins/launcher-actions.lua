@@ -1,9 +1,10 @@
 -- The launcher actions of PLUGINS.md's examples, for tests (not
 -- bundled): Shrink image on images, with a choice of sizes, and Follow
--- logs on running apps. To try it, set [plugin.launcher-actions] path to
--- this file. With the option `dry = true` it copies the command it would
--- run instead of running it. A file called `stuck` gets an action whose
--- choices take two seconds, longer than the launcher waits.
+-- logs on running apps. To try it, put this folder on
+-- $WL_SHELL_PLUGIN_PATH and add [plugin.launcher-actions]. With the
+-- option `dry = true` it copies the command it would run instead of
+-- running it. A file called `stuck` gets an action whose choices take two
+-- seconds, longer than the launcher waits.
 local dry = false
 
 local function run(argv)

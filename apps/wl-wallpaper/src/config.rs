@@ -636,7 +636,7 @@ mod tests {
             output = "DP-1"
             [desktop.player]
             [plugin.clock]
-            path = "~/clock.lua"
+            plugin = "my-clock"
             format = "%H"
             [widgets]
             gap = 8
@@ -648,7 +648,8 @@ mod tests {
         assert_eq!(c.widgets.glass_blur, 40);
         assert_eq!(Widgets::default().glass_blur, 24);
         assert!(c.widgets.enabled);
-        assert_eq!(c.plugin["clock"].path.as_deref(), Some("~/clock.lua"));
+        assert_eq!(c.plugin["clock"].plugin.as_deref(), Some("my-clock"));
+        assert!(parse("[plugin.clock]\npath = '~/clock.lua'").is_err());
         let on = |i: &Ident| -> Vec<String> {
             c.placements_on(i)
                 .iter()
