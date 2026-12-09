@@ -6,13 +6,13 @@ bundled with wl-dock.
 
 ## Install
 
-From the root of the wl-shell checkout, copy [`agent.lua`](agent.lua) next
+From the root of the wl-shell checkout, copy this folder (its [`init.lua`](init.lua)) next
 to your wl-dock config, under `plugins/`:
 
 ```sh
 dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
 mkdir -p "$dock_config/plugins"
-cp -i plugins/agent/agent.lua "$dock_config/plugins/agent.lua"
+cp -ri plugins/agent "$dock_config/plugins/"
 ```
 
 If you use a custom config file, use its parent directory instead. If you

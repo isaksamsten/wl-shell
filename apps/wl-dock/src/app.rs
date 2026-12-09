@@ -1079,6 +1079,7 @@ impl WlDock {
         let dirs = wl_shell_plugins::Dirs::new(self.reloader.path().as_deref());
         self.widget_pins = pins::widgets(&self.pins);
         let specs = widgets::specs(&self.config, &dirs, &self.widget_pins);
+        self.widgets.set_dirs(&dirs);
         if self.widgets.configure(specs) {
             self.show_widget_names();
             self.show_widget_icons();
@@ -1093,17 +1094,17 @@ impl WlDock {
         for app in &apps {
             self.share_app_names(app);
         }
-        let paths = match self.config.widgets.enabled {
+        let paths = wl_shell_plugins::watch_set(match self.config.widgets.enabled {
             true => widgets::watched(&self.config, &dirs),
             false => Vec::new(),
-        };
+        });
         if paths == self.widgets.watching {
             return;
         }
         for token in self.plugin_watches.drain(..) {
             core.loop_handle.remove(token);
         }
-        for path in &paths {
+        for (path, _) in &paths {
             let p = path.clone();
             let watched = wl_shell_config::watch_file(
                 &core.loop_handle,

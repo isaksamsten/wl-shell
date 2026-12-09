@@ -487,23 +487,27 @@ fn bundled_modules_and_the_clock() {
     assert_eq!(label(&rt, &recv, "a"), Ok(Some("hi".into())));
 }
 
-/// `require` looks in the plugin's folder, then the host's folders, then
-/// the bundled modules.
+/// `require` looks along the search path as Lua does (`?.lua`, then
+/// `?/init.lua`), then the bundled modules; not in the plugin's folder,
+/// unless that is on the path.
 #[test]
-fn modules_from_the_shared_folders() {
+fn modules_along_the_search_path() {
     let root = std::env::temp_dir().join(format!("wl-shell-lua-dirs-{}", std::process::id()));
-    let (own, shared) = (root.join("own"), root.join("shared"));
-    std::fs::create_dir_all(&own).unwrap();
-    std::fs::create_dir_all(&shared).unwrap();
+    let (own, first, second) = (root.join("own"), root.join("first"), root.join("second"));
+    for dir in [&own, &first.join("pkg/private"), &second] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
     std::fs::write(own.join("a.lua"), "return 'own'").unwrap();
-    std::fs::write(shared.join("a.lua"), "return 'shared'").unwrap();
-    std::fs::write(shared.join("b.lua"), "return 'shared'").unwrap();
+    std::fs::write(first.join("pkg/init.lua"), "return 'first'").unwrap();
+    std::fs::write(first.join("pkg/private/color.lua"), "return 'private'").unwrap();
+    std::fs::write(second.join("pkg.lua"), "return 'second'").unwrap();
+    std::fs::write(second.join("b.lua"), "return 'second'").unwrap();
     let (send, recv) = channel();
     let send = Mutex::new(send);
     let settings = Settings {
         threads: 1,
         modules: &[("b", "return 'bundled'"), ("c", "return 'bundled'")],
-        dirs: vec![shared.clone()],
+        dirs: vec![first.clone(), second.clone()],
         ..Settings::default()
     };
     let rt = Runtime::new(settings, move |e| {
@@ -513,8 +517,10 @@ fn modules_from_the_shared_folders() {
     let path = own.join("p.lua");
     std::fs::write(
         &path,
-        "local got = require('a') .. ',' .. require('b') .. ',' .. require('c')
-         assert(not pcall(require, 'd'))
+        "local got = table.concat({ require('pkg'), require('pkg.private.color'),
+                                    require('b'), require('c') }, ',')
+         assert(not pcall(require, 'a'))
+         assert(not pcall(require, '../a'))
          return { label = function() return got end }",
     )
     .unwrap();
@@ -525,7 +531,14 @@ fn modules_from_the_shared_folders() {
     loaded(&recv, "p");
     assert_eq!(
         label(&rt, &recv, "p"),
-        Ok(Some("own,shared,bundled".into()))
+        Ok(Some("first,private,second,bundled".into()))
+    );
+    // Another path: the instance starts again, along it.
+    rt.set_dirs(vec![second.clone(), first.clone()]);
+    loaded(&recv, "p");
+    assert_eq!(
+        label(&rt, &recv, "p"),
+        Ok(Some("second,private,second,bundled".into()))
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -930,6 +943,8 @@ fn compile_errors_wait_for_a_reload() {
         source: Source::File(path.clone()),
         ..code("a", "")
     };
+    // Its folder on the search path, for `require`.
+    rt.set_dirs(vec![dir.clone()]);
     rt.configure(vec![spec.clone()]);
     failed(&recv, "a");
     std::fs::write(

@@ -14,13 +14,13 @@ needs neither root nor `brightnessctl`. It reads the level from
 ## Install
 
 From the root of the wl-shell checkout, copy
-[`brightness.lua`](brightness.lua) next to your wl-dock config, under
+this folder (its [`init.lua`](init.lua)) next to your wl-dock config, under
 `plugins/`:
 
 ```sh
 dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
 mkdir -p "$dock_config/plugins"
-cp -i plugins/brightness/brightness.lua "$dock_config/plugins/brightness.lua"
+cp -ri plugins/brightness "$dock_config/plugins/"
 ```
 
 Add a plugin table to your config, so that it takes messages:

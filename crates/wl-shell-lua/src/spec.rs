@@ -30,11 +30,6 @@ impl Source {
             Source::Code { name, .. } => format!("@{name}.lua (bundled)"),
         }
     }
-
-    /// The folder `require` loads modules from.
-    pub(crate) fn dir(&self) -> Option<PathBuf> {
-        self.path()?.parent().map(Path::to_path_buf)
-    }
 }
 
 /// What an instance is for.

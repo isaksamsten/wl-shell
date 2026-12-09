@@ -818,15 +818,16 @@ impl WlWallpaper {
         }
         let config_path = Config::path(self.explicit.as_deref());
         let dirs = wl_shell_plugins::Dirs::new(config_path.as_deref());
+        self.widgets.set_dirs(&dirs);
         self.widgets.configure(widgets::specs(&self.config, &dirs));
-        let paths = widgets::watched(&self.config, &dirs);
+        let paths = wl_shell_plugins::watch_set(widgets::watched(&self.config, &dirs));
         if paths == self.widgets.watching {
             return;
         }
         for token in self.plugin_watches.drain(..) {
             core.loop_handle.remove(token);
         }
-        for path in &paths {
+        for (path, _) in &paths {
             let p = path.clone();
             let watched = wl_shell_config::watch_file(
                 &core.loop_handle,

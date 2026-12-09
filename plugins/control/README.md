@@ -45,13 +45,13 @@ says so. For example, without NetworkManager there is no Wi-Fi tile.
 
 ## Install
 
-From the root of the wl-shell checkout, copy [`control.lua`](control.lua)
+From the root of the wl-shell checkout, copy this folder (its [`init.lua`](init.lua))
 next to your wl-dock config, under `plugins/`:
 
 ```sh
 dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
 mkdir -p "$dock_config/plugins"
-cp -i plugins/control/control.lua "$dock_config/plugins/control.lua"
+cp -ri plugins/control "$dock_config/plugins/"
 ```
 
 Add a plugin table and a widget table to your config, then pin it:

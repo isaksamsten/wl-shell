@@ -82,7 +82,7 @@ icon, or while it is failing, the item shows a placeholder.
 
 ```toml
 [plugin.clock]                 # Defaults for every placement of this plugin
-# path = "~/src/clock.lua"     # Default: plugins/clock.lua next to the config, else bundled
+# path = "~/src/clock.lua"     # Default: the module `clock` on the search path, else bundled
 format = "%H:%M"
 
 [widgets]
@@ -91,21 +91,44 @@ popup-delay = 300              # ms
 budget = 1000000               # Lua instructions per hook call; 10000–1000000000
 ```
 
-wl-dock looks up a plugin called `name` in this order:
+A plugin is a Lua module: the plugin `name` is the file `require('name')`
+would load. wl-dock looks it up in this order:
 
 1. `[plugin.<name>] path`, with `~/` expanded and relative paths taken from
    the config's folder
-2. `plugins/<name>.lua` next to the config file, usually
-   `~/.config/wl-dock/plugins/`: for plugins only the dock should load
-3. `$XDG_CONFIG_HOME/wl-shell/plugins/<name>.lua`, usually
-   `~/.config/wl-shell/plugins/`: the folder every wl-shell program that
-   runs plugins looks in (wl-dock, and wl-wallpaper's desktop widgets)
-4. the bundled plugin of that name
+2. `<name>.lua`, else `<name>/init.lua`, in the first folder of the
+   search path that has either:
+   1. each folder in `$WL_SHELL_PLUGIN_PATH` (separated by `:`): for
+      development, a checkout's plugins over the ones installed
+   2. `plugins/` next to the config file, usually
+      `~/.config/wl-dock/plugins/`: for plugins only the dock should load
+   3. `$XDG_CONFIG_HOME/wl-shell/plugins/`, usually
+      `~/.config/wl-shell/plugins/`: the folder every wl-shell program
+      that runs plugins looks in (wl-dock, and wl-wallpaper's desktop
+      widgets)
+   4. `wl-shell/plugins/` in `$XDG_DATA_HOME` (`~/.local/share`), then in
+      each folder of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`):
+      where packages install plugins
+3. the bundled plugin of that name
 
 A file found earlier replaces one found later, even if you create (or
 remove) it while the dock is running: a file in `wl-dock/plugins/` replaces
-a shared one of the same name, which replaces a bundled one. Plugin names
-use letters, digits, `-` and `_`.
+a shared one of the same name, which replaces an installed one, which
+replaces a bundled one. Plugin names use letters, digits, `-` and `_`.
+
+A plugin with helpers of its own is a folder: `<name>/init.lua` is the
+plugin, and it loads the rest with its full name, as in Lua
+(`require('name.lib.colors')` loads `<name>/lib/colors.lua`). See
+[Modules](#modules).
+
+To work on plugins from a checkout, put its folders first:
+
+```sh
+WL_SHELL_PLUGIN_PATH=$PWD/plugins:$PWD/apps/wl-dock/plugins wl-dock
+```
+
+Then every plugin in them, including a bundled one, loads from your copy
+and reloads when you save it.
 
 A shared plugin can serve both programs from one file: the dock asks for
 `icon`, `label` and `popup`, wl-wallpaper for `desktop`. A plugin missing
@@ -590,8 +613,14 @@ echo "urgent 0x5f2a foot" | wl-dock emit --topic urgency
 ## Optional plugins
 
 wl-shell's [`plugins/`](../../plugins) folder has plugins that aren't
-bundled, each with a README on installing and setting it up: copy the
-file to `~/.config/wl-dock/plugins/` and add its table.
+bundled, each a folder with its `init.lua` and a README on setting it up.
+Copy the folder to `~/.config/wl-shell/plugins/` (or install it to
+`/usr/share/wl-shell/plugins/`) and add its table:
+
+```sh
+mkdir -p ~/.config/wl-shell/plugins
+cp -r plugins/workspaces ~/.config/wl-shell/plugins/
+```
 
 | Plugin                                                | Does                                                                                                         |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
@@ -1381,13 +1410,28 @@ ms from the first one and delivered as one call. If the system drops events,
 A plugin can have at most 256 watches at a time. They end when the plugin
 reloads or stops, or when you call `:cancel()`.
 
-`require('name')` loads `name.lua` from the plugin's folder, where dots in
-the name are subfolders (`require('lib.util')` loads `lib/util.lua`). If
-there is no such file, it looks in the shared folder
-(`~/.config/wl-shell/plugins/`), and then loads the bundled module of that
-name: [`mpris`](#the-mpris-module) or `anim` (spinners, rings, pulses and
-bars for animated canvases). The modules are the same in every wl-shell
-program that runs plugins; the bundled plugins are each program's own.
+#### Modules
+
+`require('name')` works as in Lua with `package.path` set to
+`?.lua;?/init.lua`: dots in the name are folders, and it loads `name.lua`,
+else `name/init.lua`, from the first folder of the
+[search path](#plugin-tables-and-global-settings) that has either
+(`require('mine.lib.util')` loads `mine/lib/util.lua`). It doesn't look
+in the plugin's own folder first, so a plugin in a folder names its helpers
+in full, and a plugin set with `[plugin.<name>] path` outside the search
+path can only `require` modules on it. If no folder has the module, it
+loads the bundled module of that name: [`mpris`](#the-mpris-module) or
+`anim` (spinners, rings, pulses and bars for animated canvases). The modules
+are the same in every wl-shell program that runs plugins; the bundled
+plugins are each program's own. A file of yours with a bundled module's
+name replaces it.
+
+Libraries that several plugins share are modules like any other: put
+`colors.lua` (or `colors/init.lua`) in a folder of the search path and
+`require('colors')`. Each plugin loads its own copy, so plugins share code
+but not state; to share state, send [messages](#messages). Editing a
+module doesn't reload the plugins that use it: save a plugin's own file to
+reload it.
 
 #### Time zones
 

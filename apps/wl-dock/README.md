@@ -414,9 +414,12 @@ popup-delay = 300
 budget = 1000000               # Lua instructions per hook call
 ```
 
-Your own plugins go in `~/.config/wl-dock/plugins/<name>.lua`, or in
-`~/.config/wl-shell/plugins/<name>.lua` to share them with wl-wallpaper's
-desktop widgets, and reload when you save them. See [PLUGINS.md](PLUGINS.md)
+Your own plugins go in `~/.config/wl-dock/plugins/`, or in
+`~/.config/wl-shell/plugins/` to share them with wl-wallpaper's desktop
+widgets, as `<name>.lua` or as a folder with `<name>/init.lua`; packages
+install them to `/usr/share/wl-shell/plugins/`. They reload when you save
+them. Set `WL_SHELL_PLUGIN_PATH` to folders that come first, such as a
+checkout's `plugins/`, while you work on them. See [PLUGINS.md](PLUGINS.md)
 for the widget settings, the bundled plugins' options, and a guide and
 reference for writing plugins.
 

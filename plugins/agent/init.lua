@@ -2,7 +2,7 @@
 -- from a prompt that opens out of the dock, with a preview of what the
 -- tool would do, and its notifications as the dock's.
 --
--- Copy this file to plugins/agent.lua next to your wl-dock config.
+-- Copy this folder to plugins/agent/ next to your wl-dock config.
 -- See plugins/agent/README.md in the wl-shell repository for setup.
 --
 --   [plugin.agent]

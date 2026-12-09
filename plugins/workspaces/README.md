@@ -25,13 +25,13 @@ of the box, and other compositors through an [adapter](#adapters).
 ## Install
 
 From the root of the wl-shell checkout, copy
-[`workspaces.lua`](workspaces.lua) next to your wl-dock config, under
+this folder (its [`init.lua`](init.lua)) next to your wl-dock config, under
 `plugins/`:
 
 ```sh
 dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
 mkdir -p "$dock_config/plugins"
-cp -i plugins/workspaces/workspaces.lua "$dock_config/plugins/workspaces.lua"
+cp -ri plugins/workspaces "$dock_config/plugins/"
 ```
 
 Add a widget table to your config, then pin it:

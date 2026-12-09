@@ -147,11 +147,12 @@ pub struct Settings {
     pub without: &'static [&'static str],
     /// Bytes of memory per state.
     pub memory: usize,
-    /// Modules `require` finds after the plugin's own folder and
-    /// `dirs`: (name, code).
+    /// Modules `require` finds when no folder of `dirs` has them:
+    /// (name, code).
     pub modules: &'static [(&'static str, &'static str)],
-    /// Folders `require` looks in after the plugin's own (the folder
-    /// every host shares).
+    /// The search path `require` looks along (as Lua's `package.path`
+    /// with `?.lua;?/init.lua`; see [`crate::modules`]), until
+    /// [`Runtime::set_dirs`] changes it.
     pub dirs: Vec<std::path::PathBuf>,
 }
 
@@ -183,6 +184,8 @@ pub(crate) struct Shared {
     /// The shared placements using each plugin table's state, by its
     /// instance.
     shares: Mutex<HashMap<InstanceId, BTreeSet<InstanceId>>>,
+    /// The search path for `require` (`Runtime::set_dirs`).
+    dirs: Mutex<Arc<[std::path::PathBuf]>>,
 }
 
 #[derive(Default)]
@@ -733,12 +736,14 @@ impl Slot {
         }
         let spec = lock(&self.spec).clone();
         let app = lock(&self.app).clone().or_else(|| spec.app.clone());
+        let dirs = lock(&shared.dirs).clone();
         match State::load(
             &spec,
             app.as_ref(),
             life.epoch,
             self.link(shared),
             &shared.settings,
+            dirs,
         ) {
             Ok((state, mut caps)) => {
                 life.started = Some(Instant::now());
@@ -858,6 +863,7 @@ impl Runtime {
         let workers = settings.threads.max(1);
         let shared = Arc::new(Shared {
             sink: Box::new(sink),
+            dirs: Mutex::new(Arc::from(settings.dirs.clone())),
             settings,
             run: Mutex::default(),
             run_cv: Condvar::new(),
@@ -930,6 +936,22 @@ impl Runtime {
             if lock(&slot.spec).source.path() == Some(path) {
                 Slot::push(slot, &self.shared, Job::Start { fresh: true });
             }
+        }
+    }
+
+    /// `require` looks along `dirs` now: if that changed, every instance
+    /// restarts (what its modules are may have).
+    pub fn set_dirs(&self, dirs: Vec<std::path::PathBuf>) {
+        {
+            let mut current = lock(&self.shared.dirs);
+            if **current == *dirs {
+                return;
+            }
+            *current = Arc::from(dirs);
+        }
+        let slots = lock(&self.shared.slots);
+        for slot in slots.values() {
+            Slot::push(slot, &self.shared, Job::Start { fresh: true });
         }
     }
 

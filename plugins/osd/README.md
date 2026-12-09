@@ -31,12 +31,12 @@ takes the place of the old one.
 ## Install
 
 You need `pw-dump` (part of PipeWire) and `jq` for volume and privacy. Copy
-[`osd.lua`](osd.lua) next to your wl-dock config, under `plugins/`:
+this folder (its [`init.lua`](init.lua)) next to your wl-dock config, under `plugins/`:
 
 ```sh
 dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
 mkdir -p "$dock_config/plugins"
-cp -i plugins/osd/osd.lua "$dock_config/plugins/osd.lua"
+cp -ri plugins/osd "$dock_config/plugins/"
 ```
 
 and add its table to your config:

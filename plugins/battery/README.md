@@ -9,13 +9,13 @@ with wl-dock.
 
 ## Install
 
-From the root of the wl-shell checkout, copy [`battery.lua`](battery.lua)
+From the root of the wl-shell checkout, copy this folder (its [`init.lua`](init.lua))
 next to your wl-dock config, under `plugins/`:
 
 ```sh
 dock_config="${XDG_CONFIG_HOME:-$HOME/.config}/wl-dock"
 mkdir -p "$dock_config/plugins"
-cp -i plugins/battery/battery.lua "$dock_config/plugins/battery.lua"
+cp -ri plugins/battery "$dock_config/plugins/"
 ```
 
 Add a widget table to your config, then pin it:

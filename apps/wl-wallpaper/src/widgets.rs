@@ -2,11 +2,13 @@
 //!
 //! Each `[desktop.<name>]` placement runs a state of its own
 //! (`desktop:<name>`). Plugins are looked up and their options merged as
-//! in every host (wl-shell-plugins): `[plugin.<name>] path`, then
-//! `plugins/<name>.lua` next to the config file, then the folder every
-//! host shares (`~/.config/wl-shell/plugins`), then the bundled ones
-//! (`BUNDLED`); a placement's options are its plugin table's, with its
-//! own over them. The runtime only exists while there are placements
+//! in every host (wl-shell-plugins): `[plugin.<name>] path`, else the
+//! module `<name>` (`<name>.lua` or `<name>/init.lua`) along the search
+//! path (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to the config file,
+//! the folder every host shares, the data folders packages install to),
+//! else the bundled ones (`BUNDLED`); `require` looks along the same
+//! path (`set_dirs`). A placement's options are its plugin table's, with
+//! its own over them. The runtime only exists while there are placements
 //! (the app starts and stops it): without widgets, no threads and no Lua.
 //!
 //! `Widgets` is the wallpaper's side of the runtime, without Wayland:
@@ -99,7 +101,8 @@ pub fn specs(config: &Config, dirs: &Dirs) -> Vec<InstanceSpec> {
 }
 
 /// The plugin files to watch, whether or not they exist yet (one
-/// appearing replaces the bundled plugin).
+/// appearing replaces the bundled plugin, or one further along the
+/// path).
 pub fn watched(config: &Config, dirs: &Dirs) -> Vec<PathBuf> {
     if !config.widgets.enabled {
         return Vec::new();
@@ -147,8 +150,9 @@ pub struct Widgets {
     told_unseen: HashSet<Slot>,
     /// Plugin files changed since they were last reloaded.
     pub touched: Vec<PathBuf>,
-    /// The files watched now.
-    pub watching: Vec<PathBuf>,
+    /// The files watched now, and whether their folders were there
+    /// (`wl_shell_plugins::watch_set`).
+    pub watching: Vec<(PathBuf, bool)>,
 }
 
 impl Widgets {
@@ -164,11 +168,18 @@ impl Widgets {
             host: "wallpaper",
             without: WITHOUT,
             modules: MODULES,
-            dirs: wl_shell_plugins::shared_dir().into_iter().collect(),
             ..Settings::default()
         };
         self.runtime = Some(Runtime::new(settings, sink)?);
         Ok(())
+    }
+
+    /// `require` looks along `dirs` (restarting every plugin if that
+    /// changed); set before `configure`.
+    pub fn set_dirs(&self, dirs: &Dirs) {
+        if let Some(runtime) = &self.runtime {
+            runtime.set_dirs(dirs.search.clone());
+        }
     }
 
     /// Stop the runtime (its threads end) and forget everything.
@@ -823,19 +834,28 @@ mod tests {
              [plugin.calendar]\npath = '/x/cal.lua'\ndays = 3\n",
         )
         .unwrap();
-        let dirs = Dirs::with(Some(Path::new("/c/config.toml")), Some("/s/plugins".into()));
+        let dirs = Dirs::with(
+            Some(Path::new("/c/config.toml")),
+            &[],
+            &["/s/plugins".into()],
+        );
         let specs = specs(&c, &dirs);
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["desktop:clock", "desktop:agenda"]);
         assert_eq!(specs[0].options, serde_json::json!({"format": "%H"}));
         assert_eq!(specs[1].options, serde_json::json!({"days": 3}));
         assert_eq!(specs[1].source, Source::File("/x/cal.lua".into()));
+        let p = PathBuf::from;
         assert_eq!(
             watched(&c, &dirs),
             [
-                PathBuf::from("/c/plugins/clock.lua"),
-                PathBuf::from("/s/plugins/clock.lua"),
-                PathBuf::from("/x/cal.lua")
+                p("/c/plugins/clock"),
+                p("/c/plugins/clock/init.lua"),
+                p("/c/plugins/clock.lua"),
+                p("/s/plugins/clock"),
+                p("/s/plugins/clock/init.lua"),
+                p("/s/plugins/clock.lua"),
+                p("/x/cal.lua")
             ]
         );
     }

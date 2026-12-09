@@ -8,10 +8,12 @@
 //! of a plugin with a `[plugin.<name>]` table is shared: if the plugin
 //! takes messages or owns bus names, it uses that table's state rather
 //! than one of its own, so the plugin runs once. Plugins are looked up
-//! and their options merged as in every host (wl-shell-plugins):
-//! `[plugin.<name>] path`, then `plugins/<name>.lua` next to the config
-//! file, then the folder every host shares (`~/.config/wl-shell/plugins`),
-//! then the bundled plugins (`BUNDLED`); a placement's options are its
+//! and their options merged as in every host (wl-shell-plugins): a
+//! plugin is `[plugin.<name>] path`, else the module `<name>`
+//! (`<name>.lua` or `<name>/init.lua`) along the search path
+//! (`$WL_SHELL_PLUGIN_PATH`, `plugins/` next to the config file, the
+//! folder every host shares, the data folders packages install to),
+//! else a bundled plugin (`BUNDLED`); a placement's options are its
 //! plugin table's, with its own over them.
 //!
 //! `Widgets` is the dock's side of the runtime: what each instance
@@ -34,9 +36,10 @@
 //! An app's widget knows the app by its names (`dock.app`): its ID and
 //! configured name from the start, and the desktop entry it matched (and
 //! that entry's `StartupWMClass` and name) once the worker has looked it
-//! up (`set_app`). Plugins `require` modules from the shared folder, and
-//! those every host bundles (`wl_shell_plugins::MODULES`), when their own
-//! folder has no such file; the plugins in `BUNDLED` are the dock's alone.
+//! up (`set_app`). Plugins `require` modules along the same search path
+//! (`set_dirs`), then those every host bundles
+//! (`wl_shell_plugins::MODULES`); the plugins in `BUNDLED` are the
+//! dock's alone.
 //!
 //! The launcher's Tab levels take the launcher actions of the
 //! `[plugin.<name>]` instances (`launcher_actions`; actions.rs filters
@@ -437,8 +440,9 @@ pub struct Widgets {
     tile: Option<TileBase>,
     /// Plugin files changed since they were last reloaded.
     pub touched: Vec<PathBuf>,
-    /// The files watched now.
-    pub watching: Vec<PathBuf>,
+    /// The files watched now, and whether their folders were there
+    /// (`wl_shell_plugins::watch_set`).
+    pub watching: Vec<(PathBuf, bool)>,
     /// The launcher sources' items and search.
     sources: Sources,
     /// The open asks, by the requests that took them to their plugins.
@@ -465,11 +469,18 @@ impl Widgets {
     pub fn start(&mut self, sink: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<()> {
         let settings = Settings {
             modules: MODULES,
-            dirs: wl_shell_plugins::shared_dir().into_iter().collect(),
             ..Settings::default()
         };
         self.runtime = Some(Runtime::new(settings, sink)?);
         Ok(())
+    }
+
+    /// `require` looks along `dirs` (restarting every plugin if that
+    /// changed); set before `configure`.
+    pub fn set_dirs(&self, dirs: &Dirs) {
+        if let Some(runtime) = &self.runtime {
+            runtime.set_dirs(dirs.search.clone());
+        }
     }
 
     /// Run `specs`; true if labels, icons or spans went (their widgets
@@ -1536,19 +1547,26 @@ mod tests {
     #[test]
     fn optional_plugins_load() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-        // A plugin can be a single file or have its own folder. In a
-        // folder, only the matching entry point is loaded, not helpers.
-        let mut plugins: Vec<_> = std::fs::read_dir(&root)
+        // On the search path, as `$WL_SHELL_PLUGIN_PATH` puts it: a
+        // plugin is `<name>.lua` or `<name>/init.lua` (a folder without
+        // one, like `urgency/`'s adapters, is not a plugin).
+        let dirs = Dirs::with(None, std::slice::from_ref(&root), &[]);
+        let tables = BTreeMap::new();
+        let found = Plugins {
+            tables: &tables,
+            dirs: &dirs,
+            bundled: &[],
+        };
+        let mut plugins: Vec<(String, PathBuf)> = std::fs::read_dir(&root)
             .unwrap_or_else(|err| panic!("{}: {err}", root.display()))
             .map(|entry| entry.unwrap().path())
-            .map(|path| {
-                if path.is_dir() {
-                    path.join(path.file_name().unwrap()).with_extension("lua")
-                } else {
-                    path
+            .filter_map(|path| {
+                let name = path.file_stem()?.to_str()?.to_string();
+                match found.source(&name)? {
+                    Source::File(file) if file.is_file() => Some((name, file)),
+                    _ => None,
                 }
             })
-            .filter(|path| path.extension().is_some_and(|ext| ext == "lua") && path.is_file())
             .collect();
         assert!(
             !plugins.is_empty(),
@@ -1556,21 +1574,27 @@ mod tests {
             root.display()
         );
         plugins.sort();
+        plugins.dedup();
+        // Plugins in folders are packages: `<name>/init.lua`.
+        assert!(
+            (plugins.iter()).any(|(n, p)| n == "workspaces" && p.ends_with("workspaces/init.lua")),
+            "{plugins:?}"
+        );
 
-        for path in plugins {
+        for (name, path) in plugins {
             let (send, recv) = std::sync::mpsc::channel();
             let settings = Settings {
                 modules: MODULES,
+                dirs: dirs.search.clone(),
                 ..Settings::default()
             };
             let rt = Runtime::new(settings, move |event| {
                 let _ = send.send(event);
             })
             .unwrap();
-            let name = path.file_stem().unwrap().to_str().unwrap();
             rt.configure(vec![InstanceSpec {
-                id: plugin_instance(name),
-                plugin: name.into(),
+                id: plugin_instance(&name),
+                plugin: name.clone(),
                 source: Source::File(path.clone()),
                 role: Role::Plugin,
                 app: None,
@@ -1606,7 +1630,7 @@ mod tests {
             widget = "clock"
             "#,
         );
-        let dirs = Dirs::with(Some(Path::new("/nonexistent/config.toml")), None);
+        let dirs = Dirs::with(Some(Path::new("/nonexistent/config.toml")), &[], &[]);
         let dir = &dirs.search[0];
         let specs = specs(&c, &dirs, &[]);
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
@@ -1620,7 +1644,14 @@ mod tests {
         assert_eq!(specs[2].options["format"], "%M");
         assert_eq!(specs[2].options["zone"], "UTC");
         assert_eq!(specs[2].budget, 1_000_000);
-        assert_eq!(watched(&c, &dirs), [dir.join("clock.lua")]);
+        assert_eq!(
+            watched(&c, &dirs),
+            [
+                dir.join("clock"),
+                dir.join("clock/init.lua"),
+                dir.join("clock.lua")
+            ]
+        );
         // Off: nothing runs.
         let off = parse("[widgets]\nenabled = false\n[app.foot]\nwidget = \"clock\"");
         assert!(super::specs(&off, &dirs, &[]).is_empty());
@@ -1643,7 +1674,7 @@ mod tests {
             zone = "UTC"
             "#,
         );
-        let dirs = Dirs::with(Some(Path::new("/nonexistent/config.toml")), None);
+        let dirs = Dirs::with(Some(Path::new("/nonexistent/config.toml")), &[], &[]);
         assert_eq!(c.widget["clock"].name.as_deref(), Some("Clock"));
         assert_eq!(c.widget["clock"].popup_delay, Some(600));
         assert_eq!(c.widget["utc"].plugin_for("utc"), "clock");

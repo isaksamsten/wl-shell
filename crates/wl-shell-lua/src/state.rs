@@ -124,8 +124,8 @@ pub(crate) struct Host {
     next: AtomicU64,
     /// Running processes, killed with the state.
     pub procs: Mutex<HashMap<u64, Arc<Mutex<Child>>>>,
-    /// The plugin's folder, for `require`.
-    pub dir: Option<std::path::PathBuf>,
+    /// The search path `require` looks along (`Runtime::set_dirs`).
+    pub dirs: Arc<[std::path::PathBuf]>,
     /// What `span(s)` set.
     pub span: Mutex<Option<crate::caps::Spans>>,
     /// Loaded and set up: `span(s)` is news now.
@@ -257,13 +257,14 @@ impl Drop for State {
 
 impl State {
     /// Load `spec`'s plugin (backing `app`) and set it up (as generation
-    /// `epoch`).
+    /// `epoch`), with `dirs` as the search path for `require`.
     pub fn load(
         spec: &InstanceSpec,
         app: Option<&AppInfo>,
         epoch: u64,
         link: Link,
         settings: &Settings,
+        dirs: Arc<[std::path::PathBuf]>,
     ) -> Result<(State, Capabilities), LoadError> {
         let code = match &spec.source {
             crate::Source::File(path) => std::fs::read_to_string(path)
@@ -293,7 +294,7 @@ impl State {
             redraw: AtomicBool::new(false),
             next: AtomicU64::new(1),
             procs: Mutex::default(),
-            dir: spec.source.dir(),
+            dirs,
             span: Mutex::default(),
             loaded: AtomicBool::new(false),
             subs: Mutex::default(),
