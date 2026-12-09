@@ -1513,3 +1513,61 @@ fn glass_is_the_picture_under_it() {
         (40.0, 10.0)
     );
 }
+
+/// Glass has a light rim inside its edge, brighter at the top than at
+/// the bottom, and none inside; a `border` takes its place.
+#[test]
+fn glass_has_a_rim() {
+    let image = Arc::new(Image {
+        width: 1,
+        height: 1,
+        data: vec![0, 0, 0, 255],
+    });
+    let mut clear = Theme::default();
+    clear.set(ThemeColor::Surface, 0x00000000);
+    let paint = |border: bool| {
+        let mut tree = sized(
+            Node::new(Kind::Box {
+                variant: Some(BoxVariant::Glass),
+            }),
+            40.0,
+            20.0,
+        );
+        tree.look.radius = Some(4.0);
+        if border {
+            tree.look.border = Some(Border {
+                width: 1.0,
+                color: Color::Rgba(0xff0000ff),
+            });
+        }
+        let req = Request {
+            glass: Some(ui::Glass {
+                image: image.clone(),
+                size: (100.0, 50.0),
+                at: (0.0, 0.0),
+                align: (0.0, 0.0),
+            }),
+            ..Request::new(
+                Arc::new(tree),
+                ui::Bounds::Exact(40.0, 20.0),
+                1,
+                Arc::new(clear.clone()),
+            )
+        };
+        ui::render(&req, &mut Text::new(), &mut Fake).image
+    };
+    let img = paint(false);
+    let px = |img: &Image, x: u32, y: u32| {
+        let i = ((y * img.width + x) * 4) as usize;
+        [img.data[i], img.data[i + 1], img.data[i + 2]]
+    };
+    let (top, bottom, inside) = (px(&img, 20, 0), px(&img, 20, 19), px(&img, 20, 10));
+    assert_eq!(inside, [0, 0, 0]);
+    assert!(bottom[0] > 0, "{bottom:?}");
+    assert!(top[0] > bottom[0], "{top:?} {bottom:?}");
+    assert!(top[0] == top[1] && top[1] == top[2], "white: {top:?}");
+    // With a border: the border, not the rim.
+    let img = paint(true);
+    let top = px(&img, 20, 0);
+    assert!(top[2] > 0 && top[0] == 0 && top[1] == 0, "{top:?}");
+}

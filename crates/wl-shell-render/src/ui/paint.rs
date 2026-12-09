@@ -30,7 +30,9 @@
 //! - A glass box is the picture behind the tree (`Request::glass`: the
 //!   blurred wallpaper under a desktop widget) cut to its rect and
 //!   corners, with the theme's `surface` over it at 60% of its alpha, so
-//!   text on it reads; without a picture, it is a card.
+//!   text on it reads, and a thin light rim inside its edge, brightest at
+//!   the top, so it stands off the wallpaper (unless it has a `border`);
+//!   without a picture, it is a card.
 //!
 //! The result is an image and, per node the host tracks (interactive
 //! ones, and keyed ones with a `hover` look), its key and rect.
@@ -39,8 +41,8 @@ use std::sync::Arc;
 
 use cosmic_text::{Align as TAlign, Attrs, Buffer, Metrics, Shaping, Weight, Wrap};
 use resvg::tiny_skia::{
-    FillRule, FilterQuality, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode,
-    Stroke, Transform,
+    Color as SkColor, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint,
+    PathBuilder, Pattern, Pixmap, PixmapPaint, Point, SpreadMode, Stroke, Transform,
 };
 
 use super::canvas::{self, pixmap_of};
@@ -703,6 +705,46 @@ fn stroke_rounded(pm: &mut Pixmap, r: (f32, f32, f32, f32), radius: f32, width: 
     }
 }
 
+/// The rim of a glass box: white, this alpha at its top and its bottom.
+const GLASS_RIM: (f32, f32) = (0.32, 0.08);
+
+/// A glass box's rim: a `width` stroke inside the rounded rect `r`, white,
+/// fading from `GLASS_RIM.0` at the top to `GLASS_RIM.1` at the bottom,
+/// times `alpha`.
+fn glass_rim(pm: &mut Pixmap, r: (f32, f32, f32, f32), radius: f32, width: f32, alpha: f32) {
+    if alpha <= 0.0 || width <= 0.0 || r.2 <= width * 2.0 || r.3 <= width * 2.0 {
+        return;
+    }
+    let h = width / 2.0;
+    let Some(path) = crate::doc::rounded(r.0 + h, r.1 + h, r.2 - width, r.3 - width, radius - h)
+    else {
+        return;
+    };
+    let white = |a: f32| SkColor::from_rgba(1.0, 1.0, 1.0, (a * alpha).clamp(0.0, 1.0));
+    let (Some(top), Some(bottom)) = (white(GLASS_RIM.0), white(GLASS_RIM.1)) else {
+        return;
+    };
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(r.0, r.1),
+        Point::from_xy(r.0, r.1 + r.3),
+        vec![GradientStop::new(0.0, top), GradientStop::new(1.0, bottom)],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    let stroke = Stroke {
+        width,
+        ..Stroke::default()
+    };
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
 /// Draw `src` into the box `r` (pixels) as `fit` says, cut to a rounded
 /// rect of `radius`.
 fn draw_pixmap(
@@ -1342,6 +1384,8 @@ impl Painter<'_> {
         }
         if let Some(b) = look.border {
             stroke_rounded(pm, r, rad, b.width * s, fade(self.rgba(b.color), alpha));
+        } else if glass && self.glass.is_some() {
+            glass_rim(pm, r, rad, s, alpha);
         }
         let alpha = match enabled {
             true => alpha,

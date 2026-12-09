@@ -75,6 +75,9 @@ pub struct Meta {
     pub due: Option<Due>,
     /// Stashed paths, oldest first. Relative paths are stored as written.
     pub files: Vec<PathBuf>,
+    /// `desktop = true`: while archived, it shows on the desktop
+    /// (wl-wallpaper's `notes` widget).
+    pub desktop: bool,
 }
 
 impl Meta {
@@ -328,6 +331,12 @@ impl Note {
     /// else as it is.
     pub fn set_due(&mut self, due: Option<toml_edit::Datetime>) -> Result<(), String> {
         self.set("due", due.map(toml_edit::value))
+    }
+
+    /// Set `desktop = true`, or remove the key (false), keeping everything
+    /// else as it is.
+    pub fn set_desktop(&mut self, on: bool) -> Result<(), String> {
+        self.set("desktop", on.then(|| toml_edit::value(true)))
     }
 
     /// Add paths to the stash. Paths already present move to the end, in
@@ -649,6 +658,12 @@ fn parse_meta(toml: &str) -> Result<(Meta, Vec<String>), String> {
             Err(()) => warnings.push(
                 "due: expected a date or datetime, such as 2026-11-20 or 2026-11-20T09:00".into(),
             ),
+        }
+    }
+    if let Some(item) = doc.get("desktop") {
+        match item.as_bool() {
+            Some(on) => meta.desktop = on,
+            None => warnings.push("desktop: expected true or false".into()),
         }
     }
     if let Some(item) = doc.get("files") {
@@ -1000,6 +1015,28 @@ mod tests {
             // The rest of the frontmatter still counts.
             assert_eq!(n.meta.color, Some(Color::Preset("pink")));
         }
+    }
+
+    #[test]
+    fn desktop() {
+        let n = Note::parse("+++\ndesktop = true\n+++\nx");
+        assert!(n.meta.desktop && n.global() && n.warnings.is_empty());
+        let n = Note::parse("+++\ndesktop = 'yes'\n+++\nx");
+        assert!(!n.meta.desktop && n.warnings.len() == 1);
+        let text = "+++\ncolor = 'pink' # paper\n+++\n# T\n";
+        let mut n = Note::parse(text);
+        n.set_desktop(true).unwrap();
+        assert_eq!(
+            n.text(),
+            "+++\ncolor = 'pink' # paper\ndesktop = true\n+++\n# T\n"
+        );
+        assert!(n.meta.desktop);
+        n.set_desktop(false).unwrap();
+        assert_eq!(n.text(), text);
+        let mut n = Note::parse("plain\n");
+        n.set_desktop(true).unwrap();
+        n.set_desktop(false).unwrap();
+        assert_eq!(n.text(), "plain\n");
     }
 
     #[test]

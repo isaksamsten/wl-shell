@@ -126,6 +126,17 @@ pub enum Cmd {
         #[arg(value_name = "NOTE")]
         note: String,
     },
+    /// Put a note on the desktop: mark it `desktop = true` and archive it.
+    /// Unarchived, it is back in the column, and archiving it puts it on
+    /// the desktop again. With --off, take it off the desktop (it stays
+    /// archived).
+    Desktop {
+        /// Remove `desktop = true` instead
+        #[arg(long)]
+        off: bool,
+        #[arg(value_name = "NOTE")]
+        note: String,
+    },
     /// Remove missing notes from the saved order and archive lists
     Prune,
     /// List connected displays, their config names, and where notes will appear
@@ -304,6 +315,25 @@ mod tests {
             o.command
         );
         assert_eq!(parse(&["prune"]).unwrap().command, Some(Cmd::Prune));
+    }
+
+    #[test]
+    fn desktop_command() {
+        assert_eq!(
+            parse(&["desktop", "groceries"]).unwrap().command,
+            Some(Cmd::Desktop {
+                off: false,
+                note: "groceries".into()
+            })
+        );
+        assert_eq!(
+            parse(&["desktop", "--off", "groceries"]).unwrap().command,
+            Some(Cmd::Desktop {
+                off: true,
+                note: "groceries".into()
+            })
+        );
+        assert!(parse(&["desktop"]).is_err());
     }
 
     #[test]

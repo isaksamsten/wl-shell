@@ -261,7 +261,7 @@ and never makes the wallpaper flash.
 
 **The plugins that come with it.** `clock`, `player` and `calendar` (in
 the checkout's `plugins/`, installed to `/usr/share/wl-shell/plugins/`)
-draw on the desktop as well as on the dock:
+draw on the desktop as well as on the dock, and `notes` only here:
 
 ```toml
 [desktop.clock]                # The time and the date, in large type
@@ -284,6 +284,11 @@ plugin = "calendar"
 anchor = "top-left"
 month = true                   # The month above them
 # agenda_days = 7  max_events = 8  calendars = ["Work"]  glass = true
+
+[desktop.notes]                # wl-note's notes, as sheets of paper
+anchor = "top-left"
+width = "50%"
+# sheet_width = 220  sheet_height = 200  columns = 4  tilt = 1.5  tape = true
 ```
 
 The clock redraws once a minute (once a second with seconds in its
@@ -292,6 +297,13 @@ bar moves by itself), the agenda when an event starts or ends; none of
 them while covered. A click on the player's cover raises the player, and
 one on an event with a link opens it. Reminders stay the dock's. Each
 plugin's file starts with all of its options.
+
+`notes` shows the [wl-note](../wl-note/README.md) notes that are archived
+and say `desktop = true`: `wl-note desktop NOTE` puts one there, and the
+small `+` under them picks one from the archive (or takes one off). The
+sheets can't be edited: a click brings the note back to wl-note's column
+and opens it, and archiving it there puts it back on the desktop. They
+change as the notes do, and draw nothing while nothing changes.
 
 **Contrast.** Each widget's colors follow the wallpaper under it, not the
 desktop's scheme: over a dark area, its theme is `[appearance.dark]`'s,
@@ -307,10 +319,12 @@ default white text on dark, dark text on light.
 
 **Glass.** `ui.box{ variant = 'glass' }` is a frosted panel: the
 wallpaper under it, blurred (dims included), with the theme's `surface`
-over it at 60% of its alpha, rounded and padded as a card. It is painted
-into the widget's own buffer, so it costs nothing per frame, and changes
-with the wallpaper's crossfade. The blurred copy (a quarter of the
-wallpaper's size) is only made for outputs with a widget that has glass.
+over it at 60% of its alpha, rounded and padded as a card, and a thin
+light rim inside its edge, brightest at the top (a `border` replaces
+it). It is painted into the widget's own buffer, so it costs nothing per
+frame, and changes with the wallpaper's crossfade. The blurred copy (a
+quarter of the wallpaper's size) is only made for outputs with a widget
+that has glass. A little `dim` on its placement gives it a soft shadow.
 In wl-dock, a glass box is a card.
 
 ```lua

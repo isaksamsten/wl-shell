@@ -264,6 +264,18 @@ fn command(opts: &Options, cmd: &Cmd) -> ExitCode {
             }
             Ok(())
         }),
+        Cmd::Desktop { off, note } => find_note(&index, note).and_then(|path| {
+            set_desktop(&dir.join(&path), !*off)?;
+            if *off {
+                println!("{} is off the desktop", path.display());
+                return Ok(());
+            }
+            if state.hidden.push(&path) {
+                save(state.save_hidden(&state_dir), &state_dir)?;
+            }
+            println!("{} is on the desktop", path.display());
+            Ok(())
+        }),
         Cmd::Prune => {
             let (order, hidden) = state.prune(&index);
             let mut result = Ok(());
@@ -311,6 +323,18 @@ fn set_due(file: &Path, name: &Path, due: Option<due::Due>) -> Result<(), String
         None => println!("{} has no due time", name.display()),
     }
     Ok(())
+}
+
+/// Set or clear `desktop = true` in the note at `file`, unless it is so.
+fn set_desktop(file: &Path, on: bool) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut note = Note::parse(text);
+    if note.meta.desktop == on {
+        return Ok(());
+    }
+    note.set_desktop(on)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    wl_shell_notes::write_atomic(file, note.text()).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// The note `query` names (see find.rs), relative to the notes directory.

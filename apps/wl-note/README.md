@@ -181,6 +181,17 @@ several). Press Tab to switch between **Here** and **All**.
 Right after you archive or trash a note, an **Undo** button shows beside `+`
 for five seconds. Trashing only really happens once that time is over.
 
+### On the desktop
+
+With wl-wallpaper's `notes` widget (see its
+[README](../wl-wallpaper/README.md#desktop-widgets)), archived notes that
+say `desktop = true` are shown on the desktop as sheets of paper.
+`wl-note desktop NOTE` marks a note and archives it, and the widget's `+`
+does it for a note from the archive. A click on a sheet brings the note
+back to the column to edit; archive it again and it returns to the
+desktop. `wl-note desktop --off NOTE` takes it off for good (it stays
+archived).
+
 ### Reminders
 
 Give a note a due time with its clock icon or `wl-note due`. Once it passes,
@@ -253,6 +264,7 @@ everywhere.
 | `color` | `yellow`, `orange`, `pink`, `purple`, `blue`, `green`, `gray`, `white`, or `#rrggbb` |
 | `due`   | A date (`2026-11-20`) or local datetime (`2026-11-20T09:00`)                         |
 | `files` | Stashed file paths, absolute or relative to the note's folder; newest last           |
+| `desktop` | `true`: shown on the desktop while archived (see [On the desktop](#on-the-desktop)) |
 
 To match a window's title, for example a terminal in a project or a browser
 tab, add `[[match]]` tables. Both `app` and `title` are globs; given both,
@@ -359,6 +371,7 @@ wl-note list --app firefox --title "GitHub"  # What that window would show
 wl-note list --archived | --all | --scratch | --json
 wl-note archive NOTE             # Archive a note
 wl-note unarchive [--focus] NOTE # Bring it back (and open it)
+wl-note desktop [--off] NOTE     # Archive it onto the desktop, or take it off
 wl-note due NOTE WHEN|none       # Set or clear when it's due
 wl-note keep NOTE                # Keep a scratch note as an app note
 wl-note prune                    # Drop stale entries from the order and archive
