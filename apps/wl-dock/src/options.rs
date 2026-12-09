@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 /// which a running dock picks up; `emit` and `ask` send messages to its
 /// plugins.
 #[derive(Parser, Debug)]
-#[command(version, args_conflicts_with_subcommands = true)]
+#[command(version = wl_shell_core::VERSION, args_conflicts_with_subcommands = true)]
 pub struct Options {
     /// Config file (default: $XDG_CONFIG_HOME/wl-dock/config.toml)
     #[arg(long, value_name = "PATH")]

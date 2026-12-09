@@ -27,3 +27,20 @@ calloop = { workspace = true, features = ["signals"] }
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 
+
+# Debian package (`cargo deb`; packaging/build-debs.sh builds them all).
+[package.metadata.deb]
+maintainer = "Isak Samsten <isak@samsten.se>"
+copyright = "Isak Samsten"
+section = "x11"
+priority = "optional"
+extended-description = """\
+Markdown sticky notes tucked behind a screen edge that follow the
+focused app, kept as plain files in a folder.
+"""
+depends = "$auto"
+assets = [
+    ["target/release/wl-note", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/wl-note/", "644"],
+    ["config.example.toml", "usr/share/doc/wl-note/examples/config.toml", "644"],
+]

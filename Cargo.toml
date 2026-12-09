@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+authors = ["Isak Samsten <isak@samsten.se>"]
+repository = "https://github.com/isaksamsten/wl-shell"
 
 # Versions are pinned here once; members use `foo.workspace = true`.
 [workspace.dependencies]

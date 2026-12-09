@@ -19,3 +19,19 @@ serde.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+
+# Debian package (`cargo deb`; packaging/build-debs.sh builds them all).
+[package.metadata.deb]
+maintainer = "Isak Samsten <isak@samsten.se>"
+copyright = "Isak Samsten"
+section = "x11"
+priority = "optional"
+extended-description = """\
+Shows the windows side by side with live previews; the one picked is
+printed, for the compositor's IPC to focus.
+"""
+depends = "$auto"
+assets = [
+    ["target/release/wl-expose", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/wl-expose/", "644"],
+]

@@ -26,3 +26,22 @@ smithay-client-toolkit.workspace = true
 toml.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+
+# Debian package (`cargo deb`; packaging/build-debs.sh builds them all).
+[package.metadata.deb]
+maintainer = "Isak Samsten <isak@samsten.se>"
+copyright = "Isak Samsten"
+section = "x11"
+priority = "optional"
+extended-description = """\
+Puts an image or a color behind every output and switches between a
+dark and a light wallpaper with the desktop's color scheme, with a
+crossfade. Lua plugins draw desktop widgets over it (wl-shell-plugins),
+in colors that follow the wallpaper under them.
+"""
+depends = "$auto"
+recommends = "wl-shell-plugins"
+assets = [
+    ["target/release/wl-wallpaper", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/wl-wallpaper/", "644"],
+]

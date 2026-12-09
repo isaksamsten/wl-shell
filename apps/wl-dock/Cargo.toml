@@ -37,3 +37,24 @@ xkbcommon = "0.8"
 async-io.workspace = true
 futures-lite.workspace = true
 zbus.workspace = true
+
+# Debian package (`cargo deb`; packaging/build-debs.sh builds them all).
+[package.metadata.deb]
+maintainer = "Isak Samsten <isak@samsten.se>"
+copyright = "Isak Samsten"
+section = "x11"
+priority = "optional"
+extended-description = """\
+A dock for pinned and running apps with magnifying icons, window
+previews, pinned folders and a Trash, and a launcher for apps, files,
+windows and web searches. Lua plugins add widgets, notifications, OSDs and
+launcher actions (wl-shell-plugins).
+"""
+depends = "$auto"
+recommends = "wl-shell-plugins"
+assets = [
+    ["target/release/wl-dock", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/wl-dock/", "644"],
+    ["PLUGINS.md", "usr/share/doc/wl-dock/", "644"],
+    ["config.example.toml", "usr/share/doc/wl-dock/examples/config.toml", "644"],
+]

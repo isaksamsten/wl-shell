@@ -16,7 +16,7 @@ use crate::switcher::Step;
 /// Requires a running daemon (`wl-switcher --daemon`, started with the
 /// compositor): it tracks focus order and keeps icons ready.
 #[derive(Parser, Debug)]
-#[command(version)]
+#[command(version = wl_shell_core::VERSION)]
 pub struct Options {
     /// The step the switcher opens with
     #[arg(value_enum, required_unless_present = "daemon")]

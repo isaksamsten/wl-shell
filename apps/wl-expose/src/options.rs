@@ -11,7 +11,7 @@ use crate::ipc::Request;
 /// must be running; appearance is set in its config file
 /// ($XDG_CONFIG_HOME/wl-expose/config.toml).
 #[derive(Parser, Debug)]
-#[command(version)]
+#[command(version = wl_shell_core::VERSION)]
 pub struct Options {
     /// Ext toplevel identifiers of the windows to show
     #[arg(value_name = "ID")]

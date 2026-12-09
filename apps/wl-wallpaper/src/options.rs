@@ -14,7 +14,7 @@ use crate::state::Value;
 /// Start `wl-wallpaper --daemon` with your compositor. The other commands
 /// talk to the running daemon (except `outputs`).
 #[derive(Parser, Debug)]
-#[command(version, arg_required_else_help = true)]
+#[command(version = wl_shell_core::VERSION, arg_required_else_help = true)]
 pub struct Options {
     /// Run the daemon: show the wallpapers and listen for commands
     #[arg(long)]

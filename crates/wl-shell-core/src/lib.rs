@@ -22,6 +22,14 @@ pub mod windows;
 pub use frame_clock::FrameClock;
 pub use shell::{Core, Error, Program, Shell};
 
+/// The version programs report (`--version`): `$WL_SHELL_VERSION` when
+/// built, as packaging/build-debs.sh sets it from git (`0.1.0+3.gabc1234`),
+/// else the workspace's version.
+pub const VERSION: &str = match option_env!("WL_SHELL_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// The crates programs build on, so they use the same versions.
 pub mod reexports {
     pub use calloop;

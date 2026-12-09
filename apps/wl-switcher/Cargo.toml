@@ -19,3 +19,19 @@ serde.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+
+# Debian package (`cargo deb`; packaging/build-debs.sh builds them all).
+[package.metadata.deb]
+maintainer = "Isak Samsten <isak@samsten.se>"
+copyright = "Isak Samsten"
+section = "x11"
+priority = "optional"
+extended-description = """\
+An Alt+Tab switcher: apps as a row of icons, and a strip of an app's
+windows with live previews.
+"""
+depends = "$auto"
+assets = [
+    ["target/release/wl-switcher", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/wl-switcher/", "644"],
+]

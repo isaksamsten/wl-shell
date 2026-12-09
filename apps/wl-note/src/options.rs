@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 /// Start wl-note with your Wayland compositor. The `new`, `keep`, `focus`,
 /// `screenshot`, and `unarchive --focus` commands need wl-note to be running.
 #[derive(Parser, Debug)]
-#[command(version)]
+#[command(version = wl_shell_core::VERSION)]
 pub struct Options {
     /// Config file (default: $XDG_CONFIG_HOME/wl-note/config.toml)
     #[arg(long, value_name = "PATH", global = true)]
