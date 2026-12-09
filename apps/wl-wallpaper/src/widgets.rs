@@ -489,6 +489,25 @@ mod tests {
         until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
     }
 
+    /// The README's glass example draws a glass box.
+    #[test]
+    fn readme_glass() {
+        let readme = include_str!("../README.md");
+        let at = readme.find("**Glass.**").unwrap();
+        let from = at + readme[at..].find("```lua\n").unwrap() + "```lua\n".len();
+        let len = readme[from..].find("```").unwrap();
+        let code = format!(
+            "local ui = shell.ui\nlocal C = {{}}\n{}return C",
+            &readme[from..from + len]
+        );
+        let (mut w, recv) = start();
+        w.configure(vec![spec("glass", &code)]);
+        let id = instance("glass");
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| w.tree(&id, "DP-1").is_some());
+        assert!(text(w.tree(&id, "DP-1")).contains("Glass"));
+    }
+
     #[test]
     fn late_and_superseded_answers_are_dropped() {
         let (mut w, recv) = start();

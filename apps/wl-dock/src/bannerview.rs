@@ -1036,6 +1036,7 @@ fn tree_style(style: &BannerStyle, max: (f32, f32)) -> TreeStyle {
         max,
         animations: style.animations,
         initially_armed: true,
+        glass: None,
     }
 }
 

@@ -973,10 +973,13 @@ fn live_parts_apart() {
         200.0,
         6.0,
     );
-    let scroll = with(Node::new(Kind::Scroll { snap: false }).with_children(vec![bar]), |n| {
-        n.key = Some("list".into());
-        n.layout.max_height = Some(Length::Px(40.0));
-    });
+    let scroll = with(
+        Node::new(Kind::Scroll { snap: false }).with_children(vec![bar]),
+        |n| {
+            n.key = Some("list".into());
+            n.layout.max_height = Some(Length::Px(40.0));
+        },
+    );
     let tree = with(
         col(8.0, vec![block(0xff0000ff, 100.0, 20.0), seek, scroll]),
         |n| n.look.background = Some(Color::Rgba(0x202020ff)),
@@ -1341,4 +1344,172 @@ fn inputs() {
     assert!(part.image.data.iter().any(|&b| b != 0));
     // Its accent border, selection and caret.
     golden("input_focused@2", &part.image);
+}
+
+/// A picture covering a 240x120 output, a quarter of its size: diagonal
+/// stripes, so where it is cut out of shows.
+fn picture() -> Arc<Image> {
+    let (w, h) = (60, 30);
+    let mut data = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let c: [u8; 4] = match (x + y) / 6 % 3 {
+                0 => [200, 60, 30, 255],
+                1 => [40, 180, 230, 255],
+                _ => [90, 200, 60, 255],
+            };
+            data.extend_from_slice(&c);
+        }
+    }
+    Arc::new(Image {
+        width: w as u32,
+        height: h as u32,
+        data,
+    })
+}
+
+/// A glass box cut out of the picture behind the tree, at the top right
+/// of the output; with a radius and a border, and nested.
+#[test]
+fn glass() {
+    let glass = |children| {
+        Node::new(Kind::Box {
+            variant: Some(BoxVariant::Glass),
+        })
+        .with_children(children)
+    };
+    let tree = with(
+        row(
+            6.0,
+            vec![
+                glass(vec![text("glass", TextStyle::Body)]),
+                with(
+                    glass(vec![glass(vec![block(0xffffffff, 10.0, 10.0)])]),
+                    |n| {
+                        n.look.radius = Some(14.0);
+                        n.look.border = Some(Border {
+                            width: 2.0,
+                            color: Color::Theme(ThemeColor::Accent),
+                        });
+                    },
+                ),
+            ],
+        ),
+        |n| n.layout.padding = Some(Edges::all(10.0)),
+    );
+    let picture = picture();
+    for scale in [1, 2] {
+        let req = Request {
+            glass: Some(ui::Glass {
+                image: picture.clone(),
+                size: (240.0, 120.0),
+                at: (230.0, 10.0),
+                align: (1.0, 0.0),
+            }),
+            ..Request::new(
+                Arc::new(tree.clone()),
+                ui::Bounds::Content {
+                    max_w: 220.0,
+                    max_h: 100.0,
+                },
+                scale,
+                theme(),
+            )
+        };
+        let r = ui::render(&req, &mut Text::new(), &mut Fake);
+        let name = match scale {
+            1 => "glass".to_string(),
+            s => format!("glass@{s}"),
+        };
+        golden(&name, &r.image);
+    }
+}
+
+/// Glass shows the picture under it, where the tree is on the output,
+/// whatever its size; without a picture, it is a card.
+#[test]
+fn glass_is_the_picture_under_it() {
+    // Left half red, right half blue, covering a 100x50 output.
+    let (red, blue) = ([0, 0, 255, 255], [255, 0, 0, 255]);
+    let mut data = Vec::new();
+    for _ in 0..50 {
+        for x in 0..100 {
+            data.extend_from_slice(if x < 50 { &red } else { &blue });
+        }
+    }
+    let image = Arc::new(Image {
+        width: 100,
+        height: 50,
+        data,
+    });
+    let mut clear = Theme::default();
+    clear.set(ThemeColor::Surface, 0x00000000);
+    let tree = sized(
+        Node::new(Kind::Box {
+            variant: Some(BoxVariant::Glass),
+        }),
+        20.0,
+        10.0,
+    );
+    let at = |x: f32, align: f32, scale: i32| {
+        let req = Request {
+            glass: Some(ui::Glass {
+                image: image.clone(),
+                size: (100.0, 50.0),
+                at: (x, 20.0),
+                align: (align, 0.5),
+            }),
+            ..Request::new(
+                Arc::new(tree.clone()),
+                ui::Bounds::Content {
+                    max_w: 100.0,
+                    max_h: 50.0,
+                },
+                scale,
+                Arc::new(clear.clone()),
+            )
+        };
+        let r = ui::render(&req, &mut Text::new(), &mut Fake);
+        let px = |x: u32, y: u32| {
+            let i = ((y * r.image.width + x) * 4) as usize;
+            [
+                r.image.data[i],
+                r.image.data[i + 1],
+                r.image.data[i + 2],
+                r.image.data[i + 3],
+            ]
+        };
+        let s = scale as u32;
+        (px(10 * s, 5 * s), px(3 * s, 5 * s), px(16 * s, 5 * s))
+    };
+    // Its left edge at x 5: red.
+    assert_eq!(at(5.0, 0.0, 1).0, red);
+    // Its right edge at x 95: blue.
+    assert_eq!(at(95.0, 1.0, 2).0, blue);
+    // Centered on the middle: red on the left, blue on the right.
+    let (_, left, right) = at(50.0, 0.5, 1);
+    assert_eq!((left, right), (red, blue));
+    // No picture: a card.
+    let r = ui::render(
+        &Request::new(
+            Arc::new(tree.clone()),
+            ui::Bounds::Exact(20.0, 10.0),
+            1,
+            theme(),
+        ),
+        &mut Text::new(),
+        &mut Fake,
+    );
+    let card = Theme::default().get(ThemeColor::Card);
+    assert_eq!(r.image.data[(5 * 20 + 10) * 4 + 3], (card & 0xff) as u8);
+    assert_eq!(
+        ui::Glass {
+            image: image.clone(),
+            size: (100.0, 50.0),
+            at: (50.5, 20.0),
+            align: (0.5, 1.0),
+        }
+        .origin((20.4, 10.0)),
+        (40.0, 10.0)
+    );
 }

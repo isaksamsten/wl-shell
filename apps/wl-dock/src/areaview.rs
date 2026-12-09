@@ -207,6 +207,7 @@ impl AreaView {
             max: (640.0, 620.0),
             animations: style.animations,
             initially_armed: armed,
+            glass: None,
         };
         let mut tree = TreeView::new(g.clone(), assets, &qh, tree, tree_style, 1)?;
         tree.attach(&parent);

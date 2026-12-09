@@ -13,7 +13,8 @@
 //!
 //! Desktop widgets: `[desktop.<name>]` places a plugin (desktop.rs),
 //! `[plugin.<name>]` gives a plugin's file and default options, and
-//! `[widgets]` turns them off or sets their budget. Their theme
+//! `[widgets]` turns them off or sets their budget, the gap between
+//! them and how much glass blurs the wallpaper. Their theme
 //! (`font`, `text`, `accent`, …) is in `[appearance]` too, and follows
 //! the wallpaper under each widget: `[appearance.dark]` over a dark one,
 //! `[appearance.light]` over a light one.
@@ -67,6 +68,10 @@ pub struct Widgets {
     /// Between widgets stacked at one anchor, logical pixels.
     #[serde(deserialize_with = "de::px")]
     pub gap: u32,
+    /// How much the wallpaper behind a glass box is blurred, logical
+    /// pixels.
+    #[serde(deserialize_with = "de::px")]
+    pub glass_blur: u32,
 }
 
 impl Default for Widgets {
@@ -76,6 +81,7 @@ impl Default for Widgets {
             budget: wl_shell_plugins::DEFAULT_BUDGET,
             animations: true,
             gap: 16,
+            glass_blur: 24,
         }
     }
 }
@@ -634,10 +640,13 @@ mod tests {
             format = "%H"
             [widgets]
             gap = 8
+            glass-blur = 40
             "#,
         )
         .unwrap();
         assert_eq!(c.widgets.gap, 8);
+        assert_eq!(c.widgets.glass_blur, 40);
+        assert_eq!(Widgets::default().glass_blur, 24);
         assert!(c.widgets.enabled);
         assert_eq!(c.plugin["clock"].path.as_deref(), Some("~/clock.lua"));
         let on = |i: &Ident| -> Vec<String> {

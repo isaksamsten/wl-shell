@@ -284,7 +284,9 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
     } = &n.kind
     {
         s.padding = edges(match variant {
-            BoxVariant::Card | BoxVariant::Inset => tree::Edges::all(theme.spacing),
+            BoxVariant::Card | BoxVariant::Inset | BoxVariant::Glass => {
+                tree::Edges::all(theme.spacing)
+            }
             BoxVariant::Badge => tree::Edges::sym(1.0, 5.0),
         });
         if *variant == BoxVariant::Badge {

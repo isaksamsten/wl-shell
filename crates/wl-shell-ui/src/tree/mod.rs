@@ -215,6 +215,9 @@ pub struct TreeStyle {
     pub animations: bool,
     /// Whether prompt buttons are armed on the first frame.
     pub initially_armed: bool,
+    /// The picture behind it, for its glass boxes (None: they are
+    /// cards).
+    pub glass: Option<ui::Glass>,
 }
 
 pub struct TreeView<P: Program> {
@@ -395,6 +398,14 @@ impl<P: Program> TreeView<P> {
     pub fn set_theme(&mut self, theme: Arc<ui::Theme>) {
         if *theme != *self.style.theme {
             self.style.theme = theme;
+            self.paint();
+        }
+    }
+
+    /// Paint its glass boxes from `glass` (None: as cards).
+    pub fn set_glass(&mut self, glass: Option<ui::Glass>) {
+        if glass != self.style.glass {
+            self.style.glass = glass;
             self.paint();
         }
     }
@@ -840,6 +851,7 @@ impl<P: Program> TreeView<P> {
             state: self.state_now(),
             radius: self.style.radius,
             apart: true,
+            glass: self.style.glass.clone(),
             ..ui::Request::new(
                 self.painted_tree(),
                 ui::Bounds::Content {

@@ -10,6 +10,8 @@
 //! A wallpaper buffer comes with a small copy of itself (`Thumb`), to
 //! measure the contrast under desktop widgets, and with their dims
 //! painted into it (contrast.rs); a color with dims is a buffer too.
+//! Where a widget has glass, it comes with a blurred copy of itself too
+//! (`Loaded::glass`), at a quarter of its size, dims included.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,9 @@ pub struct Key {
     pub backdrop: Option<Blur>,
     /// Desktop widgets' dims, painted over it.
     pub dims: Vec<Dim>,
+    /// For desktop widgets' glass: a blurred copy, by this radius
+    /// (buffer pixels).
+    pub glass: Option<u32>,
 }
 
 impl Key {
@@ -53,6 +58,9 @@ impl Key {
         }
     }
 }
+
+/// Glass is blurred at most this much smaller than the buffer.
+const GLASS_DOWNSCALE: u32 = 4;
 
 /// How a backdrop is made of the wallpaper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +76,8 @@ pub struct Loaded {
     pub result: Result<Image, String>,
     /// For a wallpaper (not a backdrop): a copy to measure.
     pub thumb: Option<Arc<Thumb>>,
+    /// With `Key::glass`: the blurred copy.
+    pub glass: Option<Arc<Image>>,
 }
 
 pub struct Loader {
@@ -171,15 +181,16 @@ fn work(
                     }
                     Err(e) => Err(e.clone()),
                 };
-                let (result, thumb) = match result {
+                let (result, thumb, glass) = match result {
                     Ok(mut img) if key.backdrop.is_none() => {
                         for d in &key.dims {
                             contrast::dim(&mut img, d);
                         }
                         let thumb = Arc::new(Thumb::new(&img));
-                        (Ok(img), Some(thumb))
+                        let glass = key.glass.map(|r| Arc::new(glass(&img, r)));
+                        (Ok(img), Some(thumb), glass)
                     }
-                    r => (r, None),
+                    r => (r, None, None),
                 };
                 if result.is_ok() {
                     info!(
@@ -188,16 +199,22 @@ fn work(
                         key.size.0,
                         key.size.1,
                         key.fit.name(),
-                        if key.backdrop.is_some() {
-                            ", backdrop"
-                        } else {
-                            ""
+                        match (key.backdrop, key.glass) {
+                            (Some(_), _) => ", backdrop",
+                            (None, Some(_)) => ", glass",
+                            (None, None) => "",
                         },
                         start.elapsed().as_millis()
                     );
                 }
                 let key = key.clone();
-                if results.send(Loaded { key, result, thumb }).is_err() {
+                let loaded = Loaded {
+                    key,
+                    result,
+                    thumb,
+                    glass,
+                };
+                if results.send(loaded).is_err() {
                     return;
                 }
             }
@@ -296,6 +313,18 @@ fn blurred(sharp: &Image, b: Blur) -> Image {
         data: &sharp.data,
     };
     blur::blurred(pixels, sharp.width, sharp.height, b.radius, b.tint)
+}
+
+/// The glass of the wallpaper `img` (dims and all): blurred by `radius`,
+/// at most `GLASS_DOWNSCALE` times smaller.
+pub fn glass(img: &Image, radius: u32) -> Image {
+    let pixels = blur::Pixels {
+        width: img.width,
+        height: img.height,
+        data: &img.data,
+    };
+    let (w, h) = (img.width, img.height);
+    blur::blurred_at_most(pixels, w, h, radius, 0, GLASS_DOWNSCALE)
 }
 
 /// `key.color`, with `img` (if any) over it where `key.fit` puts it.
@@ -432,6 +461,7 @@ mod tests {
             color,
             backdrop: None,
             dims: Vec::new(),
+            glass: None,
         }
     }
 
@@ -585,6 +615,24 @@ mod tests {
         assert_eq!(px(&out, 1, 1), [0, 0, 0, 255]);
         contrast::dim(&mut out, &dim);
         assert_eq!(px(&out, 6, 6), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn glass_is_blurred_and_smaller() {
+        // Black and white halves: blurred, gray where they meet.
+        let img = image(
+            400,
+            200,
+            |x, _| if x < 200 { [0, 0, 0, 255] } else { [255; 4] },
+        );
+        let mut k = key(Fit::Fill, (400, 200), 0x000000ff);
+        k.glass = Some(24);
+        let out = glass(&render(&img, &k), 24);
+        assert_eq!((out.width, out.height), (100, 50));
+        assert!(out.data.chunks(4).all(|p| p[3] == 255));
+        let px = |x: u32| out.data[((25 * out.width + x) * 4) as usize];
+        assert_eq!((px(0), px(99)), (0, 255));
+        assert!(px(49) > 20 && px(50) < 235, "{} {}", px(49), px(50));
     }
 
     #[test]

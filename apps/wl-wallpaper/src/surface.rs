@@ -36,6 +36,7 @@ use wl_shell_core::FrameClock;
 use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::{Program, Shell};
 use wl_shell_log::warn;
+use wl_shell_render::Image;
 use wl_shell_ui::cache::color_buffer;
 use wl_shell_ui::{IRect, Sub};
 
@@ -62,11 +63,13 @@ impl Kind {
 }
 
 /// A wl_buffer, destroyed when the last surface showing it lets go, and
-/// for a wallpaper image, a copy to measure.
+/// for a wallpaper image, a copy to measure; for a wallpaper whose
+/// widgets have glass (or a color), the picture glass shows.
 #[derive(Debug)]
 pub struct Buffer {
     pub wl: WlBuffer,
     pub thumb: Option<Arc<Thumb>>,
+    pub glass: Option<Arc<Image>>,
 }
 
 impl Drop for Buffer {

@@ -25,7 +25,8 @@ pub use canvas::{Cap, Cmd, ImageSource, Ink, Seg};
 pub use event::{PopupEvent, Swipe};
 pub use layout::{Bounds, Laid, Rect};
 pub use paint::{
-    Caret, FieldInfo, Hit, LivePart, NoResources, Rendered, Request, Resources, State, render,
+    Caret, FieldInfo, Glass, Hit, LivePart, NoResources, Rendered, Request, Resources, State,
+    render,
 };
 pub use time::unix_now;
 pub use tree::{

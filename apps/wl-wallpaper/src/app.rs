@@ -14,10 +14,19 @@
 //! drawn for it, at most `widgets::TREE_TIMEOUT`, so they change colors
 //! with the first frame of its fade. Dims are painted into the
 //! wallpaper's buffer by the loader.
+//!
+//! Glass boxes are painted from a blurred copy of the wallpaper buffer
+//! (`Buffer::glass`), made by the loader with it while a widget on the
+//! output has had glass in its tree (so a widget that hides and comes
+//! back doesn't make the wallpaper again). It is the staged wallpaper's,
+//! if any, so glass changes with the fade; a widget with glass waits
+//! while its wallpaper's glass is on its way, and isn't moved before it
+//! is painted where it goes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
@@ -31,13 +40,15 @@ use wl_shell_core::{Core, Program, Shell};
 use wl_shell_daemon::{Incoming, Listener, Reply};
 use wl_shell_log::{info, warn};
 use wl_shell_lua::Frame;
+use wl_shell_render::Image;
+use wl_shell_render::ui::{self, BoxVariant, Kind as NodeKind};
 use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::cache::{color_buffer, shm_buffer};
 use wl_shell_ui::tree::{TreeStyle, TreeView};
 
 use crate::config::{self, Config};
 use crate::contrast::{self, Backdrop, Dim};
-use crate::desktop::{self, Anchor, Laid};
+use crate::desktop::{self, Align, Anchor, Laid};
 use crate::ipc::WallpaperRequest;
 use crate::loader::{Blur, Key, Loaded, Loader};
 use crate::resolve::{Source, Wallpaper, resolve};
@@ -64,6 +75,10 @@ struct Desk {
     /// wallpaper.
     scheme: Option<Scheme>,
     backdrop: Option<Backdrop>,
+    /// Its tree has had a glass box (since its last tree without one).
+    glass: bool,
+    /// It has glass, and the wallpaper's is on its way: not shown yet.
+    glass_wait: bool,
     /// Its tree, once the plugin drew one.
     view: Option<TreeView<WlWallpaper>>,
     /// Painted since it was last presented.
@@ -427,15 +442,30 @@ impl WlWallpaper {
     /// What a surface should show now; None until it has a size.
     fn want(&self, (i, j): (usize, usize)) -> Option<Content> {
         let surface = &self.outs[i].surfaces[j];
-        self.content(surface, &self.outs[i].wallpaper, self.dims(i, surface))
+        self.content(surface, &self.outs[i].wallpaper, self.desks_on(i, surface))
     }
 
-    /// What `surface` shows for `w`, with the widgets' `dims` (if it is a
-    /// wallpaper); None until it has a size.
-    fn content(&self, surface: &OutputSurface, w: &Wallpaper, dims: Vec<Dim>) -> Option<Content> {
+    /// What the widgets on output `i` ask of `surface`'s wallpaper: their
+    /// dims, and glass (its blur radius, buffer pixels).
+    fn desks_on(&self, i: usize, surface: &OutputSurface) -> (Vec<Dim>, Option<u32>) {
+        let glass = (self.outs[i].desks.iter().any(|d| d.glass))
+            .then(|| factor(surface))
+            .flatten()
+            .map(|f| ((self.config.widgets.glass_blur as f64 * f).round() as u32).max(1));
+        (self.dims(i, surface), glass)
+    }
+
+    /// What `surface` shows for `w`, with the widgets' dims and glass
+    /// (`desks_on`, if it is a wallpaper); None until it has a size.
+    fn content(
+        &self,
+        surface: &OutputSurface,
+        w: &Wallpaper,
+        (dims, glass): (Vec<Dim>, Option<u32>),
+    ) -> Option<Content> {
         let size = surface.buffer_size()?;
-        let (backdrop, dims) = match surface.kind {
-            Kind::Wallpaper => (None, dims),
+        let (backdrop, dims, glass) = match surface.kind {
+            Kind::Wallpaper => (None, dims, glass),
             Kind::Backdrop => {
                 let b = self.config.backdrop.as_ref()?;
                 // In buffer pixels.
@@ -445,7 +475,7 @@ impl WlWallpaper {
                     radius,
                     tint: b.tint,
                 };
-                (Some(blur), Vec::new())
+                (Some(blur), Vec::new(), None)
             }
         };
         Some(match &w.source {
@@ -462,6 +492,7 @@ impl WlWallpaper {
                 color: *c,
                 backdrop: None,
                 dims,
+                glass,
             }),
             Source::Image(path) => Content::Image(Key {
                 path: Some(path.clone()),
@@ -471,6 +502,7 @@ impl WlWallpaper {
                 color: w.color,
                 backdrop,
                 dims,
+                glass,
             }),
         })
     }
@@ -557,7 +589,7 @@ impl WlWallpaper {
         let out = &self.outs[i];
         let surface = &out.surfaces[j];
         let want =
-            (out.other.as_ref()).and_then(|w| self.content(surface, w, self.dims(i, surface)));
+            (out.other.as_ref()).and_then(|w| self.content(surface, w, self.desks_on(i, surface)));
         let surface = self.surface((i, j));
         if surface.held.as_ref().map(|(c, _)| c) == want.as_ref() {
             surface.preload = None;
@@ -599,9 +631,17 @@ impl WlWallpaper {
         };
         match color_buffer(&core.g, *c, &core.qh) {
             Ok(buffer) => {
+                // Glass over a color is the color.
+                let [r, g, b, _] = c.to_be_bytes();
+                let glass = Image {
+                    width: 1,
+                    height: 1,
+                    data: vec![b, g, r, 255],
+                };
                 let buffer = Rc::new(Buffer {
                     wl: buffer,
                     thumb: None,
+                    glass: Some(Arc::new(glass)),
                 });
                 self.buffers.insert(content.clone(), Rc::downgrade(&buffer));
                 Some(buffer)
@@ -680,6 +720,7 @@ impl WlWallpaper {
             Ok(buffer) => Rc::new(Buffer {
                 wl: buffer,
                 thumb: loaded.thumb,
+                glass: loaded.glass,
             }),
             Err(e) => {
                 // What is shown stays.
@@ -935,12 +976,21 @@ impl WlWallpaper {
                         laid,
                         scheme: None,
                         backdrop: None,
+                        glass: false,
+                        glass_wait: false,
                         view: None,
                         dirty: false,
                         at: None,
                     },
                 };
                 out.desks.push(desk);
+            }
+            // Whether they have glass: as their trees say, or said last
+            // (a widget that hides keeps its wallpaper's glass).
+            for d in &mut out.desks {
+                if let Some(tree) = self.widgets.tree(&d.instance, &out.key) {
+                    d.glass = has_glass(&tree);
+                }
             }
             // Those gone: their subsurfaces go with the next commit.
             if old.iter().any(|d| d.view.is_some())
@@ -1032,6 +1082,14 @@ impl WlWallpaper {
                 continue;
             };
             let root = out.surfaces[j].surface().clone();
+            // The glass of the wallpaper the widgets are drawn for: the
+            // staged one, else the one shown.
+            let wall = &out.surfaces[j];
+            let picture = (wall.staged.as_ref().map(|st| &st.shown))
+                .or(wall.shown())
+                .and_then(|s| s.buffer.glass.clone());
+            let loading = wall.pending.is_some();
+            let size = wall.size.map(|(w, h)| (w as f32, h as f32));
             let mut gone = false;
             for d in &mut out.desks {
                 let theme = match d.scheme {
@@ -1039,11 +1097,27 @@ impl WlWallpaper {
                     _ => themes[0].clone(),
                 };
                 let max = (d.laid.bound.0 as f32, d.laid.bound.1 as f32);
+                let glass = match (d.glass, &picture, size) {
+                    (true, Some(image), Some(size)) => {
+                        let (at, align) = glass_place(d.laid.rect, d.anchor);
+                        Some(ui::Glass {
+                            image: image.clone(),
+                            size,
+                            at,
+                            align,
+                        })
+                    }
+                    _ => None,
+                };
+                // Without a picture, glass is a card: shown only if none
+                // is coming.
+                d.glass_wait = d.glass && glass.is_none() && loading;
                 match (self.widgets.tree(&d.instance, &out.key), &mut d.view) {
                     (Some(tree), Some(view)) => {
                         view.set_theme(theme);
                         view.set_max(max);
                         view.set_scale(out.scale);
+                        view.set_glass(glass);
                         view.set_tree(tree);
                         view.attach(&root);
                     }
@@ -1055,6 +1129,7 @@ impl WlWallpaper {
                             max,
                             animations,
                             initially_armed: true,
+                            glass,
                         };
                         let g = core.g.clone();
                         match TreeView::new(g, assets.clone(), &core.qh, tree, style, out.scale) {
@@ -1282,12 +1357,16 @@ impl Program for WlWallpaper {
 
 /// Put the widgets' trees where they go on their root (all of them with
 /// `all`, else those painted anew or moved); whether any was. The owner
-/// commits the root, then flushes.
+/// commits the root, then flushes. A tree with glass isn't put anywhere
+/// before it is painted for it.
 fn present_desks(desks: &mut [Desk], all: bool) -> bool {
     let mut any = false;
     for d in desks {
         let Some(view) = &mut d.view else { continue };
         let Some(size) = view.size() else { continue };
+        if d.glass && (d.glass_wait || !view.ready()) {
+            continue;
+        }
         let at = desktop::tree_origin(d.laid.rect, d.anchor, size);
         if all || d.dirty || d.at != Some(at) {
             view.present(at, &|r| r, 1.0);
@@ -1306,6 +1385,36 @@ fn flush_desks(desks: &mut [Desk]) {
     }
 }
 
+/// Whether `tree` has a glass box.
+fn has_glass(tree: &ui::Node) -> bool {
+    (tree.walk().into_iter()).any(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Box {
+                variant: Some(BoxVariant::Glass)
+            }
+        )
+    })
+}
+
+/// Where a tree is on its output, for its glass: the point of its box at
+/// its anchor, and how the tree is aligned on it (`ui::Glass::at`,
+/// `align`). As `desktop::tree_origin` puts it, whatever size it is: an
+/// `"auto"` box grows from that point too.
+fn glass_place(rect: desktop::Rect, anchor: Anchor) -> ((f32, f32), (f32, f32)) {
+    let f = |a: Align| match a {
+        Align::Start => 0.0,
+        Align::Middle => 0.5,
+        Align::End => 1.0,
+    };
+    let (ha, va) = anchor.aligns();
+    let (fx, fy) = (f(ha), f(va));
+    (
+        ((rect.x + rect.w * fx) as f32, (rect.y + rect.h * fy) as f32),
+        (fx as f32, fy as f32),
+    )
+}
+
 /// The scheme's name for plugins (`frame.scheme`).
 fn scheme_name(scheme: Scheme) -> &'static str {
     match scheme {
@@ -1321,10 +1430,12 @@ fn factor(surface: &OutputSurface) -> Option<f64> {
     Some(bw as f64 / lw.max(1) as f64)
 }
 
-/// Whether `a` and `b` are the same wallpaper but for the widgets' dims.
+/// Whether `a` and `b` are the same wallpaper but for the widgets' dims
+/// and glass.
 fn same_but_dims(a: &Content, b: &Content) -> bool {
     let undimmed = |k: &Key| Key {
         dims: Vec::new(),
+        glass: None,
         ..k.clone()
     };
     match (a, b) {
@@ -1355,6 +1466,83 @@ pub fn tint_over(color: u32, tint: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_is_placed_as_the_tree() {
+        use Anchor::*;
+        let image = Arc::new(Image {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        });
+        let rect = desktop::Rect::new(100.0, 40.0, 301.0, 120.0);
+        for anchor in [
+            TopLeft,
+            Top,
+            TopRight,
+            Left,
+            Center,
+            Right,
+            BottomLeft,
+            Bottom,
+            BottomRight,
+        ] {
+            let (at, align) = glass_place(rect, anchor);
+            let glass = ui::Glass {
+                image: image.clone(),
+                size: (1920.0, 1080.0),
+                at,
+                align,
+            };
+            for size in [(301.0f64, 120.0f64), (200.0, 80.0), (99.4, 33.2)] {
+                let (x, y) = desktop::tree_origin(rect, anchor, (size.0.ceil(), size.1.ceil()));
+                let want = (x as f32, y as f32);
+                let size = (size.0 as f32, size.1 as f32);
+                assert_eq!(glass.origin(size), want, "{anchor:?} {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn glass_and_dims_change_no_wallpaper() {
+        let key = Key {
+            path: Some("/a.png".into()),
+            mtime: None,
+            size: (10, 10),
+            fit: crate::config::Fit::Cover,
+            color: 0x000000ff,
+            backdrop: None,
+            dims: Vec::new(),
+            glass: None,
+        };
+        let glassy = Key {
+            glass: Some(24),
+            ..key.clone()
+        };
+        assert!(same_but_dims(
+            &Content::Image(key.clone()),
+            &Content::Image(glassy)
+        ));
+        let other = Key {
+            path: Some("/b.png".into()),
+            ..key.clone()
+        };
+        assert!(!same_but_dims(&Content::Image(key), &Content::Image(other)));
+    }
+
+    #[test]
+    fn finds_glass() {
+        let glass = ui::Node::new(NodeKind::Box {
+            variant: Some(BoxVariant::Glass),
+        });
+        let card = ui::Node::new(NodeKind::Box {
+            variant: Some(BoxVariant::Card),
+        });
+        assert!(!has_glass(&card));
+        assert!(has_glass(
+            &ui::Node::new(NodeKind::Col).with_children(vec![card, glass])
+        ));
+    }
 
     #[test]
     fn tints() {

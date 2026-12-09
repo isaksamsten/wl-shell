@@ -27,6 +27,11 @@
 //!   go in each input painted is in `Rendered::fields`, for the host's
 //!   clicks.
 //!
+//! - A glass box is the picture behind the tree (`Request::glass`: the
+//!   blurred wallpaper under a desktop widget) cut to its rect and
+//!   corners, with the theme's `surface` over it at 60% of its alpha, so
+//!   text on it reads; without a picture, it is a card.
+//!
 //! The result is an image and, per node the host tracks (interactive
 //! ones, and keyed ones with a `hover` look), its key and rect.
 
@@ -135,6 +140,55 @@ impl FieldInfo {
     }
 }
 
+/// The picture behind a tree, for its glass boxes: a blurred wallpaper,
+/// covering the output the tree is on.
+#[derive(Clone)]
+pub struct Glass {
+    /// Premultiplied BGRA, as big as it is (it is scaled to `size`).
+    pub image: Arc<Image>,
+    /// The output's size, logical pixels: what `image` covers.
+    pub size: (f32, f32),
+    /// Where the tree is on the output, whatever size it is laid out:
+    /// its top left is `at` less its size times `align` (per axis, 0: `at`
+    /// is its left or top edge, 0.5: its middle, 1: its right or bottom
+    /// edge), rounded. Logical pixels.
+    pub at: (f32, f32),
+    pub align: (f32, f32),
+}
+
+impl Glass {
+    /// The top left of a tree `size` big (logical pixels, rounded up to
+    /// whole ones, as the host places it), on the output.
+    pub fn origin(&self, size: (f32, f32)) -> (f32, f32) {
+        (
+            (self.at.0 - size.0.ceil() * self.align.0).round(),
+            (self.at.1 - size.1.ceil() * self.align.1).round(),
+        )
+    }
+}
+
+/// The same picture (by identity: comparing pixels costs too much), in
+/// the same place.
+impl PartialEq for Glass {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.image, &other.image)
+            && self.size == other.size
+            && self.at == other.at
+            && self.align == other.align
+    }
+}
+
+impl std::fmt::Debug for Glass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Glass")
+            .field("image", &(self.image.width, self.image.height))
+            .field("size", &self.size)
+            .field("at", &self.at)
+            .field("align", &self.align)
+            .finish()
+    }
+}
+
 /// What to paint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
@@ -158,6 +212,9 @@ pub struct Request {
     /// left out (a dock tile, whose canvases play as frame sheets; the
     /// rest is painted still).
     pub sheets_only: bool,
+    /// The picture behind the tree, for its glass boxes (else they are
+    /// cards).
+    pub glass: Option<Glass>,
 }
 
 impl Request {
@@ -173,6 +230,7 @@ impl Request {
             radius: 0.0,
             apart: false,
             sheets_only: false,
+            glass: None,
         }
     }
 
@@ -273,6 +331,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
     );
     let mut pixmap = Pixmap::new(pw, ph).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1"));
     let nodes = req.tree.walk();
+    let glass = (req.glass.as_ref()).map(|g| (g, g.origin((w, h))));
     let mut p = Painter {
         s,
         theme,
@@ -291,6 +350,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         wall: std::cell::OnceCell::new(),
         time_due: None,
         fields: Vec::new(),
+        glass,
         visible: Rect {
             x: 0.0,
             y: 0.0,
@@ -699,6 +759,84 @@ fn draw_pixmap(
     );
 }
 
+/// How much of the theme's `surface` alpha tints a glass box.
+const GLASS_TINT: f32 = 0.6;
+
+/// Paint the part of `g`'s picture under the rect `r` (pixels) of a tree
+/// whose top left is at `origin` on the output (logical pixels), at scale
+/// `s`, cut to a rounded rect of `radius`, with `alpha`.
+fn draw_glass(
+    pm: &mut Pixmap,
+    g: &Glass,
+    origin: (f32, f32),
+    r: (f32, f32, f32, f32),
+    s: f32,
+    radius: f32,
+    alpha: f32,
+) {
+    let img = &g.image;
+    if r.2 <= 0.0 || r.3 <= 0.0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    // Picture pixels per logical pixel.
+    let kx = img.width as f32 / g.size.0.max(1.0);
+    let ky = img.height as f32 / g.size.1.max(1.0);
+    // The part under `r`, with a margin for the filter, cut out.
+    let (lx, ly) = (origin.0 + r.0 / s, origin.1 + r.1 / s);
+    let clamp = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+    let x0 = clamp((lx * kx).floor() - 2.0, img.width - 1);
+    let y0 = clamp((ly * ky).floor() - 2.0, img.height - 1);
+    let x1 = clamp(((lx + r.2 / s) * kx).ceil() + 2.0, img.width).max(x0 + 1);
+    let y1 = clamp(((ly + r.3 / s) * ky).ceil() + 2.0, img.height).max(y0 + 1);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let Some(mut crop) = Pixmap::new(cw, ch) else {
+        return;
+    };
+    let stride = img.width as usize * 4;
+    for (row, out) in crop
+        .data_mut()
+        .chunks_exact_mut(cw as usize * 4)
+        .enumerate()
+    {
+        let from = (y0 as usize + row) * stride + x0 as usize * 4;
+        let line = &img.data[from..from + cw as usize * 4];
+        for (o, p) in (out.as_chunks_mut::<4>().0.iter_mut()).zip(line.as_chunks::<4>().0) {
+            *o = [p[2], p[1], p[0], p[3]];
+        }
+    }
+    let Some(path) = crate::doc::rounded(r.0, r.1, r.2, r.3, radius) else {
+        return;
+    };
+    // Picture pixels of the crop to the tree's pixels.
+    let at = Transform::from_row(
+        s / kx,
+        0.0,
+        0.0,
+        s / ky,
+        (x0 as f32 / kx - origin.0) * s,
+        (y0 as f32 / ky - origin.1) * s,
+    );
+    let shader = Pattern::new(
+        crop.as_ref(),
+        SpreadMode::Pad,
+        FilterQuality::Bicubic,
+        alpha.clamp(0.0, 1.0),
+        at,
+    );
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pm.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
 /// `src` drawn to cover a `w` x `h` pixmap, blurred with `sigma`. Drawn
 /// larger first, so the edges don't fade.
 fn blurred(src: &Pixmap, w: u32, h: u32, sigma: f32) -> Option<Pixmap> {
@@ -825,6 +963,8 @@ struct Painter<'a> {
     wall: std::cell::OnceCell<jiff::ZonedDateTime>,
     time_due: Option<i64>,
     fields: Vec<FieldInfo>,
+    /// The picture behind the tree, and where the tree is on it.
+    glass: Option<(&'a Glass, (f32, f32))>,
     visible: Rect,
 }
 
@@ -1110,8 +1250,17 @@ impl Painter<'_> {
         };
         // A still leaf over one left out goes on a layer of its own too,
         // above it: painted into the image, it would end up under it.
-        let over =
-            n.children.is_empty() && (self.live.iter()).any(|p| intersect(p.rect, rect).is_some());
+        // Not glass, which is painted from the picture behind the whole
+        // tree: it stays under what moves.
+        let glass = matches!(
+            n.kind,
+            Kind::Box {
+                variant: Some(BoxVariant::Glass)
+            }
+        );
+        let over = n.children.is_empty()
+            && !glass
+            && (self.live.iter()).any(|p| intersect(p.rect, rect).is_some());
         if self.apart && self.scrolled == 0 && (moves || over) {
             self.live.push(LivePart {
                 index: i,
@@ -1135,7 +1284,14 @@ impl Painter<'_> {
                 variant: Some(variant),
             } => {
                 let (bg, rad) = match variant {
-                    BoxVariant::Card => (ThemeColor::Card, theme.radius * s),
+                    BoxVariant::Glass if self.glass.is_some() => {
+                        // The tint over the picture.
+                        let surface = theme.get(ThemeColor::Surface);
+                        let a = ((surface & 0xff) as f32 * GLASS_TINT).round() as u32;
+                        background = background.or(Some((surface & !0xff) | a));
+                        (ThemeColor::Surface, theme.radius * s)
+                    }
+                    BoxVariant::Card | BoxVariant::Glass => (ThemeColor::Card, theme.radius * s),
                     BoxVariant::Inset => (ThemeColor::Inset, theme.radius * s),
                     BoxVariant::Badge => (ThemeColor::Badge, r.3 / 2.0),
                 };
@@ -1167,6 +1323,9 @@ impl Painter<'_> {
             _ => {}
         }
         let rad = radius.unwrap_or(0.0);
+        if glass && let Some((g, origin)) = self.glass {
+            draw_glass(pm, g, origin, r, s, rad, alpha);
+        }
         if let Some(bg) = background {
             fill_rounded(pm, r, rad, fade(bg, alpha));
         }

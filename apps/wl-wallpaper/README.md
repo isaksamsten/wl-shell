@@ -259,11 +259,27 @@ go in `[appearance]` (and its `dark` and `light` tables): `font`,
 `divider`, `card`, `inset`, `badge` and `badge-text` (RRGGBB[AA]); by
 default white text on dark, dark text on light.
 
+**Glass.** `ui.box{ variant = 'glass' }` is a frosted panel: the
+wallpaper under it, blurred (dims included), with the theme's `surface`
+over it at 60% of its alpha, rounded and padded as a card. It is painted
+into the widget's own buffer, so it costs nothing per frame, and changes
+with the wallpaper's crossfade. The blurred copy (a quarter of the
+wallpaper's size) is only made for outputs with a widget that has glass.
+In wl-dock, a glass box is a card.
+
+```lua
+function C.desktop(frame)
+  return ui.box { variant = 'glass', radius = 16, padding = 16,
+    ui.text { os.date('%H:%M'), size = 48, weight = 'bold' } }
+end
+```
+
 ```toml
 [widgets]
 enabled = true                 # false: no widgets anywhere
 budget = 1000000               # Lua instructions per hook call
 gap = 16                       # between widgets stacked at one anchor
+glass-blur = 24                # how much glass blurs the wallpaper, logical pixels
 animations = true
 ```
 

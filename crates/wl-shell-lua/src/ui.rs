@@ -574,6 +574,7 @@ impl<'a> Builder<'a> {
                         ("card", BoxVariant::Card),
                         ("inset", BoxVariant::Inset),
                         ("badge", BoxVariant::Badge),
+                        ("glass", BoxVariant::Glass),
                     ],
                 )?,
             },

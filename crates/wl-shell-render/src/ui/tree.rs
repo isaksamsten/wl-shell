@@ -315,6 +315,10 @@ pub enum BoxVariant {
     Inset,
     /// A small pill for counts, in the badge colors.
     Badge,
+    /// A frosted panel: the blurred picture under it (`Request::glass`)
+    /// with a tint, rounded, padded as a card; a card where there is no
+    /// picture (in wl-dock).
+    Glass,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

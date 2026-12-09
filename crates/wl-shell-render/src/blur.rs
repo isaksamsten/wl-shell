@@ -9,9 +9,9 @@ const MAX_DOWNSCALE: u32 = 8;
 
 /// How much the blurred background is scaled down for a `blur` radius: by
 /// an integer factor that keeps a few pixels per blur sigma, at most
-/// `MAX_DOWNSCALE`.
-fn blur_factor(blur: u32) -> u32 {
-    (blur / 3).clamp(1, MAX_DOWNSCALE)
+/// `max`.
+fn blur_factor(blur: u32, max: u32) -> u32 {
+    (blur / 3).clamp(1, max.max(1))
 }
 
 /// Borrowed premultiplied ARGB8888 pixels with a stride of `width * 4`.
@@ -26,7 +26,12 @@ pub struct Pixels<'a> {
 /// `blur` logical pixels (sigma = blur / 2), with the 0xRRGGBBAA `tint`
 /// drawn over it, and opaque. Shown scaled up to the output by a viewport.
 pub fn blurred(img: Pixels, w: u32, h: u32, blur: u32, tint: u32) -> Image {
-    let f = blur_factor(blur);
+    blurred_at_most(img, w, h, blur, tint, MAX_DOWNSCALE)
+}
+
+/// As `blurred`, scaled down by at most `max` (1: not at all).
+pub fn blurred_at_most(img: Pixels, w: u32, h: u32, blur: u32, tint: u32, max: u32) -> Image {
+    let f = blur_factor(blur, max);
     let (sw, sh) = (w.div_ceil(f).max(1), h.div_ceil(f).max(1));
     let crop = fit::cover(img.width, img.height, w, h);
     let mut px = downsample(img, crop, sw, sh);
