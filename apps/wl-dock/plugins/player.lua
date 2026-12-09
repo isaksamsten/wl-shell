@@ -23,19 +23,19 @@
 -- widens the tile on a bottom dock while there is a player, to show the
 -- title (and when extra-wide, the artist) next to the cover.
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local mpris = require("mpris")
 
 local P = {}
 local p, watcher, ticking
 local cover, show_label = true, true
 local span = "normal"
-local standalone = dock.app == nil
+local standalone = shell.app == nil
 
 -- Wide only with something to show beside the cover, and only along a
 -- bottom dock.
 local function respan()
-	dock.span({ horizontal = p and span or "normal", vertical = "normal" })
+	shell.span({ horizontal = p and span or "normal", vertical = "normal" })
 end
 
 local function clock(s)
@@ -57,10 +57,10 @@ function P.setup(opts)
 	if opts.span == "wide" or opts.span == "extra-wide" then
 		span = opts.span
 	end
-	watcher = mpris.watch({ app = dock.app, player = opts.player }, function(player)
+	watcher = mpris.watch({ app = shell.app, player = opts.player }, function(player)
 		p = player
 		respan()
-		dock.redraw()
+		shell.redraw()
 	end)
 end
 
@@ -155,9 +155,9 @@ function P.on_open()
 		watcher:sync()
 	end
 	if not ticking then
-		ticking = dock.every(1000, function()
+		ticking = shell.every(1000, function()
 			if p and p.playing then
-				dock.redraw()
+				shell.redraw()
 			end
 		end)
 	end

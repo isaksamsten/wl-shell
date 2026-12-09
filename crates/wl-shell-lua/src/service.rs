@@ -1,12 +1,12 @@
 //! `bus:own` and `bus:export`: D-Bus services in Lua.
 //!
 //! ```lua
-//! local bus = dock.dbus.session()
+//! local bus = shell.dbus.session()
 //! local obj = bus:export('/org/example/Notes', 'org.example.Notes', {
 //!   methods = {
 //!     Add = { 's', 'u', function(args, call) return add(args[1]) end },
 //!     Slow = { '', 's', function(args, call)
-//!       dock.timer(100, function() call:reply('done') end)
+//!       shell.timer(100, function() call:reply('done') end)
 //!       return call:later()
 //!     end },
 //!   },

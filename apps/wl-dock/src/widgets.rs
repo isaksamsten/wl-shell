@@ -33,7 +33,7 @@
 //! dock's tile and its output's name (`tile.output`), and each dock
 //! shows its own tree (`icons_on`).
 //!
-//! An app's widget knows the app by its names (`dock.app`): its ID and
+//! An app's widget knows the app by its names (`shell.app`): its ID and
 //! configured name from the start, and the desktop entry it matched (and
 //! that entry's `StartupWMClass` and name) once the worker has looked it
 //! up (`set_app`). Plugins `require` modules along the same search path
@@ -63,7 +63,7 @@
 //! client that goes away cancels its ask (`cancel_ask`); a plugin that
 //! fails, reloads or stops answers its open asks "no answer".
 //!
-//! Attention (`dock.attention{…}`) is kept by instance and key, in the
+//! Attention (`shell.attention{…}`) is kept by instance and key, in the
 //! order it was set (`attentions`, which says which items each is on:
 //! its `app`s' and the items of each running instance of its `plugin`s;
 //! with neither, the setter's own, where a plugin table's are its shared
@@ -71,8 +71,8 @@
 //! instance that is no longer configured. `Effect::attention` says they
 //! changed, also when an instance starts or stops (its items may be lit).
 //!
-//! Banners (`dock.banner.show{…}`) are kept in a stack (banners.rs) and
-//! areas (`dock.area.open{…}`) in a queue (areas.rs), by instance and
+//! Banners (`shell.banner.show{…}`) are kept in a stack (banners.rs) and
+//! areas (`shell.area.open{…}`) in a queue (areas.rs), by instance and
 //! key; their trees are asked for as they come and after every
 //! `redraw()` (`RequestKind::Tree`, matched by request here, not in
 //! `Pending`). One that goes by itself (a timeout, a swipe, Escape, a
@@ -325,7 +325,7 @@ pub struct Effect {
     /// Their spans changed: the items do.
     pub spans: bool,
     pub clipboard: Option<String>,
-    /// `dock.raise(app, title)`: the app's window to bring forward.
+    /// `shell.raise(app, title)`: the app's window to bring forward.
     pub raise: Option<(String, Option<String>)>,
     pub popup: Option<(String, Option<Arc<Node>>)>,
     /// A launcher action's choices, for the level that asked with this
@@ -352,7 +352,7 @@ pub struct Effect {
 pub enum Asker {
     /// The socket client with this ID.
     Socket(u64),
-    /// The plugin instance whose `dock.ask` this is.
+    /// The plugin instance whose `shell.ask` this is.
     Plugin { instance: String, ask: u64 },
 }
 
@@ -1841,11 +1841,11 @@ mod tests {
                topics = { 'agent.permission', 'agent.notify' },
                on_message = function(msg, reply)
                  if msg.topic == 'agent.notify' then
-                   dock.ask('notifications.post', { summary = msg.payload.message }, function(id, err)
-                     dock.emit('agent.logged', tostring(id) .. ':' .. tostring(err))
+                   shell.ask('notifications.post', { summary = msg.payload.message }, function(id, err)
+                     shell.emit('agent.logged', tostring(id) .. ':' .. tostring(err))
                    end)
-                   dock.ask('agent.permission', 'to myself?', function(_, err)
-                     dock.emit('agent.logged', err)
+                   shell.ask('agent.permission', 'to myself?', function(_, err)
+                     shell.emit('agent.logged', err)
                    end)
                    return
                  end
@@ -1856,7 +1856,7 @@ mod tests {
                  elseif tool == 'Crash' then error('boom')
                  else reply.cancel() end
                end,
-               on_cancel = function(id) dock.emit('agent.cancelled', tostring(id == held.id)) end,
+               on_cancel = function(id) shell.emit('agent.cancelled', tostring(id == held.id)) end,
              }",
         )
         .unwrap();
@@ -1876,7 +1876,7 @@ mod tests {
                  else
                    got[#got + 1] = msg.topic .. ':' .. p
                  end
-                 dock.redraw()
+                 shell.redraw()
                end,
              }",
         )
@@ -2009,17 +2009,17 @@ mod tests {
                topics = { 'bell.ring', 'bell.quiet' },
                label = function() return 'Bell' end,
                on_message = function(msg)
-                 if msg.topic == 'bell.quiet' then dock.attention.clear('ring') return end
+                 if msg.topic == 'bell.quiet' then shell.attention.clear('ring') return end
                  local t = msg.payload
                  t.key, t.color, t.pulses = 'ring', '#e5a50a', 2
-                 dock.attention(t)
+                 shell.attention(t)
                end,
              }",
         )
         .unwrap();
         std::fs::write(
             dir.join("app.lua"),
-            "return { setup = function() dock.attention{ style = 'bounce', pulses = 0 } end,
+            "return { setup = function() shell.attention{ style = 'bounce', pulses = 0 } end,
                       label = function() return 'x' end }",
         )
         .unwrap();
@@ -2123,23 +2123,23 @@ mod tests {
                topics = { 'bell.post', 'bell.panel', 'bell.prompt' },
                on_message = function(msg)
                  if msg.topic == 'bell.post' then
-                   dock.banner.show{ key = msg.payload, timeout = 0 }
+                   shell.banner.show{ key = msg.payload, timeout = 0 }
                  elseif msg.topic == 'bell.panel' then
-                   dock.area.open{ key = 'history' }
+                   shell.area.open{ key = 'history' }
                  else
-                   dock.area.open{ key = msg.payload, kind = 'prompt',
+                   shell.area.open{ key = msg.payload, kind = 'prompt',
                                    attention = { color = '#e5a50a' } }
                  end
                end,
-               banner = function(key) return dock.ui.text(key .. ' ' .. #log) end,
-               area = function(key) return dock.ui.text(key) end,
+               banner = function(key) return shell.ui.text(key .. ' ' .. #log) end,
+               area = function(key) return shell.ui.text(key) end,
                on_banner_closed = function(key, why)
                  log[#log + 1] = key .. ' ' .. why
-                 dock.redraw()
+                 shell.redraw()
                end,
                on_area_closed = function(key, why)
                  log[#log + 1] = key .. ' ' .. why
-                 dock.redraw()
+                 shell.redraw()
                end,
              }",
         )
@@ -3268,12 +3268,12 @@ mod tests {
         std::fs::write(
             dir.join("ws.lua"),
             "return { per_output = true,
-                      icon = function(tile) return dock.ui.text{ tile.output .. ' ' .. tile.w } end }",
+                      icon = function(tile) return shell.ui.text{ tile.output .. ' ' .. tile.w } end }",
         )
         .unwrap();
         std::fs::write(
             dir.join("one.lua"),
-            "return { icon = function(tile) return dock.ui.text{ tostring(tile.output) } end }",
+            "return { icon = function(tile) return shell.ui.text{ tostring(tile.output) } end }",
         )
         .unwrap();
         let c = parse(

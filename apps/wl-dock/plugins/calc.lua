@@ -1362,7 +1362,7 @@ return {
 				if item.hint or not item.value then
 					return
 				end
-				dock.clipboard(item.value)
+				shell.clipboard(item.value)
 				if item.number then
 					ans = item.number
 				end

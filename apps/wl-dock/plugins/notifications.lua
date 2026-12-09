@@ -31,8 +31,8 @@
 -- place), `value` (a progress bar), and sounds (`sound-file`,
 -- `sound-name`, with canberra-gtk-play if it is installed).
 --
--- Other plugins post with `dock.emit('notifications.post', {...})` or
--- `dock.ask` (its reply is the ID); see PLUGINS.md.
+-- Other plugins post with `shell.emit('notifications.post', {...})` or
+-- `shell.ask` (its reply is the ID); see PLUGINS.md.
 --
 -- Options:
 --   timeout    ms a banner shows when the sender asks for the default
@@ -51,7 +51,7 @@
 --              history set to false:
 --              rules = { Spotify = { banner = false, sound = false } }
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 
 local NAME = "org.freedesktop.Notifications"
 local PATH = "/org/freedesktop/Notifications"
@@ -90,7 +90,7 @@ local opts = {
 }
 local rules = {} -- by lowercased app name or desktop entry
 
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 local obj -- the exported object
 local name -- the owned name's handle
 local owner -- "acquired", "exists", "taken", "error"; nil while asking
@@ -160,7 +160,7 @@ local function group_key(n)
 end
 
 -- How many are unread, whether any is critical, and the desktop entries
--- of their senders, newest first (at most 16, as `dock.attention` takes).
+-- of their senders, newest first (at most 16, as `shell.attention` takes).
 local function unread()
 	local count, critical, apps, seen = 0, false, {}, {}
 	for i = #list, 1, -1 do
@@ -202,7 +202,7 @@ local function write()
 			}
 		end
 	end
-	local ok, err = dock.write(state_file, dock.json.encode({ version = 1, dnd = dnd, notifications = kept }))
+	local ok, err = shell.write(state_file, shell.json.encode({ version = 1, dnd = dnd, notifications = kept }))
 	if not ok then
 		print("not saved: " .. tostring(err))
 	end
@@ -210,16 +210,16 @@ end
 
 local function save()
 	if state_file and not saving then
-		saving = dock.timer(1000, write)
+		saving = shell.timer(1000, write)
 	end
 end
 
 local function load()
-	local text = dock.read(state_file)
+	local text = shell.read(state_file)
 	if not text then
 		return
 	end
-	local ok, data = pcall(dock.json.decode, text)
+	local ok, data = pcall(shell.json.decode, text)
 	if not ok or type(data) ~= "table" or type(data.notifications) ~= "table" then
 		print(state_file .. ": not a saved history")
 		return
@@ -265,9 +265,9 @@ local function attend(new)
 		fresh = true
 	end
 	if count == 0 or not opts.attention then
-		dock.attention.clear("unread")
+		shell.attention.clear("unread")
 	elseif new then
-		dock.attention({
+		shell.attention({
 			key = "unread",
 			color = critical and opts.critical or opts.color,
 			app = #apps > 0 and apps or nil,
@@ -303,7 +303,7 @@ local function close(n, reason)
 	end
 	if n.banner then
 		n.banner = false
-		dock.banner.close(banner_key(n))
+		shell.banner.close(banner_key(n))
 	end
 	if n.sender then
 		signal("NotificationClosed", { n.id, reason })
@@ -312,7 +312,7 @@ local function close(n, reason)
 		save()
 	end
 	attend(false)
-	dock.redraw()
+	shell.redraw()
 end
 
 -- Keep at most `opts.history` in the history; those past it close.
@@ -349,7 +349,7 @@ local function play(n)
 	else
 		return
 	end
-	if not dock.run(argv) then
+	if not shell.run(argv) then
 		canberra = false
 	end
 end
@@ -393,13 +393,13 @@ local function post(n)
 	by_id[n.id] = n
 	if loud and rule.banner ~= false then
 		n.banner = true
-		dock.banner.show({
+		shell.banner.show({
 			key = banner_key(n),
 			timeout = n.urgency == CRITICAL and 0 or math.min(n.expire, 86400000),
 			priority = n.urgency == CRITICAL and "critical" or n.urgency == LOW and "low" or "normal",
 		})
 	elseif old and old.banner then
-		dock.banner.close(banner_key(n))
+		shell.banner.close(banner_key(n))
 	end
 	if loud and rule.sound ~= false then
 		play(n)
@@ -413,11 +413,11 @@ local function post(n)
 	end
 	-- Neither shown nor kept: gone at once (once the sender knows its ID).
 	if not n.kept and not n.banner then
-		dock.timer(0, function()
+		shell.timer(0, function()
 			close(n, EXPIRED)
 		end)
 	end
-	dock.redraw()
+	shell.redraw()
 	return n.id
 end
 
@@ -507,7 +507,7 @@ end
 
 -- Tell other plugins (a control center's toggle) whether it is on.
 local function tell_dnd()
-	dock.emit("notifications.dnd.changed", dnd and "on" or "off")
+	shell.emit("notifications.dnd.changed", dnd and "on" or "off")
 end
 
 local function set_dnd(on)
@@ -515,7 +515,7 @@ local function set_dnd(on)
 		dnd = on
 		save()
 		tell_dnd()
-		dock.redraw()
+		shell.redraw()
 	end
 end
 
@@ -536,30 +536,30 @@ local function toggle(want)
 	end
 	if want then
 		-- The click that closed it (outside it, on the tile) reopens nothing.
-		if dock.now() - closed_at < 0.4 then
+		if shell.now() - closed_at < 0.4 then
 			return
 		end
 		open = true
-		dock.area.open({ key = HISTORY, kind = "panel" })
+		shell.area.open({ key = HISTORY, kind = "panel" })
 		mark_read()
 	else
 		open = false
-		dock.area.close(HISTORY)
+		shell.area.close(HISTORY)
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 -- The action `key` of `n` was chosen (`default`: `n` was clicked).
 local function invoke(n, key)
 	-- Only from the click's handler: the app may raise its window with it.
-	local token = dock.activation_token(n.desktop)
+	local token = shell.activation_token(n.desktop)
 	if n.sender then
 		if token then
 			signal("ActivationToken", { n.id, token })
 		end
 		signal("ActionInvoked", { n.id, key })
 	elseif n.from then
-		dock.emit("notifications.action", { id = n.id, key = key, tag = n.tag })
+		shell.emit("notifications.action", { id = n.id, key = key, tag = n.tag })
 	end
 	if open and key == "default" then
 		toggle(false)
@@ -568,10 +568,10 @@ local function invoke(n, key)
 		n.unread = false
 		if n.banner then
 			n.banner = false
-			dock.banner.close(banner_key(n))
+			shell.banner.close(banner_key(n))
 		end
 		attend(false)
-		dock.redraw()
+		shell.redraw()
 	else
 		close(n, DISMISSED)
 	end
@@ -592,7 +592,7 @@ local function clicked(n)
 		return invoke(n, "default")
 	end
 	if n.desktop then
-		dock.raise(n.desktop)
+		shell.raise(n.desktop)
 	end
 	if open then
 		toggle(false)
@@ -600,18 +600,18 @@ local function clicked(n)
 	n.unread = false
 	if n.banner then
 		n.banner = false
-		dock.banner.close(banner_key(n))
+		shell.banner.close(banner_key(n))
 	end
 	if not n.kept then
 		close(n, DISMISSED)
 	end
 	attend(false)
-	dock.redraw()
+	shell.redraw()
 end
 
 local function open_link(url)
 	if type(url) == "string" and (url:match("^https?://") or url:match("^mailto:")) then
-		dock.run({ "xdg-open", url })
+		shell.run({ "xdg-open", url })
 	end
 end
 
@@ -645,12 +645,12 @@ local function find_owner()
 		args = { NAME },
 		on_reply = function(ret)
 			local pid = ret and int(ret[1])
-			local comm = pid and dock.read("/proc/" .. pid .. "/comm")
+			local comm = pid and shell.read("/proc/" .. pid .. "/comm")
 			other = comm and comm:match("^%s*(.-)%s*$") or nil
 			if other then
 				print(other .. " is the notification server: stop it to use this one")
 			end
-			dock.redraw()
+			shell.redraw()
 		end,
 	})
 end
@@ -660,7 +660,7 @@ local function take()
 	name = bus:own(NAME, {
 		on_acquired = function()
 			owner = "acquired"
-			dock.redraw()
+			shell.redraw()
 		end,
 		on_lost = function(why)
 			owner = why
@@ -674,7 +674,7 @@ local function take()
 			else
 				find_owner()
 			end
-			dock.redraw()
+			shell.redraw()
 		end,
 	})
 end
@@ -833,14 +833,14 @@ function P.on_banner_closed(key, why)
 		attend(false)
 		save()
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.on_area_closed(key)
 	if key == HISTORY then
 		open = false
-		closed_at = dock.now()
-		dock.redraw()
+		closed_at = shell.now()
+		shell.redraw()
 	end
 end
 
@@ -1274,7 +1274,7 @@ local function group(g)
 			label = whole and "Show less" or ("Show all " .. #g.items),
 			on_click = function()
 				expanded[g.key] = not expanded[g.key] or nil
-				dock.redraw()
+				shell.redraw()
 			end,
 		}) or nil,
 		ui.button({

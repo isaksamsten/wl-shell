@@ -33,7 +33,7 @@
 -- punctuation, and by the last part of reverse-DNS IDs (`org.gnome.Nautilus`
 -- matches `nautilus`). Add the ones that don't match to `apps`.
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = { api = 1, popup_on = "click" }
 
 -- Options --------------------------------------------------------------------
@@ -328,10 +328,10 @@ end
 local wanted -- set of keys; nil: every app
 
 local function compute_wanted()
-	if dock.app then
+	if shell.app then
 		wanted = {}
 		for _, f in ipairs({ "id", "desktop", "wm_class", "name" }) do
-			add_keys(wanted, dock.app[f])
+			add_keys(wanted, shell.app[f])
 		end
 	elseif #extra_names > 0 then
 		wanted = {}
@@ -432,7 +432,7 @@ local function update(list)
 	shown = list
 	if sig ~= signature then
 		signature = sig
-		dock.redraw()
+		shell.redraw()
 	end
 end
 
@@ -475,7 +475,7 @@ local function check()
 		end
 	end
 	local mtimes = {}
-	local ok, handle = pcall(dock.spawn, argv, {
+	local ok, handle = pcall(shell.spawn, argv, {
 		on_line = function(line)
 			local t, name = line:match("^(%d+) (.*)$")
 			if t then
@@ -527,7 +527,7 @@ local function check()
 end
 
 local function reload()
-	local text, err = dock.read(file)
+	local text, err = shell.read(file)
 	if not text then
 		-- No file yet: nothing was opened.
 		if read_error ~= err then
@@ -643,7 +643,7 @@ local function open(e)
 		argv = app_argv(e)
 	end
 	argv = argv or { "xdg-open", e.path }
-	local ok, err = dock.run(argv)
+	local ok, err = shell.run(argv)
 	if not ok then
 		print(argv[1] .. ": " .. tostring(err))
 	end
@@ -756,7 +756,7 @@ end
 function P.popup()
 	if #shown == 0 then
 		-- On an app, the label shows instead.
-		if dock.app then
+		if shell.app then
 			return nil
 		end
 		return ui.col({ padding = 16, ui.text({ "No recent documents", style = "muted" }) })
@@ -771,7 +771,7 @@ function P.popup()
 		width = 300,
 		ui.row({
 			padding = { 0, 6 },
-			ui.text({ dock.app and dock.app.name or "Recent Documents", style = "title", max_lines = 1 }),
+			ui.text({ shell.app and shell.app.name or "Recent Documents", style = "title", max_lines = 1 }),
 		}),
 		ui.scroll({ key = "list", max_height = 420, ui.col(items) }),
 	})
@@ -784,7 +784,7 @@ end
 
 -- Standalone: a stack of pages with a clock.
 function P.icon()
-	if dock.app then
+	if shell.app then
 		return nil
 	end
 	return ui.canvas({
@@ -859,10 +859,10 @@ function P.setup(opts)
 	end
 
 	compute_wanted()
-	local w, err = dock.watch(file, reload)
+	local w, err = shell.watch(file, reload)
 	if not w then
 		print(file .. ": not watched, polling: " .. tostring(err))
-		dock.every(30 * 1000, reload)
+		shell.every(30 * 1000, reload)
 	end
 	reload()
 end

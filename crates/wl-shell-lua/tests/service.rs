@@ -42,9 +42,9 @@ fn daemon() -> Option<(Daemon, String)> {
 }
 
 const PLUGIN: &str = r#"
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 local got = {}
-local function put(k, v) got[k] = v; dock.redraw() end
+local function put(k, v) got[k] = v; shell.redraw() end
 local gen, notes, title, obj = nil, {}, 'none', nil
 local notifications
 
@@ -59,7 +59,7 @@ local function export()
       Gen = { '', 's', function() return gen end },
       Sender = { '', 's', function(args, call) return call.sender end },
       Later = { 's', 's', function(args, call)
-        dock.timer(50, function() call:reply(args[1] .. '!') end)
+        shell.timer(50, function() call:reply(args[1] .. '!') end)
         return call:later()
       end },
       Fail = { '', '', function() error({ name = 'org.example.Error.Nope', message = 'nope' }) end },
@@ -103,15 +103,15 @@ return {
   setup = function(opts)
     gen = opts.gen
     if opts.none then return end
-    if (opts.delay or 0) > 0 then dock.timer(opts.delay, export) else export() end
+    if (opts.delay or 0) > 0 then shell.timer(opts.delay, export) else export() end
     own('Notes')
     own('Taken')
     own('Yield', { allow_replacement = true })
     local ok, err = pcall(bus.own, bus, 'org.example.Notes')
     put('twice', not ok and tostring(err):match('owned already') and 'refused' or tostring(err))
   end,
-  label = function() return dock.json.encode { Notes=got.Notes, Taken=got.Taken, Yield=got.Yield, twice=got.twice, again=got.again } end,
-  popup = function() return dock.ui.image { pixels = got.image } end,
+  label = function() return shell.json.encode { Notes=got.Notes, Taken=got.Taken, Yield=got.Yield, twice=got.twice, again=got.again } end,
+  popup = function() return shell.ui.image { pixels = got.image } end,
 }
 "#;
 

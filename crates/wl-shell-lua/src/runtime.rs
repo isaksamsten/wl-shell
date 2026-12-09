@@ -135,10 +135,6 @@ pub enum Event {
 pub struct Settings {
     /// Worker threads.
     pub threads: usize,
-    /// The globals the table of host functions goes by, all the same
-    /// table: a neutral `shell` for plugins meant for every host, and
-    /// the host's own name (`dock`).
-    pub namespace: &'static [&'static str],
     /// Which host this is, for plugins (`shell.host`): `dock` or
     /// `wallpaper`.
     pub host: &'static str,
@@ -161,7 +157,6 @@ impl Default for Settings {
         let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
         Settings {
             threads: cpus.clamp(2, 4),
-            namespace: &["shell", "dock"],
             host: "dock",
             memory: 64 << 20,
             without: &[],
@@ -988,7 +983,7 @@ impl Runtime {
         Some(ticket)
     }
 
-    /// `instance`'s app is known by these names now (`dock.app`); a
+    /// `instance`'s app is known by these names now (`shell.app`); a
     /// running state hears of it, and a (re)started one starts with it.
     pub fn set_app(&self, instance: &str, app: AppInfo) {
         let Some(slot) = lock(&self.shared.slots).get(instance).cloned() else {

@@ -3,7 +3,7 @@
 -- with: `osd.show` 'light 40' shows its OSD at 40, `osd.card` 'light a'
 -- shows the card 'a'. What it last heard closed shows as the card
 -- 'heard'.
-local ui = dock.ui
+local ui = shell.ui
 local key, level, heard = 'level', 0, ''
 
 return {
@@ -16,9 +16,9 @@ return {
     end
     if msg.topic == 'osd.show' then
       level = tonumber(arg)
-      dock.banner.show{ key = key, kind = 'osd', timeout = 0 }
+      shell.banner.show{ key = key, kind = 'osd', timeout = 0 }
     else
-      dock.banner.show{ key = arg, timeout = 0 }
+      shell.banner.show{ key = arg, timeout = 0 }
     end
   end,
   banner = function(k)
@@ -32,7 +32,7 @@ return {
   end,
   on_banner_closed = function(k, why)
     heard = k .. ' ' .. why
-    dock.banner.show{ key = 'heard', timeout = 0 }
+    shell.banner.show{ key = 'heard', timeout = 0 }
   end,
 }
 

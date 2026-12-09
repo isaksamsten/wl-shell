@@ -51,8 +51,8 @@ const MIN_EVERY: u64 = 10;
 /// How often a process whose output closed is checked for its exit.
 const EXIT_POLL: Duration = Duration::from_millis(50);
 
-/// The registry key of the table of host functions, whatever globals
-/// it goes by (a plugin may reassign those).
+/// The registry key of the table of host functions, whatever the
+/// `shell` global is now (a plugin may reassign it).
 pub(crate) const NAMESPACE: &str = "wl_shell.namespace";
 
 /// The table of host functions.
@@ -60,8 +60,7 @@ pub(crate) fn namespace(lua: &Lua) -> mlua::Result<Table> {
     lua.named_registry_value(NAMESPACE)
 }
 
-/// Sandbox the globals of `lua` and add the host functions, as each of
-/// `settings.namespace`.
+/// Sandbox the globals of `lua` and add the host functions, as `shell`.
 pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::Result<()> {
     let modules = settings.modules;
     let g = lua.globals();
@@ -235,9 +234,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     for name in settings.without {
         ns.set(*name, Value::Nil)?;
     }
-    for name in settings.namespace {
-        g.set(*name, &ns)?;
-    }
+    g.set("shell", &ns)?;
     lua.set_named_registry_value(NAMESPACE, ns)?;
     Ok(())
 }

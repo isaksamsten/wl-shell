@@ -252,7 +252,7 @@ small output shrinks it. Outputs without a wallpaper
 `frame` has the widget's box (`w`, `h`, logical pixels; the bound of an
 `"auto"` size), the output's `scale`, `output` (with `per_output = true`,
 the plugin draws a tree per output), `scheme` and `backdrop`. The host
-functions are under `shell` (and `dock`, so dock plugins run unchanged);
+functions are under `shell`;
 `shell.host` is `"wallpaper"`, and `span`, `banner` and `area` are the
 dock's alone. A plugin is reloaded when its file is saved; one that fails
 shows nothing, and never makes the wallpaper flash.

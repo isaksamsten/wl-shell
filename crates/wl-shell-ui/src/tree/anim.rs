@@ -23,7 +23,7 @@ use wl_shell_render::ui::{self, LivePart, Player};
 pub const POPUP_FPS: f64 = 60.0;
 
 /// Seconds since the epoch: the animations' clock, and `live.at`'s
-/// (`dock.now()`).
+/// (`shell.now()`).
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

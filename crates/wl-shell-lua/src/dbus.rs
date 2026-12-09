@@ -1,8 +1,8 @@
-//! `dock.dbus`: a generic D-Bus client, so services are Lua code; and
+//! `shell.dbus`: a generic D-Bus client, so services are Lua code; and
 //! services of its own (`own`, `export`, see `service.rs`).
 //!
 //! ```lua
-//! local bus = dock.dbus.session()                 -- or dock.dbus.system()
+//! local bus = shell.dbus.session()                 -- or shell.dbus.system()
 //! bus:call{dest = ..., path = ..., iface = ..., method = ..., signature = 'ox',
 //!   args = {...}, timeout = 5000, on_reply = function(ret, err) end}
 //! bus:get(dest, path, iface, name, function(value, err) end)
@@ -966,7 +966,7 @@ fn timeout(ms: Option<f64>) -> Duration {
     }
 }
 
-/// `dock.dbus.session()` / `system()`.
+/// `shell.dbus.session()` / `system()`.
 struct BusHandle(BusKind);
 
 impl UserData for BusHandle {

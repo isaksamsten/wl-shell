@@ -6,7 +6,7 @@
 //! host tracks come out.
 //!
 //! The tree is plain data and knows nothing of Lua; wl-shell-lua builds
-//! it from a plugin's `dock.ui` constructors. Colors are the theme's by
+//! it from a plugin's `shell.ui` constructors. Colors are the theme's by
 //! default (`Theme`, from the host's appearance), so a tree looks native
 //! without styling anything.
 

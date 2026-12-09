@@ -1,4 +1,4 @@
-//! Areas: surfaces plugins open out of the dock (`dock.area.open{…}`),
+//! Areas: surfaces plugins open out of the dock (`shell.area.open{…}`),
 //! as the dock queues them. Pure; unit tested.
 //!
 //! One area shows at a time. Prompts go first: high ones before the

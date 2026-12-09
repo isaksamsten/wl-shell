@@ -29,7 +29,7 @@
 -- UPower, logind, the settings portal (dark style), and the bundled
 -- notifications plugin (do not disturb).
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 
 local P = {
 	topics = { "control.toggle", "control.open", "control.close", "control.quick", "notifications.dnd.changed" },
@@ -94,7 +94,7 @@ local function merge(t, p)
 end
 
 local function decode(line)
-	local ok, v = pcall(dock.json.decode, line)
+	local ok, v = pcall(shell.json.decode, line)
 	if ok and type(v) == "table" then
 		return v
 	end
@@ -126,23 +126,23 @@ local function argv_opt(v)
 	return v
 end
 
--- dock.spawn that says why it failed instead of raising; `on_exit` then
+-- shell.spawn that says why it failed instead of raising; `on_exit` then
 -- hears nil, after the current call.
 local function spawn(argv, on_exit, on_line)
-	local ok, h = pcall(dock.spawn, argv, { on_line = on_line, on_exit = on_exit })
+	local ok, h = pcall(shell.spawn, argv, { on_line = on_line, on_exit = on_exit })
 	if ok then
 		return h
 	end
 	print(tostring(h))
 	if on_exit then
-		dock.timer(0, function()
+		shell.timer(0, function()
 			on_exit(nil)
 		end)
 	end
 end
 
 local function run(argv)
-	local ok, err = dock.run(argv)
+	local ok, err = shell.run(argv)
 	if not ok then
 		print(tostring(err))
 	end
@@ -154,9 +154,9 @@ local redraw_due = false
 local function soon()
 	if not redraw_due then
 		redraw_due = true
-		dock.timer(50, function()
+		shell.timer(50, function()
 			redraw_due = false
-			dock.redraw()
+			shell.redraw()
 		end)
 	end
 end
@@ -170,13 +170,13 @@ local function stream(name, argv, on_line, on_start)
 		if on_start then
 			on_start()
 		end
-		local started = dock.now()
+		local started = shell.now()
 		local h = spawn(argv, function(code)
-			if dock.now() - started > 60 then
+			if shell.now() - started > 60 then
 				delay = 1
 			end
 			print(("%s exited (%s); again in %d s"):format(name, tostring(code), delay))
-			dock.timer(delay * 1000, start)
+			shell.timer(delay * 1000, start)
 			delay = math.min(delay * 2, 60)
 		end, on_line)
 		return h
@@ -683,13 +683,13 @@ local function wifi_set(on)
 			end)
 		end
 	end)
-	dock.redraw()
+	shell.redraw()
 end
 
 -- Ask the Wi-Fi devices to look for networks (at most every 10 s unless
 -- `force`d).
 local function wifi_scan(force)
-	local now = dock.now()
+	local now = shell.now()
 	if not force and now - net.scan_at < 10 then
 		return
 	end
@@ -732,22 +732,22 @@ local function wifi_connect(n, password)
 	if n.enterprise or n.wep then
 		net.expanded = n.ssid
 		net.error = { ssid = n.ssid, text = "Set this network up in the network settings" }
-		dock.redraw()
+		shell.redraw()
 		return
 	end
 	local known = known_conns(n.ssid)
 	if n.secure and not password and #known == 0 then
 		net.ask, net.expanded, net.draft = n.ssid, n.ssid, ""
-		dock.redraw()
+		shell.redraw()
 		return
 	end
 	net.ask = nil
 	net.pending = { ssid = n.ssid, device = d.path, secure = n.secure, password = password ~= nil }
 	local pending = net.pending
-	dock.timer(90000, function()
+	shell.timer(90000, function()
 		if net.pending == pending then
 			net.pending = nil
-			dock.redraw()
+			shell.redraw()
 		end
 	end)
 	if password and #known > 0 then
@@ -770,13 +770,13 @@ local function wifi_connect(n, password)
 	else
 		add_and_activate(n, d, password)
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 local function wifi_submit(n, password)
 	if password == "" or (not n.sae and #password < 8) then
 		net.error = { ssid = n.ssid, text = "A Wi-Fi password has at least 8 characters" }
-		dock.redraw()
+		shell.redraw()
 		return
 	end
 	net.draft = ""
@@ -797,7 +797,7 @@ local function wifi_forget(ssid)
 	if net.expanded == ssid then
 		net.expanded = nil
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 -- The VPN and WireGuard profiles, by name, with their active connection.
@@ -1040,7 +1040,7 @@ local function bt_power(on, retried)
 			if on and not retried and tostring(err):find("Blocked") then
 				-- Soft-blocked by rfkill: unblock it, then try again.
 				spawn({ "rfkill", "unblock", "bluetooth" }, function()
-					dock.timer(500, function()
+					shell.timer(500, function()
 						bt_power(true, true)
 					end)
 				end)
@@ -1055,7 +1055,7 @@ local function bt_power(on, retried)
 			end)
 		end)
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 -- Look for devices for a minute (`on`), or stop looking.
@@ -1080,12 +1080,12 @@ local function bt_discover(on)
 	end
 	bt.scanning = on
 	if on then
-		bt.scan_timer = dock.timer(60000, function()
+		bt.scan_timer = shell.timer(60000, function()
 			bt.scan_timer = nil
 			bt_discover(false)
 		end)
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 local function bt_searching()
@@ -1117,7 +1117,7 @@ local function bt_device_call(d, method, busy, timeout, done)
 			soon()
 		end,
 	})
-	dock.redraw()
+	shell.redraw()
 end
 
 local function bt_connect(d)
@@ -1158,7 +1158,7 @@ local function bt_forget(d)
 	if bt.expanded == d.path then
 		bt.expanded = nil
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 local function bt_click(d)
@@ -1317,13 +1317,13 @@ end
 local function set_mute(n, muted)
 	n.mute = muted
 	spawn({ "wpctl", "set-mute", tostring(n.node), muted and "1" or "0" })
-	dock.redraw()
+	shell.redraw()
 end
 
 local function set_default(n)
 	audio.defaults[n.class == K.SINK and "default.audio.sink" or "default.audio.source"] = n.name
 	spawn({ "wpctl", "set-default", tostring(n.node) })
-	dock.redraw()
+	shell.redraw()
 end
 
 local function audio_start()
@@ -1349,7 +1349,7 @@ K.SYS = "/sys/class/backlight/"
 local light = { device = nil, max = nil, raw = nil, set_at = 0 }
 
 local function light_number(file)
-	local text = dock.read(K.SYS .. light.device .. "/" .. file)
+	local text = shell.read(K.SYS .. light.device .. "/" .. file)
 	return text and tonumber(text:match("%d+"))
 end
 
@@ -1361,9 +1361,9 @@ local function light_found(name)
 		light.device = nil
 		return
 	end
-	dock.watch(K.SYS .. name .. "/brightness", function()
+	shell.watch(K.SYS .. name .. "/brightness", function()
 		-- Not while it is being set here: logind may not have caught up.
-		if dock.now() - light.set_at > 1 then
+		if shell.now() - light.set_at > 1 then
 			light.raw = light_number("brightness") or light.raw
 			soon()
 		end
@@ -1398,7 +1398,7 @@ local function light_set(v)
 		return
 	end
 	local value = math.max(1, math.floor(clamp(v, 0.01, 1) * light.max + 0.5))
-	light.raw, light.set_at = value, dock.now()
+	light.raw, light.set_at = value, shell.now()
 	system:call({
 		dest = K.LOGIND,
 		path = K.SESSION,
@@ -1486,7 +1486,7 @@ local function ppd_set(id)
 			print("ActiveProfile: " .. tostring(err))
 		end
 	end)
-	dock.redraw()
+	shell.redraw()
 end
 
 local function ppd_next()
@@ -1626,11 +1626,11 @@ local function session_click(a)
 		if confirm_timer then
 			confirm_timer:cancel()
 		end
-		confirm_timer = dock.timer(4000, function()
+		confirm_timer = shell.timer(4000, function()
 			confirming, confirm_timer = nil, nil
-			dock.redraw()
+			shell.redraw()
 		end)
-		dock.redraw()
+		shell.redraw()
 		return
 	end
 	confirming = nil
@@ -1688,18 +1688,18 @@ local function daemon_start(t)
 			argv[#argv + 1] = tostring(a)
 		end
 	end
-	local started = dock.now()
+	local started = shell.now()
 	t.value, t.stopping, t.error = true, false, nil
 	t.proc = spawn(argv, function(code)
 		t.proc, t.pid, t.value = nil, nil, false
-		if not t.stopping and dock.now() - started < 3 then
+		if not t.stopping and shell.now() - started < 3 then
 			t.error = "Stopped at once (" .. tostring(code) .. ")"
 		end
-		dock.redraw()
+		shell.redraw()
 	end, function(line)
 		t.pid = t.pid or tonumber(line)
 	end)
-	dock.redraw()
+	shell.redraw()
 end
 
 local function daemon_stop(t)
@@ -1713,7 +1713,7 @@ local function daemon_stop(t)
 	else
 		t.proc:kill()
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 local function refresh_toggle(t)
@@ -1731,7 +1731,7 @@ local function refresh_toggle(t)
 			t.value = code == 0
 		end
 		if t.value ~= before then
-			dock.redraw()
+			shell.redraw()
 		end
 	end, function(line)
 		if #out < 64 then
@@ -1750,7 +1750,7 @@ local function portal_read(t)
 	local function seen(v)
 		if type(v) == "number" then
 			t.value = v == 1
-			dock.redraw()
+			shell.redraw()
 		end
 	end
 	session:call({
@@ -1791,7 +1791,7 @@ local function portal_start(t)
 		on_signal = function(args)
 			if args[1] == K.APPEARANCE and args[2] == "color-scheme" and type(args[3]) == "number" then
 				t.value = args[3] == 1
-				dock.redraw()
+				shell.redraw()
 			end
 		end,
 	})
@@ -1821,10 +1821,10 @@ local function set_toggle(t, on)
 			else
 				refresh_toggle(t)
 			end
-			dock.redraw()
+			shell.redraw()
 		end)
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 -- A toggle from its table in `toggles`, on top of `base` (a preset's).
@@ -1898,7 +1898,7 @@ local function toggles_setup(list)
 		if t.kind == "command" then
 			refresh_toggle(t)
 			if t.interval then
-				dock.every(t.interval, function()
+				shell.every(t.interval, function()
 					refresh_toggle(t)
 				end)
 			end
@@ -1913,12 +1913,12 @@ end
 local dnd = { known = false, on = false }
 
 local function dnd_query(tries)
-	dock.ask("notifications.dnd", "status", function(out)
+	shell.ask("notifications.dnd", "status", function(out)
 		if out == "on" or out == "off" then
 			dnd.known, dnd.on = true, out == "on"
-			dock.redraw()
+			shell.redraw()
 		elseif tries < 5 then
-			dock.timer(3000, function()
+			shell.timer(3000, function()
 				dnd_query(tries + 1)
 			end)
 		end
@@ -1927,13 +1927,13 @@ end
 
 local function dnd_set(on)
 	dnd.on = on
-	dock.ask("notifications.dnd", on and "on" or "off", function(out)
+	shell.ask("notifications.dnd", on and "on" or "off", function(out)
 		if out == "on" or out == "off" then
 			dnd.on = out == "on"
 		end
-		dock.redraw()
+		shell.redraw()
 	end)
-	dock.redraw()
+	shell.redraw()
 end
 
 -- -- quick tiles ----------------------------------------------------------------
@@ -2165,7 +2165,7 @@ local function set_section(id)
 	if area_open then
 		section_shown(id)
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 local function has_section(id)
@@ -2194,15 +2194,15 @@ function open_area(sec, force)
 	if area_open then
 		return
 	end
-	if not force and dock.now() - closed_at < 0.4 then
+	if not force and shell.now() - closed_at < 0.4 then
 		return
 	end
 	area_open = true
 	-- Old errors don't come back with it.
 	net.error, bt.error = nil, nil
-	dock.area.open({ key = AREA, kind = "panel" })
+	shell.area.open({ key = AREA, kind = "panel" })
 	section_shown(section)
-	dock.redraw()
+	shell.redraw()
 end
 
 function close_area()
@@ -2210,9 +2210,9 @@ function close_area()
 		return
 	end
 	area_open = false
-	dock.area.close(AREA)
+	shell.area.close(AREA)
 	bt_discover(false)
-	dock.redraw()
+	shell.redraw()
 end
 
 -- -- trees: the popup -------------------------------------------------------------
@@ -2374,10 +2374,10 @@ function P.on_open()
 	for _, t in pairs(toggles) do
 		refresh_toggle(t)
 	end
-	if light.device and dock.now() - light.set_at > 1 then
+	if light.device and shell.now() - light.set_at > 1 then
 		light.raw = light_number("brightness") or light.raw
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 -- -- trees: the tile and the label ------------------------------------------------
@@ -2468,7 +2468,7 @@ end
 
 -- The `t` the dock shows now, as near as we can tell.
 function Tile.shown()
-	local p = (dock.now() - Tile.at) / Tile.SLIDE
+	local p = (shell.now() - Tile.at) / Tile.SLIDE
 	return Tile.t0 + (Tile.target - Tile.t0) * Tile.ease(p)
 end
 
@@ -2490,7 +2490,7 @@ function Tile.track(levels)
 	end
 	local t = Tile.shown()
 	Tile.from = Tile.levels_at(t)
-	Tile.to, Tile.t0, Tile.at = levels, t, dock.now()
+	Tile.to, Tile.t0, Tile.at = levels, t, shell.now()
 	Tile.target = t < 0.5 and 1 or 0
 end
 
@@ -2841,7 +2841,7 @@ local function network_row(n)
 		if open and net.ask == n.ssid then
 			net.ask = nil
 		end
-		dock.redraw()
+		shell.redraw()
 	end
 	local col = {
 		gap = 6,
@@ -2897,7 +2897,7 @@ local function network_row(n)
 				tooltip = net.reveal and "Hide" or "Show",
 				on_click = function()
 					net.reveal = not net.reveal
-					dock.redraw()
+					shell.redraw()
 				end,
 			}),
 			ui.button({ key = k .. ":join", label = "Connect", variant = "filled", on_click = submit }),
@@ -2959,7 +2959,7 @@ local function network_body()
 		return { title_row("Network"), muted("NetworkManager isn't running.") }
 	end
 	local list, d = networks()
-	local scanning = d and net.wifi and dock.now() - net.scan_at < 4
+	local scanning = d and net.wifi and shell.now() - net.scan_at < 4
 	local out = {
 		title_row("Wi-Fi", d and net.wifi and net.hw and ui.button({
 			key = "wifi:scan",
@@ -2968,8 +2968,8 @@ local function network_body()
 			enabled = not scanning,
 			on_click = function()
 				wifi_scan(true)
-				dock.redraw()
-				dock.timer(4100, dock.redraw)
+				shell.redraw()
+				shell.timer(4100, shell.redraw)
 			end,
 		}), d and ui.toggle({ key = "wifi:on", value = net.wifi and net.hw, enabled = net.hw, on_change = wifi_set })),
 	}
@@ -3085,7 +3085,7 @@ local function device_row(d)
 			}),
 			d.Paired and more_button(k .. ":more", open, function()
 				bt.expanded = (not open) and d.path or nil
-				dock.redraw()
+				shell.redraw()
 			end) or nil,
 		}),
 	}
@@ -3153,7 +3153,7 @@ local function bluetooth_body()
 				on_change = function(want)
 					bt_power(want)
 					if want and area_open and section == "bluetooth" then
-						dock.timer(1500, function()
+						shell.timer(1500, function()
 							bt_discover(true)
 						end)
 					end
@@ -3379,9 +3379,9 @@ end
 function P.on_area_closed(key)
 	if key == AREA then
 		area_open = false
-		closed_at = dock.now()
+		closed_at = shell.now()
 		bt_discover(false)
-		dock.redraw()
+		shell.redraw()
 	end
 end
 
@@ -3422,7 +3422,7 @@ function P.on_message(msg, reply)
 	local out
 	if msg.topic == "notifications.dnd.changed" then
 		dnd.known, dnd.on = true, p == "on"
-		dock.redraw()
+		shell.redraw()
 	elseif msg.topic == "control.toggle" then
 		local sec = type(p) == "table" and p.section or p
 		if area_open and (sec == nil or sec == section) then
@@ -3513,9 +3513,9 @@ function P.setup(o)
 		opts.commands[a.id] = argv_opt(o[a.id])
 	end
 	local span = (o.span == "wide" or o.span == "extra-wide") and o.span or "normal"
-	dock.span({ horizontal = span, vertical = "normal" })
+	shell.span({ horizontal = span, vertical = "normal" })
 
-	system, session = dock.dbus.system(), dock.dbus.session()
+	system, session = shell.dbus.system(), shell.dbus.session()
 	nm_start()
 	bt_start()
 	ppd_start()

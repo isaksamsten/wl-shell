@@ -187,7 +187,7 @@ pub(crate) fn host(lua: &Lua) -> mlua::Result<Arc<Host>> {
         .ok_or_else(|| mlua::Error::runtime("no host"))
 }
 
-/// `dock.app`: the names the dock knows the app by; nil without one.
+/// `shell.app`: the names the dock knows the app by; nil without one.
 fn app_table(lua: &Lua, app: Option<&AppInfo>) -> mlua::Result<Value> {
     let Some(app) = app else {
         return Ok(Value::Nil);
@@ -856,7 +856,7 @@ impl State {
         }
     }
 
-    /// The dock knows the app by other names now: `dock.app` changes (in
+    /// The dock knows the app by other names now: `shell.app` changes (in
     /// place, so tables kept from it see the change), `on_app()` hears
     /// of it, and the plugin redraws.
     pub fn set_app(&self, app: &AppInfo) -> Outcome<()> {

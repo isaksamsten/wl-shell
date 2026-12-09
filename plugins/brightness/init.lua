@@ -13,7 +13,7 @@
 -- a level with `echo 40 | wl-dock emit --topic brightness.set`. A number
 -- with `up` or `down` is the step for that press.
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = { topics = { "brightness.up", "brightness.down", "brightness.set" } }
 local LOGIND = "org.freedesktop.login1"
 local SESSION = "/org/freedesktop/login1/session/auto"
@@ -26,7 +26,7 @@ local step, min, osd, timeout = 5, 1, true, nil
 local device -- its name under /sys/class/backlight, once found
 local max -- its max_brightness
 local raw -- its brightness, as last read or set
-local set_at = 0 -- when it was last set here (dock.now())
+local set_at = 0 -- when it was last set here (shell.now())
 local searching = false -- looking for a device
 local waiting = {} -- messages that came while it looked
 local bus
@@ -36,7 +36,7 @@ local function clamp(v, lo, hi)
 end
 
 local function number(name)
-	local text = dock.read(SYS .. device .. "/" .. name)
+	local text = shell.read(SYS .. device .. "/" .. name)
 	return text and tonumber(text:match("%d+"))
 end
 
@@ -55,7 +55,7 @@ end
 -- Read it again (something else may have changed it), unless it was set
 -- here a moment ago and logind may not have caught up yet.
 local function refresh()
-	if device and dock.now() - set_at > 1 then
+	if device and shell.now() - set_at > 1 then
 		max = number("max_brightness") or max
 		raw = number("brightness") or raw
 	end
@@ -76,7 +76,7 @@ local function set(pct, show)
 		return
 	end
 	local value = value_of(pct)
-	raw, set_at = value, dock.now()
+	raw, set_at = value, shell.now()
 	bus:call({
 		dest = LOGIND,
 		path = SESSION,
@@ -89,14 +89,14 @@ local function set(pct, show)
 				print("brightness: " .. tostring(err))
 				set_at = 0
 				refresh()
-				dock.redraw()
+				shell.redraw()
 			end
 		end,
 	})
 	if show and osd then
-		dock.banner.show({ key = "brightness", kind = "osd", timeout = timeout })
+		shell.banner.show({ key = "brightness", kind = "osd", timeout = timeout })
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 -- One step up (`dir` 1) or down (-1), to the next multiple of `by` that
@@ -160,7 +160,7 @@ local function found(name)
 			handle(msg)
 		end
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.setup(opts)
@@ -176,13 +176,13 @@ function P.setup(opts)
 	if type(opts.timeout) == "number" then
 		timeout = opts.timeout
 	end
-	bus = dock.dbus.system()
+	bus = shell.dbus.system()
 	if type(opts.device) == "string" and opts.device ~= "" then
 		found(opts.device)
 		return
 	end
 	searching = true
-	dock.spawn({ "ls", SYS }, {
+	shell.spawn({ "ls", SYS }, {
 		on_line = function(line)
 			if not device and line ~= "" then
 				found(line)
@@ -263,7 +263,7 @@ end
 
 function P.on_open()
 	refresh()
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.popup()

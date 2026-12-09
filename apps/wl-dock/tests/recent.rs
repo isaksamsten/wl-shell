@@ -1,7 +1,7 @@
 //! The bundled recent plugin reading a recently-used.xbel: an app's own
 //! files only, newest first, without those that are gone, with their
 //! thumbnails from the cache; following the file as it changes
-//! (`dock.watch`); and opening a file on click.
+//! (`shell.watch`); and opening a file on click.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};

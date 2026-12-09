@@ -17,9 +17,9 @@
 -- replace. `popup = false` leaves out the popup (it is off on an app
 -- unless `popup = true`).
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local C = {}
-local format, date, face, popup = "%H:%M", "%A %e %B", dock.app == nil, dock.app == nil
+local format, date, face, popup = "%H:%M", "%A %e %B", shell.app == nil, shell.app == nil
 
 C.popup_on = "click"
 
@@ -37,7 +37,7 @@ function C.setup(opts)
 		popup = opts.popup
 	end
 	-- The dock only redraws what changed.
-	dock.every(1000, dock.redraw)
+	shell.every(1000, shell.redraw)
 end
 
 function C.label()

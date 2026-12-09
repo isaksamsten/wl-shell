@@ -1,4 +1,4 @@
-//! `dock.watch` end to end: real files, the inotify thread, a state.
+//! `shell.watch` end to end: real files, the inotify thread, a state.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -98,9 +98,9 @@ fn watcher(path: &Path, opts: &str) -> String {
         "local log = {{}}
          return {{
            setup = function()
-             assert(dock.watch({:?}, function(paths)
+             assert(shell.watch({:?}, function(paths)
                log[#log + 1] = table.concat(paths, '|')
-               dock.redraw()
+               shell.redraw()
              end, {opts}))
            end,
            label = function() local s = table.concat(log, ';'); log = {{}}; return s end,
@@ -219,15 +219,15 @@ fn errors_limits_cancelling_and_reloading() {
          local hits = 0
          return {{
            setup = function()
-             local none, err = dock.watch('/nonexistent/folder/file', function() end)
+             local none, err = shell.watch('/nonexistent/folder/file', function() end)
              assert(none == nil and err:find('/nonexistent/folder'), err)
              local handles = {{}}
-             for i = 1, 256 do handles[i] = assert(dock.watch(dir, function() hits = hits + 1 end)) end
-             assert(not pcall(dock.watch, dir, function() end))
+             for i = 1, 256 do handles[i] = assert(shell.watch(dir, function() hits = hits + 1 end)) end
+             assert(not pcall(shell.watch, dir, function() end))
              -- Cancelled, they make room, and are heard no more.
              for i = 1, 256 do handles[i]:cancel() end
              handles[1]:cancel()
-             assert(dock.watch(dir, function() hits = hits + 1; dock.redraw() end))
+             assert(shell.watch(dir, function() hits = hits + 1; shell.redraw() end))
            end,
            label = function() return tostring(hits) end,
          }}",

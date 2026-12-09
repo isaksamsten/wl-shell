@@ -44,7 +44,7 @@
 -- have an x past the monitor's width. An argv can also be a list of
 -- argvs, run one after the other.
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = { per_output = true, popup_on = "click" }
 
 local DUR = 420 -- ms a change takes on the tile
@@ -556,7 +556,7 @@ end
 local function update()
 	flush_timer = nil
 	M = build()
-	local now = dock.now()
+	local now = shell.now()
 	local changed = false
 	for o in pairs(M) do
 		local sc = scene_of(o)
@@ -585,7 +585,7 @@ local function update()
 		changed = true
 	end
 	if changed or popup_open then
-		dock.redraw()
+		shell.redraw()
 	end
 end
 
@@ -594,7 +594,7 @@ end
 local function soon()
 	heard = true
 	if not flush_timer then
-		flush_timer = dock.timer(0, update)
+		flush_timer = shell.timer(0, update)
 	end
 end
 
@@ -650,7 +650,7 @@ local function run(cmd)
 	local function step()
 		i = i + 1
 		if seq[i] then
-			local ok, err = pcall(dock.spawn, seq[i], { on_exit = step })
+			local ok, err = pcall(shell.spawn, seq[i], { on_exit = step })
 			if not ok then
 				warn("run:" .. tostring(err), tostring(err))
 			end
@@ -755,7 +755,7 @@ local function umbriel()
 	return {
 		command = { "umbriel", "subscribe", "outputs,workspaces,windows" },
 		line = function(line, s)
-			local ok, e = pcall(dock.json.decode, line)
+			local ok, e = pcall(shell.json.decode, line)
 			if not ok or type(e) ~= "table" or type(e.data) ~= "table" then
 				return
 			end
@@ -819,18 +819,18 @@ local function niri()
 	-- niri's event stream has no outputs: ask for their sizes.
 	local function ask_outputs(s)
 		-- At most every 5 s: an output niri doesn't list stays unknown.
-		if asking or (asked and dock.now() - asked < 5) then
+		if asking or (asked and shell.now() - asked < 5) then
 			return
 		end
-		asking, asked = true, dock.now()
+		asking, asked = true, shell.now()
 		local buf = {}
-		dock.spawn({ "niri", "msg", "-j", "outputs" }, {
+		shell.spawn({ "niri", "msg", "-j", "outputs" }, {
 			on_line = function(l)
 				buf[#buf + 1] = l
 			end,
 			on_exit = function()
 				asking = false
-				local ok, t = pcall(dock.json.decode, table.concat(buf, "\n"))
+				local ok, t = pcall(shell.json.decode, table.concat(buf, "\n"))
 				if ok and type(t) == "table" then
 					sizes = {}
 					for name, o in pairs(t) do
@@ -946,7 +946,7 @@ local function niri()
 	return {
 		command = { "niri", "msg", "-j", "event-stream" },
 		line = function(line, s)
-			local ok, e = pcall(dock.json.decode, line)
+			local ok, e = pcall(shell.json.decode, line)
 			if not ok or type(e) ~= "table" then
 				return
 			end
@@ -1045,18 +1045,18 @@ end
 
 local function stopped(why)
 	proc = nil
-	local ran = started and dock.now() - started or 0
+	local ran = started and shell.now() - started or 0
 	backoff = (backoff == 0 or ran >= STABLE) and FIRST or math.min(backoff * 2, LAST)
 	warn("stopped:" .. why, why .. "; restarting in " .. backoff .. " s")
-	restart = dock.timer(backoff * 1000, start)
+	restart = shell.timer(backoff * 1000, start)
 end
 
 start = function()
 	restart = nil
 	gen = gen + 1
 	local mine = gen
-	started = dock.now()
-	local ok, handle = pcall(dock.spawn, command_opt or adapter.command, {
+	started = shell.now()
+	local ok, handle = pcall(shell.spawn, command_opt or adapter.command, {
 		on_line = function(line)
 			if mine ~= gen then
 				return
@@ -1096,7 +1096,7 @@ local function rerun()
 end
 
 local function load_adapter(path)
-	local text, err = dock.read(path)
+	local text, err = shell.read(path)
 	if not text then
 		return nil, "adapter: " .. tostring(err)
 	end
@@ -1138,14 +1138,14 @@ function P.setup(opts)
 	end
 	wrap = opts.wrap == true
 	local span = (opts.span == "wide" or opts.span == "extra-wide") and opts.span or "normal"
-	dock.span({ horizontal = span, vertical = "normal" })
+	shell.span({ horizontal = span, vertical = "normal" })
 	if type(opts.command) == "string" or type(opts.command) == "table" then
 		command_opt = opts.command
 	end
 	if type(opts.adapter) == "string" then
 		adapter_path = opts.adapter
 		adapter, problem = load_adapter(adapter_path)
-		dock.watch(adapter_path, function()
+		shell.watch(adapter_path, function()
 			local m, err = load_adapter(adapter_path)
 			if not m then
 				return print(err)
@@ -1412,7 +1412,7 @@ local function card(e, o)
 			local to = clamp(at + (dir == "right" and step or -step), lo, hi)
 			if to ~= at then
 				pans[ws.id] = to
-				dock.redraw()
+				shell.redraw()
 			end
 		end,
 		ui.col(body),

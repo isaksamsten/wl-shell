@@ -35,7 +35,7 @@
 --   interval  Least ms between looks at the folders while files change
 --             (default 1000, at least 250)
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local anim = require("anim")
 local P = {}
 
@@ -73,7 +73,7 @@ local active = {}
 local finished = {}
 -- Paths the watches reported since the last look.
 local changed = {}
--- Until when (dock.now()) the disc shows a finished download.
+-- Until when (shell.now()) the disc shows a finished download.
 local done_until = 0
 -- What the browser publishes over D-Bus: whether progress shows, and 0–1.
 local entry_visible, entry_value
@@ -86,7 +86,7 @@ local FIREFOX = { "firefox", "librewolf", "waterfox", "floorp", "zen", "mullvad"
 local CHROMIUM = { "chrom", "brave", "vivaldi", "edge", "opera", "yandex", "thorium" }
 
 local function guess()
-	local app = dock.app
+	local app = shell.app
 	if not app then
 		return nil
 	end
@@ -167,7 +167,7 @@ local function default_folder()
 	if not config or config == "" then
 		config = HOME .. "/.config"
 	end
-	local text = dock.read(config .. "/user-dirs.dirs")
+	local text = shell.read(config .. "/user-dirs.dirs")
 	local dir = text and ("\n" .. text):match('\nXDG_DOWNLOAD_DIR="([^"\n]*)"')
 	if dir and dir ~= "" and expand(dir) ~= HOME then
 		return dir
@@ -181,7 +181,7 @@ local function find(args, found, done)
 	for _, a in ipairs(args) do
 		argv[#argv + 1] = a
 	end
-	dock.spawn(argv, {
+	shell.spawn(argv, {
 		on_line = function(line)
 			local size, mtime, path = line:match("^(%d+)\t([%d.]+)\t(.+)$")
 			if path then
@@ -233,7 +233,7 @@ local function add_finished(path, size, now)
 end
 
 local function apply(partials, stats, touched)
-	local now = dock.now()
+	local now = shell.now()
 	local started = {}
 	for path, f in pairs(partials) do
 		local dir, name = split(path)
@@ -287,7 +287,7 @@ local function apply(partials, stats, touched)
 	if next(active) then
 		if not ticker then
 			-- Look now and then while downloading: a stalled file changes nothing.
-			ticker = dock.every(2000, request)
+			ticker = shell.every(2000, request)
 		end
 	else
 		if ticker then
@@ -296,10 +296,10 @@ local function apply(partials, stats, touched)
 		end
 		if ended then
 			done_until = now + DONE
-			dock.timer(math.floor(DONE * 1000) + 50, dock.redraw)
+			shell.timer(math.floor(DONE * 1000) + 50, shell.redraw)
 		end
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 scan = function()
@@ -310,7 +310,7 @@ scan = function()
 	if #folders == 0 then
 		return
 	end
-	last_scan = dock.now()
+	last_scan = shell.now()
 	local list, seen = {}, {}
 	local function want(p)
 		if not seen[p] then
@@ -386,12 +386,12 @@ request = function()
 	if pending then
 		return
 	end
-	local wait = last_scan + interval / 1000 - dock.now()
+	local wait = last_scan + interval / 1000 - shell.now()
 	if wait <= 0 then
 		scan()
 		return
 	end
-	pending = dock.timer(math.ceil(wait * 1000), function()
+	pending = shell.timer(math.ceil(wait * 1000), function()
 		pending = nil
 		scan()
 	end)
@@ -406,7 +406,7 @@ end
 
 -- The LauncherEntry URIs of the widget's app.
 local function uris()
-	local set, app = {}, dock.app
+	local set, app = {}, shell.app
 	for _, n in ipairs({ app.desktop or false, app.id or false }) do
 		if type(n) == "string" and n ~= "" then
 			set["application://" .. (n:gsub("%.desktop$", "")) .. ".desktop"] = true
@@ -427,7 +427,7 @@ local function on_entry(args)
 	if type(v) == "number" and v == v then
 		entry_value = math.floor(math.max(0, math.min(v, 1)) * 100 + 0.5) / 100
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.setup(opts)
@@ -470,7 +470,7 @@ function P.setup(opts)
 
 	local poll = false
 	for _, f in ipairs(folders) do
-		local w, err = dock.watch(f, on_change)
+		local w, err = shell.watch(f, on_change)
 		if not w then
 			print(err)
 			poll = true
@@ -478,10 +478,10 @@ function P.setup(opts)
 	end
 	if poll then
 		-- A folder that isn't there yet: look for it now and then.
-		dock.every(10000, request)
+		shell.every(10000, request)
 	end
-	if dock.app then
-		dock.dbus.session():watch({
+	if shell.app then
+		shell.dbus.session():watch({
 			iface = "com.canonical.Unity.LauncherEntry",
 			member = "Update",
 			on_signal = on_entry,
@@ -498,7 +498,7 @@ function P.on_app()
 	if now ~= only then
 		only = now
 		active = {}
-		dock.redraw()
+		shell.redraw()
 		request()
 	end
 end
@@ -559,7 +559,7 @@ local function detail(d, p)
 end
 
 local function ago(t)
-	local s = dock.now() - t
+	local s = shell.now() - t
 	if s < 60 then
 		return "Just now"
 	elseif s < 3600 then
@@ -610,7 +610,7 @@ local function open(path)
 		argv[#argv + 1] = a
 	end
 	argv[#argv + 1] = path
-	local ok, err = dock.run(argv)
+	local ok, err = shell.run(argv)
 	if not ok then
 		print(err)
 	end
@@ -629,7 +629,7 @@ end
 local function show(path)
 	local dir = split(path) or folders[1]
 	local ok, err = pcall(function()
-		dock.dbus.session():call({
+		shell.dbus.session():call({
 			dest = "org.freedesktop.FileManager1",
 			path = "/org/freedesktop/FileManager1",
 			iface = "org.freedesktop.FileManager1",
@@ -664,7 +664,7 @@ local function state(list)
 			end
 		end
 		return "waiting"
-	elseif dock.now() < done_until then
+	elseif shell.now() < done_until then
 		return "done"
 	end
 end
@@ -759,10 +759,10 @@ function P.icon(tile)
 	tile = tile or { w = 96, h = 96 }
 	local thick = math.min(tile.w, tile.h)
 	local list = downloads()
-	local base = dock.app and ui.app_icon({}) or ui.icon({ "folder-download", size = thick })
+	local base = shell.app and ui.app_icon({}) or ui.icon({ "folder-download", size = thick })
 	local kind, p = state(list)
 	if not kind then
-		return not dock.app and base or nil
+		return not shell.app and base or nil
 	end
 	local shown
 	if style == "bar" then
@@ -880,12 +880,12 @@ end
 
 local function clear()
 	finished = {}
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.popup()
 	local list = downloads()
-	if #list == 0 and #finished == 0 and dock.app then
+	if #list == 0 and #finished == 0 and shell.app then
 		return nil
 	end
 	local p = #list == 1 and fraction() or nil
@@ -906,7 +906,7 @@ function P.popup()
 	if #list == 0 and #finished == 0 then
 		rows[1] = ui.row({ padding = { 4, 6 }, ui.text({ "No downloads", style = "muted" }) })
 	end
-	local app = dock.app and (dock.app.name or dock.app.id)
+	local app = shell.app and (shell.app.name or shell.app.id)
 	return ui.col({
 		padding = 12,
 		gap = 8,

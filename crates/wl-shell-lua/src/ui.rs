@@ -1,4 +1,4 @@
-//! `dock.ui`: the constructors a plugin builds trees with, and turning
+//! `shell.ui`: the constructors a plugin builds trees with, and turning
 //! what a hook returns into a [`Node`] (wl-shell-render's UI tree).
 //!
 //! A constructor takes a table of props with the children (or a text's
@@ -11,7 +11,7 @@
 //! registry by the node's key (given, or its path), so only keys leave
 //! the thread.
 //!
-//! `dock.theme` holds the theme's color names (`dock.theme.accent ==
+//! `shell.theme` holds the theme's color names (`shell.theme.accent ==
 //! 'accent'`): colors are resolved when the tree is painted, so a theme
 //! change needs no new tree.
 
@@ -391,7 +391,7 @@ impl<'a> Builder<'a> {
     fn node(&mut self, v: Value, name: &str, at: &str, depth: usize) -> R<Node> {
         let Value::Table(t) = v else {
             return Err(format!(
-                "{name}: expected a node (from dock.ui), got {}",
+                "{name}: expected a node (from shell.ui), got {}",
                 v.type_name()
             ));
         };
@@ -400,7 +400,7 @@ impl<'a> Builder<'a> {
             .and_then(|m| m.raw_get::<Option<String>>("__ui").ok().flatten());
         let Some(kind) = kind else {
             return Err(format!(
-                "{name}: expected a node (from dock.ui), got a table"
+                "{name}: expected a node (from shell.ui), got a table"
             ));
         };
         self.nodes += 1;
@@ -1183,7 +1183,7 @@ mod tests {
         let lua = Lua::new();
         let ns = lua.create_table().unwrap();
         install(&lua, &ns).unwrap();
-        lua.globals().set("dock", ns).unwrap();
+        lua.globals().set("shell", ns).unwrap();
         let v: Value = lua.load(code).eval().unwrap();
         let mut b = Builder::new(&lua).unwrap();
         let tree = b.root(v);
@@ -1194,7 +1194,7 @@ mod tests {
     #[test]
     fn a_tree_with_handlers() {
         let (_lua, tree, handlers) = build(
-            "local ui = dock.ui
+            "local ui = shell.ui
              return ui.col{ gap = 4, padding = {2, 6}, align = 'center',
                ui.text{'Hi', style = 'title', max_lines = 1},
                false,
@@ -1202,7 +1202,7 @@ mod tests {
                  ui.button{icon = 'go-next', label = 'Next', on_click = function() end},
                  ui.slider{key = 'seek', value = 3, max = 10, on_commit = function(v) end},
                },
-               ui.box{variant = 'badge', reveal = true, hover = {background = dock.theme.hover}, ui.text{7}},
+               ui.box{variant = 'badge', reveal = true, hover = {background = shell.theme.hover}, ui.text{7}},
              }",
         );
         let tree = tree.unwrap().unwrap();
@@ -1238,7 +1238,7 @@ mod tests {
     #[test]
     fn canvases_record() {
         let (_lua, tree, _) = build(
-            "return dock.ui.canvas{ viewbox = {100, 50}, draw = function(c)
+            "return shell.ui.canvas{ viewbox = {100, 50}, draw = function(c)
                c:save(); c:translate(50, 25); c:rotate(1)
                c:line{x1 = 0, y1 = 0, x2 = 0, y2 = -20, stroke = 'accent', width = 2, cap = 'round'}
                c:restore()
@@ -1281,7 +1281,7 @@ mod tests {
         let record_one = |code: &str| -> R<Vec<Cmd>> {
             let v: Value = lua
                 .load(format!(
-                    "return dock.ui.canvas{{ draw = function(c) {code} end }}"
+                    "return shell.ui.canvas{{ draw = function(c) {code} end }}"
                 ))
                 .eval()
                 .unwrap();
@@ -1334,7 +1334,7 @@ mod tests {
     #[test]
     fn value_canvases_from_hover_and_easing() {
         let (_lua, tree, _) = build(
-            "return dock.ui.canvas{ frames = 4, value = 0.5, from = 0, hover = 1,
+            "return shell.ui.canvas{ frames = 4, value = 0.5, from = 0, hover = 1,
                transition = 700, easing = 'linear', draw = function(c, t) end }",
         );
         let node = tree.unwrap().unwrap();
@@ -1356,7 +1356,7 @@ mod tests {
         assert_eq!(node.hover, None);
         assert!(node.kind.hovers());
         let (_lua, tree, _) = build(
-            "return dock.ui.canvas{ frames = 2, value = 0, easing = 'in-out',
+            "return shell.ui.canvas{ frames = 2, value = 0, easing = 'in-out',
                hover = { opacity = 0.5 } }",
         );
         let node = tree.unwrap().unwrap();
@@ -1378,7 +1378,7 @@ mod tests {
         };
         // A loop: t = 0, 1/4, 2/4, 3/4; still, its first frame.
         let (still, a) = frames(
-            "return dock.ui.canvas{ frames = 4, loop = 1.2, draw = function(c, t)
+            "return shell.ui.canvas{ frames = 4, loop = 1.2, draw = function(c, t)
                c:rotate(t)
              end }",
         );
@@ -1398,7 +1398,7 @@ mod tests {
         assert_eq!(still, [Cmd::Rotate(0.0)]);
         // A value: t = 0, 1/2, 1; still, the frame of its value.
         let (still, a) = frames(
-            "return dock.ui.canvas{ frames = 3, value = 0.9, transition = 300,
+            "return shell.ui.canvas{ frames = 3, value = 0.9, transition = 300,
                draw = function(c, t) c:rotate(t) end }",
         );
         assert_eq!(a.drive, Drive::value(0.9, 300.0));
@@ -1406,13 +1406,13 @@ mod tests {
         assert_eq!(still, [Cmd::Rotate(1.0)]);
         // A mirrored loop has both ends.
         let (_, a) = frames(
-            "return dock.ui.canvas{ frames = 3, loop = 1, mirror = true,
+            "return shell.ui.canvas{ frames = 3, loop = 1, mirror = true,
                draw = function(c, t) c:rotate(t) end }",
         );
         assert_eq!(a.frames[2], [Cmd::Rotate(1.0)]);
         // Without `frames`, `t` is nil.
         let (_lua, tree, _) = build(
-            "return dock.ui.canvas{ draw = function(c, t) c:rotate(t == nil and 7 or 0) end }",
+            "return shell.ui.canvas{ draw = function(c, t) c:rotate(t == nil and 7 or 0) end }",
         );
         assert!(matches!(
             tree.unwrap().unwrap().kind,
@@ -1423,7 +1423,7 @@ mod tests {
     #[test]
     fn animated_nodes_get_keys() {
         let (_lua, tree, _) = build(
-            "local ui = dock.ui
+            "local ui = shell.ui
              return ui.col{
                ui.canvas{ frames = 2, loop = 1, draw = function(c, t) end },
                ui.progress{ indeterminate = true },
@@ -1457,7 +1457,7 @@ mod tests {
     #[test]
     fn animation_errors() {
         let err = |code: &str| build(code).1.unwrap_err();
-        let canvas = |props: &str| err(&format!("return dock.ui.canvas{{ {props} }}"));
+        let canvas = |props: &str| err(&format!("return shell.ui.canvas{{ {props} }}"));
         assert!(canvas("loop = 1").contains("need `frames`"));
         assert!(canvas("frames = 1, loop = 1").contains("2 to 60"));
         assert!(canvas("frames = 61, loop = 1").contains("2 to 60"));
@@ -1489,7 +1489,7 @@ mod tests {
     #[test]
     fn inputs() {
         let (_lua, tree, handlers) = build(
-            "local ui = dock.ui
+            "local ui = shell.ui
              return ui.col{
                ui.input{ key = 'todo', value = 'a\\nb', placeholder = 'Add a task…',
                  autofocus = true, on_change = function(s) end, on_submit = function(s) end },
@@ -1521,7 +1521,7 @@ mod tests {
                 ..
             }
         ));
-        let err = build("return dock.ui.button{ on_submit = function() end }").1;
+        let err = build("return shell.ui.button{ on_submit = function() end }").1;
         assert!(err.unwrap_err().contains("only an input"));
     }
 
@@ -1530,18 +1530,18 @@ mod tests {
         let err = |code: &str| build(code).1.unwrap_err();
         assert!(err("return {}").contains("expected a node"));
         assert!(
-            err("return dock.ui.col{ dock.ui.text{'a', color = 'nope'} }")
+            err("return shell.ui.col{ shell.ui.text{'a', color = 'nope'} }")
                 .contains("col[1].text.color")
         );
-        assert!(err("return dock.ui.row{ gap = 'x' }").contains("row.gap: expected a number"));
-        assert!(err("return dock.ui.stack{ align = 'diagonal' }").contains("not one of"));
+        assert!(err("return shell.ui.row{ gap = 'x' }").contains("row.gap: expected a number"));
+        assert!(err("return shell.ui.stack{ align = 'diagonal' }").contains("not one of"));
         assert!(
-            err("return dock.ui.canvas{ draw = function(c) c:path{d = 'M 1'} end }")
+            err("return shell.ui.canvas{ draw = function(c) c:path{d = 'M 1'} end }")
                 .contains("canvas.draw")
         );
-        assert!(err("return dock.ui.grid{ columns = 0 }").contains("columns"));
+        assert!(err("return shell.ui.grid{ columns = 0 }").contains("columns"));
         assert!(
-            err("local t = dock.ui.col{} for i = 1, 6000 do t[i] = dock.ui.spacer{} end return t")
+            err("local t = shell.ui.col{} for i = 1, 6000 do t[i] = shell.ui.spacer{} end return t")
                 .contains("nodes")
         );
         // nil: no tree.
@@ -1551,9 +1551,9 @@ mod tests {
     #[test]
     fn sizes_and_grids() {
         let (_lua, tree, _) = build(
-            "return dock.ui.grid{ columns = {40, '2fr', 'auto'}, width = '50%', height = 20,
-               dock.ui.image{src = '~/a.png', fit = 'contain', radius = 4},
-               dock.ui.stack{ align = 'top-right' } }",
+            "return shell.ui.grid{ columns = {40, '2fr', 'auto'}, width = '50%', height = 20,
+               shell.ui.image{src = '~/a.png', fit = 'contain', radius = 4},
+               shell.ui.stack{ align = 'top-right' } }",
         );
         let tree = tree.unwrap().unwrap();
         assert_eq!(

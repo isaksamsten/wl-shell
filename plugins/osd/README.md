@@ -98,7 +98,7 @@ echo '{"icon": "night-light-symbolic", "text": "Night Light On"}' | wl-dock emit
 echo '{"icon": "audio-volume-high-symbolic", "text": "60%", "value": 60}' | wl-dock emit --topic osd.show
 ```
 
-Other plugins can send it with `dock.emit('osd.show', { … })`.
+Other plugins can send it with `shell.emit('osd.show', { … })`.
 
 ## How it decides
 

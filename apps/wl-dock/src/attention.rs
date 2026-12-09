@@ -1,4 +1,4 @@
-//! Attention: plugins drawing the eye to items (`dock.attention{…}`), as
+//! Attention: plugins drawing the eye to items (`shell.attention{…}`), as
 //! the docks show it. Pure but for the clock it is given; unit tested.
 //!
 //! There is one way: a light rising from the screen edge where the dock

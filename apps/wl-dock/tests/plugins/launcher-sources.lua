@@ -13,15 +13,15 @@ local dry = false
 
 local function run(argv)
   if dry then
-    dock.clipboard(table.concat(argv, ' '))
+    shell.clipboard(table.concat(argv, ' '))
   else
-    dock.run(argv)
+    shell.run(argv)
   end
 end
 
 local function hosts()
   local out = {}
-  for host in ('\n' .. (dock.read(config) or '')):gmatch('\nHost%s+([^%s*]+)') do
+  for host in ('\n' .. (shell.read(config) or '')):gmatch('\nHost%s+([^%s*]+)') do
     out[#out + 1] = { id = host, title = host, icon = 'network-server' }
   end
   return out
@@ -51,12 +51,12 @@ return {
       search = function(query, emit)
         local slow = query:match('^slow%s*(.*)$')
         if slow then
-          dock.timer(300, function() calculate(slow, emit) end)
+          shell.timer(300, function() calculate(slow, emit) end)
         else
           calculate(query, emit)
         end
       end,
-      run = function(item) dock.clipboard(item.title) end },
+      run = function(item) shell.clipboard(item.title) end },
     { id = 'notes', name = 'Notes', trigger = '#',
       items = function()
         if not notes then return {} end

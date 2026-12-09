@@ -40,7 +40,7 @@ pub enum ThemeColor {
 }
 
 impl ThemeColor {
-    /// Every theme color, with its name in Lua (`dock.theme.<name>`).
+    /// Every theme color, with its name in Lua (`shell.theme.<name>`).
     pub const ALL: [(&'static str, ThemeColor); 14] = [
         ("text", ThemeColor::Text),
         ("muted", ThemeColor::Muted),

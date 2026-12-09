@@ -4,7 +4,7 @@
 -- option overrides the matched desktop ID (with or without the .desktop
 -- suffix).
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = {}
 local desktop_entry
 local position = "top-right"
@@ -29,7 +29,7 @@ local function reset(uri, from)
 end
 
 local function target_uri()
-	local app = dock.app
+	local app = shell.app
 	local id = desktop_entry or (app and (app.desktop or app.id))
 	if not id or id == "" then
 		return nil
@@ -114,12 +114,12 @@ local function update(args, message)
 		urgent = got.urgent
 	end
 	if before ~= shown() then
-		dock.redraw()
+		shell.redraw()
 	end
 end
 
 function P.setup(opts)
-	if not dock.app then
+	if not shell.app then
 		return
 	end
 	if type(opts["desktop-entry"]) == "string" and opts["desktop-entry"] ~= "" then
@@ -127,7 +127,7 @@ function P.setup(opts)
 	end
 	position = positions[opts.position] and opts.position or "top-right"
 
-	local bus = dock.dbus.session()
+	local bus = shell.dbus.session()
 	bus:watch({
 		iface = "com.canonical.Unity.LauncherEntry",
 		member = "Update",
@@ -143,7 +143,7 @@ function P.setup(opts)
 				local before = shown()
 				reset(nil, nil)
 				if before ~= shown() then
-					dock.redraw()
+					shell.redraw()
 				end
 			end
 		end,

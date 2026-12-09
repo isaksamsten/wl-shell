@@ -82,8 +82,8 @@ to 30 s, and keeps showing what it last knew.
 
 An adapter is a Lua file that returns the compositor's event stream,
 what to make of its lines, and the commands that act on it. It runs in
-the plugin's sandbox, so `dock.json.decode`, `dock.spawn` and the rest
-of the [`dock` API](../../apps/wl-dock/PLUGINS.md#the-dock-api) are there.
+the plugin's sandbox, so `shell.json.decode`, `shell.spawn` and the rest
+of the [`shell` API](../../apps/wl-dock/PLUGINS.md#the-shell-api) are there.
 Saving the file reloads it and restarts the stream.
 
 ```toml
@@ -97,11 +97,11 @@ windows, with their rects, would come from `get_tree` the same way):
 ```lua
 local function refresh(s)
   local buf = {}
-  dock.spawn({ 'swaymsg', '-r', '-t', 'get_workspaces' }, {
+  shell.spawn({ 'swaymsg', '-r', '-t', 'get_workspaces' }, {
     on_line = function(l) buf[#buf + 1] = l end,
     on_exit = function()
       local list = {}
-      for _, w in ipairs(dock.json.decode(table.concat(buf, '\n'))) do
+      for _, w in ipairs(shell.json.decode(table.concat(buf, '\n'))) do
         list[#list + 1] = { id = w.id, output = w.output, index = w.num, name = w.name,
                             active = w.visible, focused = w.focused, urgent = w.urgent }
       end

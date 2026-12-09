@@ -33,7 +33,7 @@
 --   echo '{"icon": "night-light-symbolic", "text": "Night Light On"}' | wl-dock emit --topic osd.show
 --   echo '{"icon": "audio-volume-high-symbolic", "text": "Spotify", "value": 40}' | wl-dock emit --topic osd.show
 
-local ui = dock.ui
+local ui = shell.ui
 local P = { topics = { "osd.show" } }
 
 local KINDS = {
@@ -72,8 +72,8 @@ local function show(kind, content)
 	end
 	content.kind = kind
 	cur = content
-	dock.banner.show({ key = "osd", kind = "osd", timeout = timeout })
-	dock.redraw()
+	shell.banner.show({ key = "osd", kind = "osd", timeout = timeout })
+	shell.redraw()
 end
 
 -- Run `argv` for as long as the plugin runs, giving `on_line` each line:
@@ -85,15 +85,15 @@ local function stream(name, argv, on_line, on_start)
 		if on_start then
 			on_start()
 		end
-		local started = dock.now()
-		local ok, err = pcall(dock.spawn, argv, {
+		local started = shell.now()
+		local ok, err = pcall(shell.spawn, argv, {
 			on_line = on_line,
 			on_exit = function(code)
-				if dock.now() - started > 60 then
+				if shell.now() - started > 60 then
 					delay = 1
 				end
 				print(("osd: %s exited (%s); again in %d s"):format(name, tostring(code), delay))
-				dock.timer(delay * 1000, start)
+				shell.timer(delay * 1000, start)
 				delay = math.min(delay * 2, 60)
 			end,
 		})
@@ -105,7 +105,7 @@ local function stream(name, argv, on_line, on_start)
 end
 
 local function decode(line)
-	local ok, v = pcall(dock.json.decode, line)
+	local ok, v = pcall(shell.json.decode, line)
 	if ok and type(v) == "table" then
 		return v
 	end
@@ -274,7 +274,7 @@ local function changed(a, b)
 end
 
 local function check_volume()
-	local now = dock.now()
+	local now = shell.now()
 	local out = device(by_name(defaults["default.audio.sink"], "Audio/Sink"))
 	local inp = device(by_name(defaults["default.audio.source"], "Audio/Source"))
 	if now >= quiet_until and last_out and last_in then
@@ -344,7 +344,7 @@ local function privacy_changed()
 	if privacy_timer then
 		privacy_timer:cancel()
 	end
-	privacy_timer = dock.timer(PRIVACY_HOLD * 1000, settle_privacy)
+	privacy_timer = shell.timer(PRIVACY_HOLD * 1000, settle_privacy)
 end
 
 local function check_privacy()
@@ -371,7 +371,7 @@ local function check_privacy()
 	end
 	local before = captures
 	captures = c
-	if dock.now() < quiet_until then
+	if shell.now() < quiet_until then
 		shown_privacy = privacy_now()
 	elseif c.mic ~= before.mic or c.camera ~= before.camera or c.screen ~= before.screen then
 		privacy_changed()
@@ -402,16 +402,16 @@ local function audio_line(line)
 	end
 	if not pending then
 		pending = true
-		dock.timer(30, evaluate)
+		shell.timer(30, evaluate)
 	end
 end
 
 local function audio_start()
 	nodes, links, defaults = {}, {}, {}
 	last_out, last_in = nil, nil
-	quiet_until = dock.now() + SETTLE
+	quiet_until = shell.now() + SETTLE
 	-- Read the baseline once the graph has settled.
-	dock.timer(SETTLE * 1000 + 50, function()
+	shell.timer(SETTLE * 1000 + 50, function()
 		check_volume()
 		check_privacy()
 	end)
@@ -425,7 +425,7 @@ local bright_last
 local function backlight(name)
 	local dir = SYS .. name .. "/"
 	local function number(file)
-		local text = dock.read(dir .. file)
+		local text = shell.read(dir .. file)
 		return text and tonumber(text:match("%d+"))
 	end
 	local max = number("max_brightness")
@@ -436,7 +436,7 @@ local function backlight(name)
 	bright_last = number("brightness")
 	-- logind's SetBrightness and brightnessctl write the file, which
 	-- inotify sees; a change the firmware makes itself isn't seen.
-	local w, err = dock.watch(dir .. "brightness", function()
+	local w, err = shell.watch(dir .. "brightness", function()
 		local raw = number("brightness")
 		if raw and raw ~= bright_last then
 			bright_last = raw
@@ -515,7 +515,7 @@ local lock_state -- kind -> on, once read
 
 local function led_on(names)
 	for _, name in ipairs(names) do
-		local text = dock.read(LEDS .. name .. "/brightness")
+		local text = shell.read(LEDS .. name .. "/brightness")
 		local n = text and tonumber(text:match("%d+"))
 		if n and n > 0 then
 			return true
@@ -526,7 +526,7 @@ end
 
 local function find_leds()
 	local found = {}
-	dock.spawn({ "ls", LEDS }, {
+	shell.spawn({ "ls", LEDS }, {
 		on_line = function(name)
 			local kind = name:match("::(%w+)$") or name:match("::(%w+_led)$")
 			if kind then
@@ -721,7 +721,7 @@ local function media_start()
 				text = artist ~= "" and p.title .. " – " .. artist or p.title,
 				art = p.art,
 			}
-			track_timer = dock.timer(TRACK_SETTLE * 1000, function()
+			track_timer = shell.timer(TRACK_SETTLE * 1000, function()
 				track_timer = nil
 				local t = track_pending
 				if players[t.name] then
@@ -921,7 +921,7 @@ function P.setup(opts)
 			backlight(opts.backlight)
 		else
 			local first
-			dock.spawn({ "ls", SYS }, {
+			shell.spawn({ "ls", SYS }, {
 				on_line = function(line)
 					first = first or (line ~= "" and line or nil)
 				end,
@@ -935,12 +935,12 @@ function P.setup(opts)
 	end
 	if on.lock_keys or on.privacy then
 		find_leds()
-		dock.every(poll, read_leds)
-		dock.every(30000, find_leds) -- keyboards plugged in later
+		shell.every(poll, read_leds)
+		shell.every(30000, find_leds) -- keyboards plugged in later
 	end
 	if on.privacy then
 		-- The baseline, for the camera's LED if PipeWire doesn't give one.
-		dock.timer(SETTLE * 1000 + 100, function()
+		shell.timer(SETTLE * 1000 + 100, function()
 			shown_privacy = shown_privacy or privacy_now()
 		end)
 	end
@@ -951,7 +951,7 @@ function P.setup(opts)
 		media_start()
 	end
 	if on.keyboard_backlight or on.wifi or on.bluetooth or on.power_profile then
-		system = dock.dbus.system()
+		system = shell.dbus.system()
 	end
 	if on.keyboard_backlight then
 		kbd_start()

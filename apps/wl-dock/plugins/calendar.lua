@@ -62,7 +62,7 @@
 -- COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS and WKST, plus EXDATE
 -- and RECURRENCE-ID.
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = { api = 1, popup_on = "click" }
 
 -- Options --------------------------------------------------------------------
@@ -73,7 +73,7 @@ local week_numbers = false
 local agenda_days = 14
 local label_format = "%A %e %B"
 local time_format = "%H:%M"
-local face = dock.app == nil
+local face = shell.app == nil
 local show_label, show_popup = true, true
 local open_argv -- list of strings, or nil for xdg-open
 local calendar_argv = { "gnome-calendar", "--uuid", "{event}" }
@@ -155,7 +155,7 @@ end
 
 -- Time zones -------------------------------------------------------------------
 
-local tz = dock.tz
+local tz = shell.tz
 local system_zone = tz.system()
 -- What each TZID stands for: an IANA zone or a POSIX TZ string (for a zone
 -- an invite defines, see zones_ready), or false for local
@@ -876,7 +876,7 @@ end
 
 -- Evolution Data Server ----------------------------------------------------------
 
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 local EDS = "org.gnome.evolution.dataserver."
 local SOURCES = EDS .. "Sources5"
 local SOURCES_PATH = "/org/gnome/evolution/dataserver/SourceManager"
@@ -933,7 +933,7 @@ local function rebuild()
 		end
 	end
 	signature = nil
-	dock.redraw()
+	shell.redraw()
 	if rescan then
 		rescan()
 	end
@@ -1015,7 +1015,7 @@ local function zones_ready(cal, text)
 							print("time zone " .. tzid .. ": " .. tostring(why) .. ": read as local time")
 						end
 						if not pumping and qhead <= qtail then
-							pumping = dock.timer(1, pump)
+							pumping = shell.timer(1, pump)
 						end
 					end)
 				end
@@ -1045,7 +1045,7 @@ pump = function()
 		end
 	end
 	if qhead <= qtail then
-		pumping = dock.timer(1, pump)
+		pumping = shell.timer(1, pump)
 	else
 		rebuild()
 	end
@@ -1058,14 +1058,14 @@ local function enqueue(cal, remove, items)
 	qtail = qtail + 1
 	queue[qtail] = { cal = cal, remove = remove, items = items, i = 1 }
 	if not pumping then
-		pumping = dock.timer(1, pump)
+		pumping = shell.timer(1, pump)
 	end
 end
 
 local function fail(cal, what, err)
 	cal.failed = true
 	print(cal.name .. ": " .. what .. ": " .. tostring(err))
-	dock.redraw()
+	shell.redraw()
 end
 
 -- Opens calendar `cal` and a view of all its events, which sends them all
@@ -1089,10 +1089,10 @@ local function open_calendar(cal)
 				end
 			end)
 			-- In case Complete never comes.
-			dock.timer(10000, function()
+			shell.timer(10000, function()
 				if alive(cal) and not cal.ready then
 					cal.ready = true
-					dock.redraw()
+					shell.redraw()
 				end
 			end)
 		end)
@@ -1123,7 +1123,7 @@ local function open_calendar(cal)
 						print(cal.name .. ": " .. args[2])
 					end
 					cal.ready = true
-					dock.redraw()
+					shell.redraw()
 				end
 			end,
 		})
@@ -1273,7 +1273,7 @@ local function load_registry()
 		if not ret then
 			problem = "Can't reach Evolution Data Server"
 			print("GetManagedObjects: " .. tostring(err))
-			dock.redraw()
+			shell.redraw()
 			return
 		end
 		local found = {}
@@ -1293,7 +1293,7 @@ local function reload_soon(ms)
 	if reload_timer then
 		reload_timer:cancel()
 	end
-	reload_timer = dock.timer(ms, function()
+	reload_timer = shell.timer(ms, function()
 		reload_timer = nil
 		load_registry()
 	end)
@@ -1378,7 +1378,7 @@ local function go_today()
 	selected = today()
 	view_y, view_m = civil(selected)
 	detail = nil
-	dock.redraw()
+	shell.redraw()
 end
 
 -- Shows the month `delta` months away, and selects today in the current
@@ -1390,7 +1390,7 @@ local function page(delta)
 	local ty, tm = civil(t)
 	selected = (ty == view_y and tm == view_m) and t or days_from_civil(view_y, view_m, 1)
 	detail = nil
-	dock.redraw()
+	shell.redraw()
 end
 
 local function select_day(d)
@@ -1398,7 +1398,7 @@ local function select_day(d)
 	local y, m = civil(d)
 	view_y, view_m = y, m
 	detail = nil
-	dock.redraw()
+	shell.redraw()
 end
 
 -- Text -------------------------------------------------------------------------
@@ -1526,7 +1526,7 @@ local function run_for(what, argv, o)
 			return values[k]
 		end))
 	end
-	local ok, err = dock.run(filled)
+	local ok, err = shell.run(filled)
 	if not ok then
 		print(what .. ": " .. tostring(err))
 	end
@@ -1719,9 +1719,9 @@ local function details(o, key)
 				if link then
 					text = text .. "\n" .. link
 				end
-				dock.clipboard(text)
+				shell.clipboard(text)
 				copied = key
-				dock.redraw()
+				shell.redraw()
 			end,
 		}),
 		calendar_argv and ui.button({
@@ -1778,7 +1778,7 @@ local function event_row(o, d, i, now)
 			hover = { background = theme.hover },
 			on_click = function()
 				detail, copied = not open and key or nil, nil
-				dock.redraw()
+				shell.redraw()
 			end,
 			ui.box({ width = 3, radius = 2, background = ev.source.color }),
 			ui.col({
@@ -1877,7 +1877,7 @@ end
 
 function P.on_open()
 	is_open = true
-	dock.attention.clear("reminder")
+	shell.attention.clear("reminder")
 	-- Come back to today after the popup has been closed for a while.
 	if not selected or not closed_at or os.time() - closed_at > 120 then
 		selected = today()
@@ -1885,7 +1885,7 @@ function P.on_open()
 		detail = nil
 	end
 	refresh()
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.on_close()
@@ -2254,7 +2254,7 @@ local function attend(o)
 				return
 			end
 		end
-		dock.attention.clear("reminder")
+		shell.attention.clear("reminder")
 		return
 	end
 	if face then
@@ -2262,15 +2262,15 @@ local function attend(o)
 		flicked = { n = flicked.n + 1, at = os.time() }
 	end
 	if attention then
-		dock.attention({ key = "reminder", color = o.ev.source.color, pulses = 1 })
+		shell.attention({ key = "reminder", color = o.ev.source.color, pulses = 1 })
 	end
-	dock.redraw()
+	shell.redraw()
 end
 
 local function drop_reminder(key)
 	if reminders[key] then
 		reminders[key] = nil
-		dock.banner.close(key)
+		shell.banner.close(key)
 	end
 end
 
@@ -2311,7 +2311,7 @@ local function scan()
 							fired[key] = stop
 							reminders[key] = { o = o }
 							count = count + 1
-							dock.banner.show({ key = key, timeout = 0 })
+							shell.banner.show({ key = key, timeout = 0 })
 							if not latest or at > latest.at then
 								latest = { o = o, at = at }
 							end
@@ -2327,7 +2327,7 @@ local function scan()
 			drop_reminder(key)
 		elseif r.snoozed and r.snoozed <= now then
 			r.snoozed = nil
-			dock.banner.show({ key = key, timeout = 0 })
+			shell.banner.show({ key = key, timeout = 0 })
 			latest = latest or { o = r.o }
 			soon(stop)
 		else
@@ -2342,13 +2342,13 @@ local function scan()
 	attend(latest and latest.o)
 	if next_at then
 		local ms = math.floor(math.min(6 * 3600, math.max(1, next_at - now)) * 1000) + 200
-		scan_timer = dock.timer(ms, scan)
+		scan_timer = shell.timer(ms, scan)
 	end
 end
 
 rescan = function()
 	if not rescan_timer then
-		rescan_timer = dock.timer(500, function()
+		rescan_timer = shell.timer(500, function()
 			rescan_timer = nil
 			scan()
 		end)
@@ -2403,7 +2403,7 @@ local function reminder_card(key, o)
 				local r = reminders[key]
 				if r then
 					r.snoozed = os.time() + snooze * 60
-					dock.banner.close(key)
+					shell.banner.close(key)
 					attend(nil)
 					scan()
 				end
@@ -2496,7 +2496,7 @@ local function tick()
 	-- open so past events fade, and while reminders say how soon.
 	if sig ~= signature or is_open or next(reminders) then
 		signature = sig
-		dock.redraw()
+		shell.redraw()
 	end
 end
 
@@ -2540,7 +2540,7 @@ function P.setup(opts)
 	end
 	-- Wider along a bottom dock only; a side dock keeps square tiles.
 	if opts.span == "wide" or opts.span == "extra-wide" then
-		dock.span({ horizontal = opts.span, vertical = "normal" })
+		shell.span({ horizontal = opts.span, vertical = "normal" })
 	end
 	if type(opts.label) == "boolean" then
 		show_label = opts.label
@@ -2597,7 +2597,7 @@ function P.setup(opts)
 			rescan()
 		end)
 	end
-	dock.every(30 * 1000, tick)
+	shell.every(30 * 1000, tick)
 end
 
 return P

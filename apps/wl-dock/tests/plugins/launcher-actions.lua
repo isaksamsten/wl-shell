@@ -9,9 +9,9 @@ local dry = false
 
 local function run(argv)
   if dry then
-    dock.clipboard(table.concat(argv, ' '))
+    shell.clipboard(table.concat(argv, ' '))
   else
-    dock.run(argv)
+    shell.run(argv)
   end
 end
 

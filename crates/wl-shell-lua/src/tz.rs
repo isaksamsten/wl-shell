@@ -1,14 +1,14 @@
-//! `dock.tz`: time zones, from the system's time zone database (jiff),
+//! `shell.tz`: time zones, from the system's time zone database (jiff),
 //! for what `os.time` and `os.date` can only do in the local zone.
 //!
 //! ```lua
-//! dock.tz.find(name)       -- 'Europe/Berlin', or nil
-//! dock.tz.system()         -- the system's zone, e.g. 'Europe/Stockholm', or nil
-//! dock.tz.time(zone, {year =, month =, day =, hour =, min =, sec =})
+//! shell.tz.find(name)       -- 'Europe/Berlin', or nil
+//! shell.tz.system()         -- the system's zone, e.g. 'Europe/Stockholm', or nil
+//! shell.tz.time(zone, {year =, month =, day =, hour =, min =, sec =})
 //!                          -- seconds since the epoch, or nil and the error
-//! dock.tz.date(zone, t)    -- {year, month, day, hour, min, sec, wday, yday,
+//! shell.tz.date(zone, t)    -- {year, month, day, hour, min, sec, wday, yday,
 //!                          --  isdst, offset, abbrev}, or nil and the error
-//! dock.tz.vtimezone(text)  -- an iCalendar VTIMEZONE's current rules as a
+//! shell.tz.vtimezone(text)  -- an iCalendar VTIMEZONE's current rules as a
 //!                          -- POSIX TZ string, or nil and the error
 //! ```
 //!

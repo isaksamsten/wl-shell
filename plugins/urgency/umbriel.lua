@@ -11,7 +11,7 @@
 return {
 	command = { "umbriel", "subscribe", "windows" },
 	line = function(line, s)
-		local ok, e = pcall(dock.json.decode, line)
+		local ok, e = pcall(shell.json.decode, line)
 		if not ok or type(e) ~= "table" or e.event ~= "windows" or type(e.data) ~= "table" then
 			return
 		end

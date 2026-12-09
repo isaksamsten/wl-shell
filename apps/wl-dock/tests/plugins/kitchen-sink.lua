@@ -3,24 +3,24 @@
 -- $WL_SHELL_PLUGIN_PATH, and place it with [app.<id>] widget =
 -- "kitchen-sink". Set image to a local
 -- file in the placement options to include your own picture.
-local ui = dock.ui
+local ui = shell.ui
 local anim = require 'anim'
 local enabled, value, clicks, image = true, 25, 0, ''
 -- A made-up track: 3 minutes, playing from when the plugin loaded.
 local length, position, at, playing = 180, 0, os.time(), true
 -- The ring eases to each new value; `step` moves it a quarter on.
 local ring = 0.25
-local function set(v) value = v; dock.redraw() end
-local function toggle(v) enabled = v; dock.redraw() end
-local function click() clicks = clicks + 1; dock.redraw() end
-local function step() ring = (ring + 0.25) % 1.25; dock.redraw() end
+local function set(v) value = v; shell.redraw() end
+local function toggle(v) enabled = v; shell.redraw() end
+local function click() clicks = clicks + 1; shell.redraw() end
+local function step() ring = (ring + 0.25) % 1.25; shell.redraw() end
 -- Where the track is now.
 local function now() return playing and position + os.time() - at or position end
 local function play()
   position, at, playing = now(), os.time(), not playing
-  dock.redraw()
+  shell.redraw()
 end
-local function seek(v) position, at = v, os.time(); dock.redraw() end
+local function seek(v) position, at = v, os.time(); shell.redraw() end
 -- Notes typed into the input: the draft is kept without a redraw (the
 -- dock edits the text), and Enter adds it and clears the input.
 local draft, notes = '', 0
@@ -28,12 +28,12 @@ local function typed(s) draft = s end
 local function add(s)
   if s ~= '' then notes = notes + 1 end
   draft = ''
-  dock.redraw()
+  shell.redraw()
 end
 -- A spinner that turns on its own: frames sampled once, played by the dock.
 local function spinner(size)
   return ui.canvas{key='spin', frames=24, loop=1.2, width=size, height=size,
-    draw=anim.spinner{fill=dock.theme.surface}}
+    draw=anim.spinner{fill=shell.theme.surface}}
 end
 local function popup()
   local list = { gap = 3 }
@@ -43,7 +43,7 @@ local function popup()
     ui.row{ui.app_icon{width=24,height=24}, ui.spacer{}, ui.text{'Widget controls',style='title'}},
     ui.grid{columns={'1fr','1fr'}, ui.icon{name='go-next'}, ui.image{src=image,width=32,height=32}},
     ui.stack{height=32, ui.canvas{viewbox={32,32}, draw=function(c)
-      c:circle{x=16,y=16,r=14,fill=dock.theme.accent}
+      c:circle{x=16,y=16,r=14,fill=shell.theme.accent}
     end}, ui.box{variant='badge',ui.text{clicks}}},
     ui.divider{}, ui.toggle{key='enable',value=enabled,on_change=toggle},
     ui.button{key='count',label='Count',enabled=enabled,on_click=click},

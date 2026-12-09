@@ -1,4 +1,4 @@
-//! Banners: short-lived cards plugins show (`dock.banner.show{…}`), as
+//! Banners: short-lived cards plugins show (`shell.banner.show{…}`), as
 //! the docks stack them. Pure but for the clock it is given; unit tested.
 //!
 //! The stack shows at most `max` banners that have a tree: critical ones

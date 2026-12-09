@@ -57,7 +57,7 @@ local adapter -- { command =, line = }
 local gen = 0 -- the stream's generation: an older one's exit is no news
 local proc -- the running stream
 local restart -- its pending restart
-local started -- when it started (dock.now())
+local started -- when it started (shell.now())
 local backoff = 0 -- the last wait before a restart, s
 local warned = {} -- warnings already printed
 
@@ -89,7 +89,7 @@ local function key(app)
 end
 
 local function clear(app)
-	dock.attention.clear(key(app))
+	shell.attention.clear(key(app))
 	shown[app] = nil
 	count = count - 1
 end
@@ -103,7 +103,7 @@ local function light(app)
 	end
 	shown[app] = true
 	-- Without an app, the plugin's own items: none, so the whole dock.
-	dock.attention({
+	shell.attention({
 		key = key(app),
 		app = app ~= "" and app or nil,
 		color = color,
@@ -211,19 +211,19 @@ end
 local function stopped(why)
 	proc = nil
 	forget()
-	local ran = started and dock.now() - started or 0
+	local ran = started and shell.now() - started or 0
 	backoff = (backoff == 0 or ran >= STABLE) and FIRST or math.min(backoff * 2, LAST)
 	print(why .. "; restarting in " .. backoff .. " s")
-	restart = dock.timer(backoff * 1000, start)
+	restart = shell.timer(backoff * 1000, start)
 end
 
 start = function()
 	restart = nil
 	gen = gen + 1
 	local mine = gen
-	started = dock.now()
+	started = shell.now()
 	local command = command_opt or adapter.command
-	local ok, handle = pcall(dock.spawn, command, {
+	local ok, handle = pcall(shell.spawn, command, {
 		on_line = function(line)
 			local fine, err = pcall(adapter.line, line, S)
 			if not fine then
@@ -263,7 +263,7 @@ end
 
 -- The adapter in `path`, or nil and why not.
 local function load_adapter(path)
-	local text, err = dock.read(path)
+	local text, err = shell.read(path)
 	if not text then
 		return nil, "adapter: " .. tostring(err)
 	end
@@ -317,7 +317,7 @@ function P.setup(opts)
 		adapter_path = opts.adapter
 		local err
 		adapter, err = load_adapter(adapter_path)
-		dock.watch(adapter_path, reload)
+		shell.watch(adapter_path, reload)
 		if not adapter then
 			return print(err)
 		end

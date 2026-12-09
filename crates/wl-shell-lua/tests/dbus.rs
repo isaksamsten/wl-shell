@@ -1,4 +1,4 @@
-//! `dock.dbus` against a private bus (skipped without `dbus-daemon`):
+//! `shell.dbus` against a private bus (skipped without `dbus-daemon`):
 //! every type through an echo service and back, signals, names, errors
 //! and properties.
 
@@ -77,9 +77,9 @@ fn echo(address: String, name: &'static str) {
 }
 
 const PLUGIN: &str = r#"
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 local got = {}
-local function put(k, v) got[k] = v; dock.redraw() end
+local function put(k, v) got[k] = v; shell.redraw() end
 
 local function eq(a, b)
   if type(a) ~= type(b) then return false end
@@ -132,10 +132,10 @@ return {
         method = 'Echo', signature = 's', args = {'other'}}
     end
     other()
-    others = dock.every(100, other)
+    others = shell.every(100, other)
     -- Again until the signal is in (the watch may start after the first).
     echo()
-    ticking = dock.every(100, echo)
+    ticking = shell.every(100, echo)
     bus:call{dest = 'org.example.Nobody', path = '/', method = 'Nothing',
       on_reply = function(ret, err) put('error', ret == nil and err:match('ServiceUnknown') and 'yes' or err) end}
     bus:call{dest = 'org.example.Echo', path = '/org/example/Echo', iface = 'org.example.Echo',
@@ -153,7 +153,7 @@ return {
   label = function()
     local short = {}
     for k, v in pairs(got) do short[k] = type(v) == 'string' and v:sub(1, 12) or v end
-    return dock.json.encode(short)
+    return shell.json.encode(short)
   end,
 }
 "#;

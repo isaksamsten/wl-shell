@@ -79,30 +79,29 @@ fn label(rt: &Runtime, recv: &Receiver<Event>, id: &str) -> Result<Option<String
     })
 }
 
-/// The host functions are one table under `shell` and the host's own
-/// name, which `shell.host` gives; reassigning a global doesn't lose
-/// the app it backs (`set_app`).
+/// The host functions are one table under `shell`, which `shell.host`
+/// names; no host has a global of its own. Reassigning `shell` doesn't
+/// lose the app it backs (`set_app`).
 #[test]
 fn the_shell_namespace_is_the_hosts() {
     let (rt, recv) = runtime();
     rt.configure(vec![code(
         "ns",
         "return { label = function() \
-           return tostring(rawequal(shell, dock)) .. ',' .. shell.host .. ',' .. tostring(shell.ui == dock.ui) \
+           return tostring(dock) .. ',' .. shell.host .. ',' .. type(shell.ui) \
          end }",
     )]);
     loaded(&recv, "ns");
     assert_eq!(
         label(&rt, &recv, "ns").unwrap().as_deref(),
-        Some("true,dock,true")
+        Some("nil,dock,table")
     );
 
-    // Another host names its own global; `shell` is there too.
+    // Another host: still `shell`, and no global of its name.
     let (send, recv) = channel();
     let send = Mutex::new(send);
     let settings = Settings {
         threads: 1,
-        namespace: &["shell", "wallpaper"],
         host: "wallpaper",
         ..Settings::default()
     };
@@ -112,8 +111,8 @@ fn the_shell_namespace_is_the_hosts() {
     .unwrap();
     let mut spec = code(
         "ns",
-        "local app = wallpaper.app; wallpaper = nil; return { label = function() \
-           return tostring(dock) .. ',' .. shell.host .. ',' .. tostring(app.name) \
+        "local app, host = shell.app, shell.host; shell = nil; return { label = function() \
+           return tostring(wallpaper) .. ',' .. host .. ',' .. tostring(app.name) \
          end }",
     );
     spec.app = Some(AppInfo::new("foot"));
@@ -262,7 +261,7 @@ fn desktop_interaction() {
 #[test]
 fn popup_handlers_run_on_the_instance() {
     let (rt, recv) = runtime();
-    rt.configure(vec![code("p", "local n = 0; return { popup = function() return dock.ui.button{key='btn', label='Next', on_click=function() n=n+1 end} end, label=function() return n end }")]);
+    rt.configure(vec![code("p", "local n = 0; return { popup = function() return shell.ui.button{key='btn', label='Next', on_click=function() n=n+1 end} end, label=function() return n end }")]);
     assert!(loaded(&recv, "p").widget.unwrap().popup);
     let request = |kind| {
         let ticket = rt.request("p", kind, WAIT).unwrap();
@@ -289,12 +288,12 @@ fn notification_ui_and_input_handlers() {
 
     let (rt, recv) = runtime();
     rt.configure(vec![code("views", r#"
-        local ui = dock.ui
+        local ui = shell.ui
         local log = {}
         local function add(s) log[#log + 1] = s end
         return {
           label = function()
-            assert(dock.activation_token() == nil)
+            assert(shell.activation_token() == nil)
             return table.concat(log, ',')
           end,
           popup = function() return ui.col {
@@ -304,8 +303,8 @@ fn notification_ui_and_input_handlers() {
             ui.time { at = 123 },
             ui.image { pixels = {1, 1, 4, true, 8, 4, string.char(220, 0, 40, 128)} },
             ui.button { key='button', shortcut='Ctrl+Return', armed=false, on_click=function()
-              add(dock.activation_token('app.example') or 'no token')
-              assert(dock.activation_token() == nil)
+              add(shell.activation_token('app.example') or 'no token')
+              assert(shell.activation_token() == nil)
             end },
           } end,
         }
@@ -374,7 +373,7 @@ fn notification_ui_and_input_handlers() {
 fn item_clicks_and_the_app() {
     let (rt, recv) = runtime();
     let source = "local got = 'none'
-        local app = dock.app
+        local app = shell.app
         return {
           on_click = function(button) got = button end,
           on_app = function() got = 'renamed' end,
@@ -478,7 +477,7 @@ fn bundled_modules_and_the_clock() {
          assert(require 'greet' == g)
          assert(not pcall(require, 'other'))
          return { label = function()
-           local now = dock.now()
+           local now = shell.now()
            assert(math.type(now) == 'float' and math.abs(now - os.time()) < 2)
            return g.hi()
          end }",
@@ -565,8 +564,8 @@ fn timers_redraw() {
         "local n = 0
          return {
            setup = function()
-             local t = dock.every(20, function() n = n + 1; dock.redraw() end)
-             dock.timer(10, function() end):cancel()
+             local t = shell.every(20, function() n = n + 1; shell.redraw() end)
+             shell.timer(10, function() end):cancel()
            end,
            label = function() return tostring(n) end,
          }",
@@ -589,9 +588,9 @@ fn spawned_lines_and_exit() {
         "local lines, code = {}, nil
          return {
            setup = function()
-             dock.spawn({'sh', '-c', 'echo one; echo two; exit 3'}, {
+             shell.spawn({'sh', '-c', 'echo one; echo two; exit 3'}, {
                on_line = function(l) lines[#lines + 1] = l end,
-               on_exit = function(c) code = c; dock.redraw() end,
+               on_exit = function(c) code = c; shell.redraw() end,
              })
            end,
            label = function() return table.concat(lines, ',') .. ':' .. tostring(code) end,
@@ -609,13 +608,13 @@ fn json_read_and_clipboard() {
     std::fs::write(&file, "text").unwrap();
     let code_ = format!(
         "return {{ label = function()
-           local v = dock.json.decode('{{\"a\": [1, 2], \"b\": null}}')
+           local v = shell.json.decode('{{\"a\": [1, 2], \"b\": null}}')
            assert(v.a[2] == 2 and v.b == nil)
-           local s = dock.json.encode({{ x = 'y' }})
-           local t = dock.read({:?})
-           local none, err = dock.read('/nonexistent/file')
+           local s = shell.json.encode({{ x = 'y' }})
+           local t = shell.read({:?})
+           local none, err = shell.read('/nonexistent/file')
            assert(none == nil and err)
-           dock.clipboard('copied')
+           shell.clipboard('copied')
            return s .. t
          end }}",
         file.to_string_lossy()
@@ -678,13 +677,13 @@ fn attentions_are_set_and_cleared() {
     use wl_shell_lua::MAX_ATTENTIONS;
     let (rt, recv) = runtime();
     let source = "return {
-          setup = function(opts) dock.attention{ key = 'setup', color = '#ff0000', pulses = opts.n } end,
+          setup = function(opts) shell.attention{ key = 'setup', color = '#ff0000', pulses = opts.n } end,
           label = function()
-            dock.attention{ key = 'agent', app = 'foot', reveal = true }
-            dock.attention.clear('setup')
-            dock.attention.clear('never set')
+            shell.attention{ key = 'agent', app = 'foot', reveal = true }
+            shell.attention.clear('setup')
+            shell.attention.clear('never set')
             local ok, e = pcall(function()
-              for i = 1, 20 do dock.attention{ key = 'k' .. i } end
+              for i = 1, 20 do shell.attention{ key = 'k' .. i } end
             end)
             return tostring(e)
           end,
@@ -759,20 +758,20 @@ fn banners_and_areas() {
           label = function() return table.concat(log, ',') end,
           on_click = function(what)
             if what == 'left' then
-              dock.banner.show{ key = 'n-1', timeout = 0, priority = 'critical' }
-              dock.banner.show{ key = 'n-2' }
-              area = dock.area.open{ key = 'perm', kind = 'prompt', priority = 'high',
+              shell.banner.show{ key = 'n-1', timeout = 0, priority = 'critical' }
+              shell.banner.show{ key = 'n-2' }
+              area = shell.area.open{ key = 'perm', kind = 'prompt', priority = 'high',
                                      attention = { color = '#e5a50a' } }
             elseif what == 'middle' then
               area:close()
-              dock.banner.close('n-2')
+              shell.banner.close('n-2')
             end
           end,
           banner = function(key)
-            return dock.ui.button{ key = 'x', label = key,
+            return shell.ui.button{ key = 'x', label = key,
                                    on_click = function() log[#log + 1] = 'click ' .. key end }
           end,
-          area = function(key) return dock.ui.text(key) end,
+          area = function(key) return shell.ui.text(key) end,
           on_banner_closed = function(key, why) log[#log + 1] = key .. ' ' .. why end,
         }";
     rt.configure(vec![code("v", source)]);
@@ -1003,11 +1002,11 @@ fn launcher_actions_choose_and_run() {
                          { id = '50', name = 'again' } }
               end,
               run = function(s, choice)
-                dock.clipboard(s.name .. ' ' .. choice.id .. ' ' .. tostring(choice.factor))
+                shell.clipboard(s.name .. ' ' .. choice.id .. ' ' .. tostring(choice.factor))
               end },
             { id = 'logs', name = 'Follow logs', icon = 'utilities-terminal',
               when = { kind = 'app', running = true },
-              run = function(s, choice) dock.clipboard('logs ' .. s.id .. ' ' .. tostring(choice)) end },
+              run = function(s, choice) shell.clipboard('logs ' .. s.id .. ' ' .. tostring(choice)) end },
             { id = 'stuck', when = { kind = 'file' },
               choices = function(s) while true do end end,
               run = function() end },
@@ -1127,25 +1126,25 @@ fn launcher_sources_list_search_and_run() {
                 end
                 return out
               end,
-              run = function(item) dock.clipboard('ssh ' .. item.id) end },
+              run = function(item) shell.clipboard('ssh ' .. item.id) end },
             { id = 'calc', name = 'Calculator', trigger = '=',
               search = function(query, emit)
                 if query == 'later' then
-                  dock.timer(10, function() emit{ { id = 'late', title = 'late' } } end)
+                  shell.timer(10, function() emit{ { id = 'late', title = 'late' } } end)
                   return
                 end
                 local f = load('return ' .. query, 'calc', 't', { math = math })
                 local ok, v = pcall(f or error)
                 if ok and v then emit{ { id = 'result', title = tostring(v), subtitle = query } } end
               end,
-              run = function(item) dock.clipboard(item.title) end },
+              run = function(item) shell.clipboard(item.title) end },
             { id = 'files', trigger = "'", items = function()
                 return { { kind = 'file', title = 'notes', path = '/tmp/notes.md' } }
               end },
           },
           actions = { { id = 'refresh', run = function()
             config = config .. 'Host delta\n'
-            dock.invalidate()
+            shell.invalidate()
           end } },
         }"#;
     let spec = InstanceSpec {
@@ -1295,7 +1294,7 @@ fn messages_and_replies() {
             if mode == 'now' then
               reply({ n = msg.payload.n + 1 }, { exit = 2, stderr = 'careful' })
             elseif mode == 'later' then
-              dock.timer(10, function() reply('late') end)
+              shell.timer(10, function() reply('late') end)
             elseif mode == 'cancel' then
               reply.cancel()
             elseif mode == 'twice' then
@@ -1385,7 +1384,7 @@ fn messages_and_replies() {
     assert_eq!(reply_to(&recv, id), None);
 }
 
-/// `dock.emit` and `dock.ask`: the host hears the message (with the
+/// `shell.emit` and `shell.ask`: the host hears the message (with the
 /// sender's name, and an id for an ask) and answers the ask with
 /// `Replied`; a message sent while handling one counts a hop more, and
 /// a loop stops.
@@ -1399,14 +1398,14 @@ fn plugins_send_messages() {
           topics = { 'echo' },
           label = function() return got end,
           on_click = function()
-            dock.emit('news', { n = 1 })
-            dock.ask('question', 'why?', function(out, err)
+            shell.emit('news', { n = 1 })
+            shell.ask('question', 'why?', function(out, err)
               got = tostring(out and out.answer) .. ':' .. tostring(err)
             end)
-            assert(not pcall(dock.emit, 'bad topic'))
+            assert(not pcall(shell.emit, 'bad topic'))
           end,
           on_message = function(msg)
-            local ok, err = pcall(dock.emit, 'echo', msg.payload)
+            local ok, err = pcall(shell.emit, 'echo', msg.payload)
             if not ok then got = 'stopped' end
           end,
         }";
@@ -1489,7 +1488,7 @@ fn shared_placements() {
           topics = { 'bump' },
           setup = function(o) n = o.start or 0 end,
           label = function() return tostring(n) end,
-          on_message = function() n = n + 1; dock.redraw() end,
+          on_message = function() n = n + 1; shell.redraw() end,
         }";
     let plain = "local n = 0
         return { setup = function() n = n + 1 end, label = function() return 'own ' .. n end }";

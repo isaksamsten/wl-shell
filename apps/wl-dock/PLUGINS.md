@@ -8,7 +8,7 @@ of its own (a _standalone_ widget) that you pin, drag and remove like an app.
 This document covers [using widgets](#using-widgets), the
 [bundled plugins](#bundled-plugins), and
 [writing your own](#writing-a-plugin), followed by a
-[reference](#reference) for the hooks, the `dock` API, UI trees and D-Bus.
+[reference](#reference) for the hooks, the `shell` API, UI trees and D-Bus.
 
 - [Using widgets](#using-widgets)
 - [Bundled plugins](#bundled-plugins)
@@ -19,7 +19,7 @@ This document covers [using widgets](#using-widgets), the
   - [Hooks](#hooks)
   - [Launcher actions](#launcher-actions-1)
   - [Launcher sources](#launcher-sources-1)
-  - [The `dock` API](#the-dock-api)
+  - [The `shell` API](#the-shell-api)
   - [UI trees](#ui-trees)
   - [Canvas](#canvas)
   - [D-Bus](#d-bus)
@@ -131,7 +131,6 @@ and reloads when you save it.
 A shared plugin can serve both programs from one file: the dock asks for
 `icon`, `label` and `popup`, wl-wallpaper for `desktop`. A plugin missing
 the hooks one program asks for isn't an error there; it just shows nothing.
-Use `shell` rather than `dock` for the host functions in such a plugin;
 `shell.host` says which program runs it (`'dock'` or `'wallpaper'`).
 
 A placement gets the options of its plugin table, with its own options
@@ -417,7 +416,7 @@ files. Each file opens in the app that used it last.
 
 Shows a browser's downloads in progress as a disc at the bottom-right
 corner of its icon (or a bar along its bottom), and lists them in a popup.
-It watches the download folder with `dock.watch`. Firefox writes a download
+It watches the download folder with `shell.watch`. Firefox writes a download
 to `name.part` and Chromium-based browsers to `name.crdownload`, and the file
 gets its real name when it is done. A partial file doesn't say how big the
 download will be, so the disc shows an arc that turns while data arrives
@@ -542,7 +541,7 @@ from the stack while something is unread, until the history opens (the
 Other plugins post through [messages](#messages) rather than D-Bus:
 
 ```lua
-dock.ask('notifications.post', {
+shell.ask('notifications.post', {
   app = 'Builds', summary = 'Build done', body = 'wl-shell <i>main</i>',
   icon = 'emblem-ok-symbolic', urgency = 'normal', timeout = -1,
   actions = { { key = 'default', label = 'Show' } }, tag = 'build:42',
@@ -662,7 +661,7 @@ local started = os.time()
 
 function P.setup(opts)
   -- Update once a minute.
-  dock.every(60 * 1000, dock.redraw)
+  shell.every(60 * 1000, shell.redraw)
 end
 
 function P.label()
@@ -688,7 +687,7 @@ go to the dock's stderr, prefixed with `wl-dock: plugin hello:`. Run
 ### Adding an icon and a popup
 
 ```lua
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = {}
 local count = 0
 
@@ -707,9 +706,9 @@ function P.popup()
     ui.text{ count .. ' clicks', style = 'muted' },
     ui.row{ gap = 8,
       ui.button{ key = 'add', label = 'Add', variant = 'filled',
-        on_click = function() count = count + 1; dock.redraw() end },
+        on_click = function() count = count + 1; shell.redraw() end },
       ui.button{ key = 'reset', label = 'Reset', enabled = count > 0,
-        on_click = function() count = 0; dock.redraw() end },
+        on_click = function() count = 0; shell.redraw() end },
     },
   }
 end
@@ -719,7 +718,7 @@ return P
 
 The idea is the same for every widget: the plugin keeps its own state, and
 `icon`, `label` and `popup` describe what that state looks like now. When the
-state changes, call `dock.redraw()` and the dock asks the hooks again. The
+state changes, call `shell.redraw()` and the dock asks the hooks again. The
 dock only repaints what changed.
 
 ### Options
@@ -735,7 +734,7 @@ function P.setup(opts)
   if type(opts.interval) == 'number' and opts.interval >= 1000 then
     interval = opts.interval
   end
-  dock.every(interval, refresh)
+  shell.every(interval, refresh)
 end
 ```
 
@@ -744,7 +743,7 @@ plugins do.
 
 ### Standalone or on an app
 
-`dock.app` is `nil` for a standalone widget. On an app, it is a table with
+`shell.app` is `nil` for a standalone widget. On an app, it is a table with
 the names the dock knows the app by:
 
 | Field      | Meaning                                            |
@@ -755,7 +754,7 @@ the names the dock knows the app by:
 | `name`     | The configured name, else the entry's, else the ID |
 
 The desktop entry is looked up after the plugin starts. When the lookup
-finishes, the dock updates the same `dock.app` table in place, calls the
+finishes, the dock updates the same `shell.app` table in place, calls the
 plugin's `on_app()` hook and asks the hooks again. If the plugin matches
 something by app name, as `player` does, it should check again in `on_app`.
 
@@ -763,7 +762,7 @@ A plugin that works in both places usually picks different defaults. The
 clock, for example, only draws its face when it is standalone:
 
 ```lua
-local face = dock.app == nil
+local face = shell.app == nil
 ```
 
 When a hook returns `nil`, the item keeps its own label, icon or popup. On
@@ -784,11 +783,11 @@ return {
       when = { kind = 'file', mime = 'image/*' },
       choices = function(s) return { { id = '50', name = '50%' }, { id = '25', name = '25%' } } end,
       run = function(s, choice)
-        dock.run{ 'magick', s.path, '-resize', choice.id .. '%', s.path .. '.small.png' }
+        shell.run{ 'magick', s.path, '-resize', choice.id .. '%', s.path .. '.small.png' }
       end },
     { id = 'logs', name = 'Follow logs', icon = 'utilities-terminal',
       when = { kind = 'app', running = true },
-      run = function(s) dock.run{ 'foot', 'journalctl', '--user', '-f', '-t', s.id } end },
+      run = function(s) shell.run{ 'foot', 'journalctl', '--user', '-f', '-t', s.id } end },
   },
 }
 ```
@@ -815,7 +814,7 @@ Give it a `sources` list and, as for actions, a `[plugin.<name>]` table:
 ```lua
 local function hosts()
   local out = {}
-  for host in ('\n' .. (dock.read('~/.ssh/config') or '')):gmatch('\nHost%s+([^%s*]+)') do
+  for host in ('\n' .. (shell.read('~/.ssh/config') or '')):gmatch('\nHost%s+([^%s*]+)') do
     out[#out + 1] = { id = host, title = host, icon = 'network-server' }
   end
   return out
@@ -825,14 +824,14 @@ return {
   sources = {
     { id = 'ssh', name = 'SSH', trigger = '>', icon = 'network-server',
       items = hosts,                                 -- a fixed list; the launcher ranks it
-      run = function(item) dock.run{ 'foot', 'ssh', item.id } end },
+      run = function(item) shell.run{ 'foot', 'ssh', item.id } end },
     { id = 'calc', name = 'Calculator', trigger = '=', icon = 'accessories-calculator',
       search = function(query, emit)                 -- live results for each query
         local f = load('return ' .. query, 'calc', 't', { math = math })
         local ok, v = pcall(f or error)
         if ok and v then emit{ { id = 'result', title = tostring(v), subtitle = query } } end
       end,
-      run = function(item) dock.clipboard(item.title) end },
+      run = function(item) shell.clipboard(item.title) end },
   },
 }
 ```
@@ -844,8 +843,8 @@ empty query, or Shift+Tab, goes back to the apps.
 - **`items()`** returns the whole list. The launcher asks for it once, when
   the source is first entered, keeps it, and ranks it itself for every
   query (by title, then subtitle), so typing never waits for the plugin.
-  Call `dock.invalidate()` when the list has changed (for example from a
-  `dock.watch` callback); it is asked for again. Until it arrives the bar
+  Call `shell.invalidate()` when the list has changed (for example from a
+  `shell.watch` callback); it is asked for again. Until it arrives the bar
   says _Loading…_.
 - **`search(query, emit)`** is called for each query, once typing pauses
   for 80 ms (at once for an empty query). Call `emit(list)` with the
@@ -880,10 +879,10 @@ return {
   on_message = function(msg, reply)
     if msg.topic == 'build.done' then          -- an emit: no reply
       last = msg.payload.status
-      dock.redraw()
+      shell.redraw()
     else                                       -- an ask: answer it, now or later
       pending = reply
-      dock.redraw()                            -- e.g. a popup with Yes and No
+      shell.redraw()                            -- e.g. a popup with Yes and No
     end
   end,
   on_cancel = function(id) pending = nil end,  -- the asker went away
@@ -921,8 +920,8 @@ wl-dock ask --topic build.confirm --set project=wl-shell < request.json
 - An emit goes to every plugin that takes its topic, an ask to the first
   (by plugin name). Only topics in `[messages] ask-topics` may be asked over
   the socket; `emit` takes any.
-- Plugins message each other with `dock.emit(topic, payload)` and
-  `dock.ask(topic, payload, fn)`: `fn(out, nil)` gets the reply as it was
+- Plugins message each other with `shell.emit(topic, payload)` and
+  `shell.ask(topic, payload, fn)`: `fn(out, nil)` gets the reply as it was
   given (a table stays a table), `fn(nil, why)` that there is none. A
   plugin's own messages don't come back to it.
 
@@ -933,11 +932,11 @@ the messages did.
 
 ### Attention
 
-A plugin draws the eye with `dock.attention{…}`, and stops with
-`dock.attention.clear(key)`:
+A plugin draws the eye with `shell.attention{…}`, and stops with
+`shell.attention.clear(key)`:
 
 ```lua
-dock.attention{
+shell.attention{
   color = 'accent',    -- A theme color or a CSS color ('#e5a50a')
   app = 'foot',        -- Light these apps' items: an app ID, or a list of them
   plugin = 'agent',    -- Light these plugins' items: a plugin's name, or a list
@@ -945,7 +944,7 @@ dock.attention{
   reveal = false,      -- Also bring a hidden dock back, and hold it
   key = 'build',       -- One attention per key; a new one replaces it
 }
-dock.attention.clear('build')   -- Without a key: all of the plugin's
+shell.attention.clear('build')   -- Without a key: all of the plugin's
 ```
 
 - **The light** rises from the screen edge where the dock sits (sideways
@@ -993,16 +992,16 @@ its panel (beside a side dock), without taking the keyboard. A
 notification is one; so is a finished build.
 
 ```lua
-dock.banner.show{
+shell.banner.show{
   key = 'n-17',            -- One banner per key; shown again, it is updated in place
   kind = 'card',           -- 'card' or 'osd' (an on-screen display, below)
   timeout = 5000,          -- ms; 0: until closed. Hovering pauses it
   priority = 'normal',     -- 'low', 'normal' or 'critical' (goes first, never times out)
   countdown = true,        -- A bar shows the time left; nil: [banners] countdown
 }
-dock.banner.close('n-17')  -- Without a key: all of the plugin's
+shell.banner.close('n-17')  -- Without a key: all of the plugin's
 
-function P.banner(key)     -- Its tree, asked for again after dock.redraw()
+function P.banner(key)     -- Its tree, asked for again after shell.redraw()
   return ui.row{ gap = 8, ui.icon{ name = 'dialog-information' }, ui.text(key) }
 end
 
@@ -1045,7 +1044,7 @@ countdown = false`) leaves it out.
   plain level indicator lets clicks through. It never reveals the dock.
 
 ```lua
-dock.banner.show{ key = 'brightness', kind = 'osd' }
+shell.banner.show{ key = 'brightness', kind = 'osd' }
 
 function P.banner(key)
   return ui.row{ gap = 10, ui.icon{ name = 'display-brightness-symbolic' },
@@ -1073,15 +1072,15 @@ into it when it closes; beside a side dock it grows out of the plugin's
 item as a bubble.
 
 ```lua
-local a = dock.area.open{
+local a = shell.area.open{
   key = 'perm-42',
   kind = 'prompt',                    -- 'prompt' or 'panel'
   priority = 'high',                  -- Prompts: 'high' go before 'normal' ones
-  attention = { color = '#e5a50a' },  -- Shown while it waits in the queue (dock.attention{}'s keys)
+  attention = { color = '#e5a50a' },  -- Shown while it waits in the queue (shell.attention{}'s keys)
 }
-a:close()                             -- Or dock.area.close('perm-42')
+a:close()                             -- Or shell.area.close('perm-42')
 
-function P.area(key)   -- Its tree, as popup(); asked for again after dock.redraw()
+function P.area(key)   -- Its tree, as popup(); asked for again after shell.redraw()
 end
 function P.on_area_closed(key, why)   -- 'dismissed' or 'replaced'
 end
@@ -1166,9 +1165,9 @@ wl-dock area --dismiss   # Close it, as Escape does
   with `require` are not watched, so save the plugin file to pick up
   changes to them. Changes to the config apply too.
 - **When hooks run.** The dock calls `label()` and `icon()` when the plugin
-  loads and after each `dock.redraw()`. It also calls `icon()` when the tile
+  loads and after each `shell.redraw()`. It also calls `icon()` when the tile
   changes size. `popup()` runs when the popup opens and after each
-  `dock.redraw()` while it is open.
+  `shell.redraw()` while it is open.
 
 ## Reference
 
@@ -1180,18 +1179,18 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | Hook                         | Called                                                          | Returns / gets                                                             |
 | ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `setup(opts)`                | Once, after the file loads                                      | `opts`: the placement's options                                            |
-| `label()`                    | On load and after `dock.redraw()`                               | A string (trimmed, at most 200 characters), or `nil` for the item's own    |
-| `icon(tile)`                 | On load, after `dock.redraw()`, on tile changes                 | A [UI tree](#ui-trees), or `nil` for the item's own                        |
-| `popup()`                    | When the popup opens and after `dock.redraw()` while it is open | A UI tree, or `nil` for no popup                                           |
+| `label()`                    | On load and after `shell.redraw()`                               | A string (trimmed, at most 200 characters), or `nil` for the item's own    |
+| `icon(tile)`                 | On load, after `shell.redraw()`, on tile changes                 | A [UI tree](#ui-trees), or `nil` for the item's own                        |
+| `popup()`                    | When the popup opens and after `shell.redraw()` while it is open | A UI tree, or `nil` for no popup                                           |
 | `on_open(output)`            | When the popup opens                                            | `output`: the connector of the dock it opens on (`'DP-1'`), as in `tile.output` |
 | `on_close()`                 | When the popup closes                                           |                                                                            |
 | `on_click(btn)`              | A standalone widget's item is clicked (left: see `popup_on`)    | `btn`: `'left'` or `'middle'`                                              |
 | `on_scroll(dir, output)`     | The wheel over a standalone widget's item, once per notch       | `dir`: `'up'`, `'down'`, `'left'` or `'right'`; `output`: the dock's connector (`'DP-1'`) |
-| `on_app()`                   | `dock.app` gained names (see above)                             |                                                                            |
+| `on_app()`                   | `shell.app` gained names (see above)                             |                                                                            |
 | `on_message(msg, reply)`     | A message on one of its `topics` (see [Messages](#messages))    | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
 | `on_cancel(id)`              | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                                 |
-| `banner(key)`                | When a banner shows, and after `dock.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet             |
-| `area(key)`                  | When an area opens, and after `dock.redraw()`                   | Its tree (see [Areas](#areas))                                             |
+| `banner(key)`                | When a banner shows, and after `shell.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet             |
+| `area(key)`                  | When an area opens, and after `shell.redraw()`                   | Its tree (see [Areas](#areas))                                             |
 | `on_banner_closed(key, why)` | A banner went by itself                                         | `why`: `'timeout'`, `'dismissed'` or `'replaced'` (an OSD: `'timeout'` or `'replaced'`) |
 | `on_area_closed(key, why)`   | An area went by itself                                          | `why`: `'dismissed'` or `'replaced'`                                       |
 
@@ -1199,7 +1198,7 @@ The plugin table also takes these keys:
 
 | Key          | Meaning                                                                                                                                                                                                                                     |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `span`       | The tile's length along the dock: `'normal'` (square, the default), `'wide'` (1.5 icons) or `'extra-wide'` (2 icons), or per dock direction `{ horizontal = 'extra-wide', vertical = 'normal' }`. Change it at run time with `dock.span()`. |
+| `span`       | The tile's length along the dock: `'normal'` (square, the default), `'wide'` (1.5 icons) or `'extra-wide'` (2 icons), or per dock direction `{ horizontal = 'extra-wide', vertical = 'normal' }`. Change it at run time with `shell.span()`. |
 | `popup_on`   | What opens the popup: `'hover'` (default) or `'click'`. See [`popup()`](#popup). On an app's item the popup always opens on hover.                                                                                                          |
 | `per_output` | `true`: `icon(tile)` is asked once for each dock, with that dock's tile and `tile.output`, and each dock shows its own tree. See [`icon(tile)`](#icontile).                                                                                 |
 | `api`        | The API version the plugin was written for. If given, it must be `1`.                                                                                                                                                                       |
@@ -1229,7 +1228,7 @@ icon tree are never called.
 
 A plugin that shows something different on each monitor, such as that
 monitor's workspaces, sets `per_output = true`. Then `icon(tile)` is called
-once for every dock, after each `dock.redraw()` and whenever the docks
+once for every dock, after each `shell.redraw()` and whenever the docks
 change, with that dock's own tile and its `output`. Each dock shows the tree
 it got. Keep each call cheap: it runs once per monitor.
 
@@ -1351,7 +1350,7 @@ An item is a table with these keys, plus any fields of the plugin's own
 counts once. A bad item (no `id` or `title`, a file without `path`) is an
 error in `items()`, or in the `emit` call.
 
-### The `dock` API
+### The `shell` API
 
 The same table is also the global `shell`, the name to use in a plugin
 meant for other wl-shell hosts too, and `shell.host` says which host
@@ -1359,38 +1358,38 @@ runs it: `'dock'` here.
 
 | Function                           | Does                                                                                                                                                                |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dock.redraw()`                    | Ask the hooks again (once the current call returns)                                                                                                                 |
-| `dock.invalidate()`                | Say a [launcher source](#launcher-sources)'s `items()` changed: they are asked for again (a search source searches again)                                           |
-| `dock.timer(ms, fn)`               | Call `fn()` once after `ms`. Returns a handle with `:cancel()`                                                                                                      |
-| `dock.every(ms, fn)`               | Call `fn()` every `ms` (at least 10). Returns a handle with `:cancel()`                                                                                             |
-| `dock.spawn(argv, opts)`           | Run a process. `opts.on_line(line)` gets each line of its stdout, `opts.on_exit(code)` its exit code (`nil` if killed by a signal). Returns a handle with `:kill()` |
-| `dock.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
-| `dock.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
-| `dock.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
-| `dock.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |
-| `dock.json.encode(v)`              | Lua to JSON                                                                                                                                                         |
-| `dock.clipboard(text)`             | Copy `text` to the clipboard                                                                                                                                        |
-| `dock.span(s)`                     | Set the tile's span: `'normal'`, `'wide'`, `'extra-wide'` or `{ horizontal =, vertical = }`                                                                         |
-| `dock.now()`                       | Unix time in seconds, with a fraction. This is the clock `live.at` uses                                                                                             |
-| `dock.app`                         | The app behind the widget, or `nil` (see [above](#standalone-or-on-an-app))                                                                                         |
-| `dock.ui.*`                        | [UI constructors](#ui-trees)                                                                                                                                        |
-| `dock.theme.*`                     | [Theme color names](#colors)                                                                                                                                        |
-| `dock.dbus.session()`, `.system()` | [D-Bus clients](#d-bus)                                                                                                                                             |
-| `dock.tz.*`                        | `os.time` and `os.date` in any time zone. See [Time zones](#time-zones)                                                                                             |
-| `dock.emit(topic, payload)`        | Send a message to the other plugins that take `topic`. See [Messages](#messages)                                                                                    |
-| `dock.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                     |
-| `dock.attention{…}`                | Draw the eye: a light rising from the screen edge, from the plugin's items, apps' or other plugins'. See [Attention](#attention)                                    |
-| `dock.attention.clear(key)`        | Clear the attention `key`; without one, all of the plugin's                                                                                                         |
-| `dock.banner.show{…}`              | Show (or update) a banner; its tree comes from `banner(key)`. See [Banners](#banners)                                                                               |
-| `dock.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |
-| `dock.area.open{…}`                | Open (or update) an area; returns a handle with `key` and `close()`. See [Areas](#areas)                                                                            |
-| `dock.area.close(key)`             | Close the area `key`; without one, all of the plugin's                                                                                                              |
+| `shell.redraw()`                    | Ask the hooks again (once the current call returns)                                                                                                                 |
+| `shell.invalidate()`                | Say a [launcher source](#launcher-sources)'s `items()` changed: they are asked for again (a search source searches again)                                           |
+| `shell.timer(ms, fn)`               | Call `fn()` once after `ms`. Returns a handle with `:cancel()`                                                                                                      |
+| `shell.every(ms, fn)`               | Call `fn()` every `ms` (at least 10). Returns a handle with `:cancel()`                                                                                             |
+| `shell.spawn(argv, opts)`           | Run a process. `opts.on_line(line)` gets each line of its stdout, `opts.on_exit(code)` its exit code (`nil` if killed by a signal). Returns a handle with `:kill()` |
+| `shell.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
+| `shell.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
+| `shell.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
+| `shell.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |
+| `shell.json.encode(v)`              | Lua to JSON                                                                                                                                                         |
+| `shell.clipboard(text)`             | Copy `text` to the clipboard                                                                                                                                        |
+| `shell.span(s)`                     | Set the tile's span: `'normal'`, `'wide'`, `'extra-wide'` or `{ horizontal =, vertical = }`                                                                         |
+| `shell.now()`                       | Unix time in seconds, with a fraction. This is the clock `live.at` uses                                                                                             |
+| `shell.app`                         | The app behind the widget, or `nil` (see [above](#standalone-or-on-an-app))                                                                                         |
+| `shell.ui.*`                        | [UI constructors](#ui-trees)                                                                                                                                        |
+| `shell.theme.*`                     | [Theme color names](#colors)                                                                                                                                        |
+| `shell.dbus.session()`, `.system()` | [D-Bus clients](#d-bus)                                                                                                                                             |
+| `shell.tz.*`                        | `os.time` and `os.date` in any time zone. See [Time zones](#time-zones)                                                                                             |
+| `shell.emit(topic, payload)`        | Send a message to the other plugins that take `topic`. See [Messages](#messages)                                                                                    |
+| `shell.ask(topic, payload, fn)`     | Ask the first other plugin that takes `topic`: `fn(out, nil)` gets its reply, `fn(nil, why)` that there is none                                                     |
+| `shell.attention{…}`                | Draw the eye: a light rising from the screen edge, from the plugin's items, apps' or other plugins'. See [Attention](#attention)                                    |
+| `shell.attention.clear(key)`        | Clear the attention `key`; without one, all of the plugin's                                                                                                         |
+| `shell.banner.show{…}`              | Show (or update) a banner; its tree comes from `banner(key)`. See [Banners](#banners)                                                                               |
+| `shell.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |
+| `shell.area.open{…}`                | Open (or update) an area; returns a handle with `key` and `close()`. See [Areas](#areas)                                                                            |
+| `shell.area.close(key)`             | Close the area `key`; without one, all of the plugin's                                                                                                              |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.
-`dock.spawn` connects stdin to `/dev/null` and sends stderr to the dock's
+`shell.spawn` connects stdin to `/dev/null` and sends stderr to the dock's
 stderr. Processes started with `spawn` are killed when the plugin stops;
-`dock.run` processes are not.
+`shell.run` processes are not.
 
 #### The sandbox
 
@@ -1398,27 +1397,27 @@ Plugins have Lua's `string`, `table`, `math`, `utf8` and `coroutine`
 libraries, plus `os.time`, `os.date`, `os.clock`, `os.difftime` and
 `os.getenv`. They don't have `io`, `debug`, `package`, `os.execute`,
 `dofile`, `loadfile` or `string.dump`, and `load` only accepts source text.
-Read files with `dock.read` and run commands with `dock.spawn` or `dock.run`.
+Read files with `shell.read` and run commands with `shell.spawn` or `shell.run`.
 
 `print(...)` writes to the dock's log.
 
 #### Watching files
 
 ```lua
-local w, err = dock.watch('~/.calendars', function(paths)
+local w, err = shell.watch('~/.calendars', function(paths)
   -- paths: a list of the files and folders that changed, each once
 end, { recursive = true })
 w:cancel()
 ```
 
-`dock.watch` calls `fn` when the file at `path` changes, or when anything in
+`shell.watch` calls `fn` when the file at `path` changes, or when anything in
 the folder at `path` does. `~/` expands. With `opts.recursive`, a folder's
 subfolders are watched too, including ones made later, except those starting
 with `.` and symlinked ones.
 
 A file is watched through its folder, so it is still seen when it is
 replaced by a rename (how most editors and Evolution save), removed, or
-created later. Its folder must exist; if it doesn't, `dock.watch` returns
+created later. Its folder must exist; if it doesn't, `shell.watch` returns
 `nil` and the error, so fall back to a timer. Changes are gathered for 200
 ms from the first one and delivered as one call. If the system drops events,
 `fn` gets the watched path itself.
@@ -1450,16 +1449,16 @@ reload it.
 
 #### Time zones
 
-`os.time` and `os.date` only know local time and UTC. `dock.tz` reads the
+`os.time` and `os.date` only know local time and UTC. `shell.tz` reads the
 system's time zone database:
 
 ```lua
-dock.tz.find('W. Europe Standard Time')  --> 'Europe/Berlin' (nil if unknown)
-dock.tz.system()                         --> 'Europe/Stockholm'
-local t = dock.tz.time('America/New_York', { year = 2026, month = 7, day = 1, hour = 9 })
-local d = dock.tz.date('Asia/Tokyo', t)  --> { year, month, day, hour, min, sec,
+shell.tz.find('W. Europe Standard Time')  --> 'Europe/Berlin' (nil if unknown)
+shell.tz.system()                         --> 'Europe/Stockholm'
+local t = shell.tz.time('America/New_York', { year = 2026, month = 7, day = 1, hour = 9 })
+local d = shell.tz.date('Asia/Tokyo', t)  --> { year, month, day, hour, min, sec,
                                          --     wday, yday, isdst, offset, abbrev }
-local z = dock.tz.vtimezone(text)        --> '<+01>-1<+02>,M3.5.0/2,M10.5.0/3'
+local z = shell.tz.vtimezone(text)        --> '<+01>-1<+02>,M3.5.0/2,M10.5.0/3'
 ```
 
 A zone is an IANA name (`Europe/Stockholm`, `UTC`), a Windows name as
@@ -1487,12 +1486,12 @@ express.
 
 ### UI trees
 
-Build trees with the `dock.ui` constructors. Each one takes a single table:
+Build trees with the `shell.ui` constructors. Each one takes a single table:
 named keys are props, and positional values are children. `nil` and `false`
 children are skipped, so `cond and ui.x{} or nil` works:
 
 ```lua
-local ui = dock.ui
+local ui = shell.ui
 ui.col{ gap = 8, padding = 12,
   ui.text{ 'Title', style = 'title' },
   show_more and ui.text{ 'More' } or nil,
@@ -1554,9 +1553,9 @@ Values for the layout props:
   omitted if invalid. `pixels` can also be a tuple
   `{width, height, stride, has_alpha, bits, channels, bytes}` with RGB(A)8
   data in a Lua byte string. Raw pixels take precedence over `src`.
-- `ui.time{ at = t }` takes Unix seconds (such as `dock.now()`) and shows
+- `ui.time{ at = t }` takes Unix seconds (such as `shell.now()`) and shows
   `now`, `2 min`, a local time, `Yesterday`, or a date. The dock updates it
-  without calling the plugin or requiring `dock.redraw()`.
+  without calling the plugin or requiring `shell.redraw()`.
 
 #### Props every node takes
 
@@ -1580,7 +1579,7 @@ scale.
 
 A color is either one of the theme's names or a CSS color: `'#rrggbb'`,
 `'#rrggbbaa'`, `'rgb(…)'`, `'red'`, `'transparent'`. The theme's names are
-also available as `dock.theme.<name>`, which catches typos as Lua errors:
+also available as `shell.theme.<name>`, which catches typos as Lua errors:
 
 `text`, `muted`, `accent`, `accent_text`, `surface`, `border`, `hover`,
 `pressed`, `track`, `divider`, `card`, `inset`, `badge`, `badge_text`.
@@ -1623,14 +1622,14 @@ per notch (or 50 pixels of touchpad travel, in its main direction only):
 the pointer takes them. A node inside a scroll area thus gets only the
 sideways wheel, and the area keeps scrolling up and down.
 
-`dock.activation_token([app_id])` requests one Wayland activation token
+`shell.activation_token([app_id])` requests one Wayland activation token
 from a user click, link click, toggle, or area shortcut handler. It returns
 `nil` outside those handlers, after the first request, or if the compositor
 can't provide a token. Pass the token to the app that should receive focus
 (for example, in the notification service's `ActivationToken` signal).
 
 Handlers run on the plugin's thread like other callbacks. Update your state
-in them and call `dock.redraw()`. The dock shows hover, pressed and drag
+in them and call `shell.redraw()`. The dock shows hover, pressed and drag
 feedback without waiting for the plugin.
 
 **Keys.** The dock tells nodes apart across rebuilds by key, which is how it
@@ -1649,7 +1648,7 @@ user can scroll it away again. For example, an expanding row sets
 **Live sliders and progress bars.** A seek bar for a playing track would
 otherwise need a redraw every frame. Instead, give it
 `live = { rate = 1, at = t }`: it moves on its own from `value` at time `at`
-(a `dock.now()` time) at `rate` units per second. The dock paints it on its
+(a `shell.now()` time) at `rate` units per second. The dock paints it on its
 own layer, only as often as it moves by a pixel. Set `live = nil` (or
 `false`) when it should stop. The `player` plugin uses this:
 
@@ -1674,7 +1673,7 @@ input without `on_submit` leaves Enter to the buttons' shortcuts.
 local draft = ''
 ui.input{ key = 'todo', value = draft, placeholder = 'Add a task…',
   on_change = function(s) draft = s end,
-  on_submit = function(s) add(s); draft = ''; dock.redraw() end }
+  on_submit = function(s) add(s); draft = ''; shell.redraw() end }
 ```
 
 `value` replaces what was typed only when it differs from the value the
@@ -1730,7 +1729,7 @@ like a clock hand:
 c:save()
 c:translate(50, 50)
 c:rotate(minutes * math.pi / 30)
-c:line{ x1 = 0, y1 = 0, x2 = 0, y2 = -40, stroke = dock.theme.text, width = 3, cap = 'round' }
+c:line{ x1 = 0, y1 = 0, x2 = 0, y2 = -40, stroke = shell.theme.text, width = 3, cap = 'round' }
 c:restore()
 ```
 
@@ -1745,7 +1744,7 @@ so it keeps playing across new trees. What drives `t` is one of:
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `loop = seconds`, `mirror`                                | Runs from 0 to 1 every `loop` seconds, for as long as the canvas shows; with `mirror = true`, back to 0 over another loop |
 | `value = v`, `transition = ms`, `easing`, `from`, `hover` | Is `v`, eased from the value shown to a new one over `transition` ms                                                      |
-| `value = v`, `live = { rate, at }`                        | Moves on its own: `v` at `at` (`dock.now()`), `rate` a second, wrapping at 1                                              |
+| `value = v`, `live = { rate, at }`                        | Moves on its own: `v` at `at` (`shell.now()`), `rate` a second, wrapping at 1                                              |
 
 A value canvas's ease is `easing = 'out'` (the default: fast, then
 slowing), `'linear'` (steady: for a `draw` that brings its own motion,
@@ -1768,12 +1767,12 @@ With `[widgets] animations = false`, values jump and loops stand still.
 
 ### D-Bus
 
-`dock.dbus.session()` and `dock.dbus.system()` return clients for the
+`shell.dbus.session()` and `shell.dbus.system()` return clients for the
 session and system bus. Every call is asynchronous, and replies and signals
 arrive as callbacks on the plugin's thread.
 
 ```lua
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 
 bus:call{ dest = 'org.mpris.MediaPlayer2.spotify', path = '/org/mpris/MediaPlayer2',
   iface = 'org.mpris.MediaPlayer2.Player', method = 'SetPosition',
@@ -1816,7 +1815,7 @@ objects whose methods, signals and properties are Lua. List the names in
 from the dock's start:
 
 ```lua
-local bus = dock.dbus.session()
+local bus = shell.dbus.session()
 local notes, obj, pending = {}, nil, nil
 
 return {
@@ -1838,7 +1837,7 @@ return {
         end },
         Ask = { 's', 'b', function(args, call)   -- answered later, from a popup
           pending = call
-          dock.redraw()
+          shell.redraw()
           return call:later()                    -- then call:reply(true) or call:fail('why')
         end },
       },
@@ -1895,7 +1894,7 @@ that want to show a player their own way:
 
 ```lua
 local mpris = require('mpris')
-local w = mpris.watch({ app = dock.app, player = opts.player }, function(p)
+local w = mpris.watch({ app = shell.app, player = opts.player }, function(p)
   -- p: the chosen player, or nil. Called again when the choice or the player changes.
 end)
 w:refresh()   -- choose again (call it in on_app)
@@ -1909,7 +1908,7 @@ Players are chosen as described for [`player`](#player). A player has:
 - **Fields:** `name` (the bus name), `id` (the suffix), `identity`,
   `desktop`, `status` (`'Playing'`, `'Paused'` or `'Stopped'`), `playing`,
   `title`, `artist`, `album`, `art` (a URL), `length` and `position` (in
-  seconds, with `position` measured at `at`, a `dock.now()` time), `rate`,
+  seconds, with `position` measured at `at`, a `shell.now()` time), `rate`,
   `track`, `volume`, and the flags `can_play`, `can_pause`, `can_seek`,
   `can_next`, `can_previous`, `can_control` and `can_raise`.
 - **Methods:** `p:now()` returns the current position. `play_pause`,
@@ -1926,16 +1925,16 @@ runs the command in the background, and `icon()` only reads the result.
 ```lua
 -- [app.thunderbird]
 -- widget = { plugin = "unread", command = "notmuch count tag:unread", interval = 60000 }
-local ui = dock.ui
+local ui = shell.ui
 local P = {}
 local command, interval, unread = 'notmuch count tag:unread', 60000, 0
 local running
 
 local function refresh()
   if running then return end
-  running = dock.spawn(command, {
+  running = shell.spawn(command, {
     on_line = function(line) unread = tonumber(line) or unread end,
-    on_exit = function() running = nil; dock.redraw() end,
+    on_exit = function() running = nil; shell.redraw() end,
   })
 end
 
@@ -1943,7 +1942,7 @@ function P.setup(opts)
   if type(opts.command) == 'string' then command = opts.command end
   if type(opts.interval) == 'number' then interval = math.max(opts.interval, 1000) end
   refresh()
-  dock.every(interval, refresh)
+  shell.every(interval, refresh)
 end
 
 function P.icon()
@@ -1955,7 +1954,7 @@ function P.icon()
 end
 
 function P.label()
-  return unread > 0 and (dock.app.name .. ' — ' .. unread .. ' unread') or nil
+  return unread > 0 and (shell.app.name .. ' — ' .. unread .. ' unread') or nil
 end
 
 return P
@@ -1969,12 +1968,12 @@ a progress bar in its popup.
 ```lua
 -- [widget.cpu]
 -- name = "CPU"
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = {}
 local last, usage = nil, 0
 
 local function sample()
-  local text = dock.read('/proc/stat')
+  local text = shell.read('/proc/stat')
   if not text then return end
   local nums = {}
   for n in text:match('^cpu%s+([^\n]+)'):gmatch('%d+') do nums[#nums + 1] = tonumber(n) end
@@ -1985,12 +1984,12 @@ local function sample()
     usage = 1 - (idle - last.idle) / (total - last.total)
   end
   last = { idle = idle, total = total }
-  dock.redraw()
+  shell.redraw()
 end
 
 function P.setup()
   sample()
-  dock.every(2000, sample)
+  shell.every(2000, sample)
 end
 
 function P.label()
@@ -2028,17 +2027,17 @@ you release it.
 ```lua
 -- [app.pavucontrol]
 -- widget = "volume"
-local ui = dock.ui
+local ui = shell.ui
 local P = {}
 local volume, muted = 0, false
 
 local function read()
-  dock.spawn({ 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@' }, {
+  shell.spawn({ 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@' }, {
     on_line = function(line)              -- "Volume: 0.45 [MUTED]"
       volume = tonumber(line:match('[%d.]+')) or volume
       muted = line:find('MUTED') ~= nil
     end,
-    on_exit = function() dock.redraw() end,
+    on_exit = function() shell.redraw() end,
   })
 end
 
@@ -2054,15 +2053,15 @@ function P.popup()
       ui.text{ 'Output', style = 'title' },
       ui.toggle{ key = 'mute', value = not muted, on_change = function(on)
         muted = not on
-        dock.run({ 'wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', muted and '1' or '0' })
-        dock.redraw()
+        shell.run({ 'wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', muted and '1' or '0' })
+        shell.redraw()
       end },
     },
     ui.slider{ key = 'volume', value = volume, max = 1.5, enabled = not muted,
       on_commit = function(v)
         volume = v
-        dock.run({ 'wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', string.format('%.2f', v) })
-        dock.redraw()
+        shell.run({ 'wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', string.format('%.2f', v) })
+        shell.redraw()
       end },
   }
 end
@@ -2092,7 +2091,7 @@ whose viewbox is as wide as the tile, so it scales to every dock's icon size.
 -- low = 20          # % below which the ring turns orange
 -- critical = 10     # % below which it turns red
 -- span = "extra-wide"  # Tile width on a bottom dock: normal, wide or extra-wide
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = {}
 local DEST = 'org.freedesktop.UPower'
 local PATH = '/org/freedesktop/UPower/devices/DisplayDevice'
@@ -2105,7 +2104,7 @@ local b = {}   -- the device's properties, by their UPower names
 
 local function apply(props)
   for k, v in pairs(props) do b[k] = v end
-  dock.redraw()
+  shell.redraw()
 end
 
 function P.setup(opts)
@@ -2113,8 +2112,8 @@ function P.setup(opts)
   if type(opts.critical) == 'number' then critical = opts.critical end
   -- Wider along a bottom dock only; a side dock keeps square tiles.
   local span = (opts.span == 'wide' or opts.span == 'extra-wide') and opts.span or 'normal'
-  dock.span({ horizontal = span, vertical = 'normal' })
-  local bus = dock.dbus.system()
+  shell.span({ horizontal = span, vertical = 'normal' })
+  local bus = shell.dbus.system()
   bus:get_all(DEST, PATH, IFACE, function(props, err)
     if props then apply(props) else print(err) end
   end)
@@ -2243,7 +2242,7 @@ return P
 - **Keep hooks cheap and pure.** They should describe the current state, not
   fetch it. Start commands and requests in `setup`, timers or `on_open`, and
   store the results.
-- **Call `dock.redraw()` after changing state.** Calling it several times in
+- **Call `shell.redraw()` after changing state.** Calling it several times in
   one callback costs no more than calling it once, and the dock repaints
   only what changed.
 - **Stop work nobody sees.** For example, only tick a popup's clock between
@@ -2254,4 +2253,4 @@ return P
 - **Nothing on screen?** Check that `[widgets] enabled` isn't `false`, that
   the plugin name only uses letters, digits, `-` and `_`, that a standalone
   widget has both its `[widget.<name>]` table and its `@name` pin, and that
-  the hook returned a node from `dock.ui` rather than a plain table.
+  the hook returned a node from `shell.ui` rather than a plain table.

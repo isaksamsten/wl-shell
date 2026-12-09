@@ -31,7 +31,7 @@
 --   preview_lines  Lines of a preview before it is cut (default 40)
 --   log            Decisions go into the notification history (default true)
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 
 local HOME = os.getenv("HOME") or ""
 local ADD, DEL = "#2ea04340", "#f8514940"
@@ -139,7 +139,7 @@ local function json_lines(v, max)
 			return
 		end
 		if type(v) ~= "table" then
-			put(ind .. lead .. (type(v) == "string" and dock.json.encode(v) or tostring(v)) .. tail)
+			put(ind .. lead .. (type(v) == "string" and shell.json.encode(v) or tostring(v)) .. tail)
 			return
 		end
 		local array = #v > 0 or next(v) == nil
@@ -163,7 +163,7 @@ local function json_lines(v, max)
 			if array then
 				walk(v[i], ind .. "  ", "", sep)
 			else
-				walk(v[keys[i]], ind .. "  ", dock.json.encode(tostring(keys[i])) .. ": ", sep)
+				walk(v[keys[i]], ind .. "  ", shell.json.encode(tostring(keys[i])) .. ": ", sep)
 			end
 		end
 		put(ind .. (array and "]" or "}") .. tail)
@@ -344,7 +344,7 @@ local function log(p, verb)
 		return
 	end
 	local where = p.project and (" in " .. p.project) or ""
-	dock.emit("notifications.post", {
+	shell.emit("notifications.post", {
 		app = p.who,
 		summary = verb .. " " .. p.tool .. where,
 		body = escape(gist(p.tool, p.input) or ""),
@@ -355,7 +355,7 @@ end
 
 local function finish(p)
 	prompts[p.key] = nil
-	dock.area.close(p.key)
+	shell.area.close(p.key)
 end
 
 local function answer(p, allow)
@@ -376,7 +376,7 @@ local function to_terminal(p)
 	finish(p)
 	p.reply.cancel()
 	if opts.terminal then
-		dock.raise(opts.terminal, p.name)
+		shell.raise(opts.terminal, p.name)
 	end
 end
 
@@ -406,7 +406,7 @@ local function ask(msg, reply)
 		at = os.time(),
 	}
 	prompts[p.key] = p
-	dock.area.open({
+	shell.area.open({
 		key = p.key,
 		kind = "prompt",
 		-- From the terminal's item; without one, the agent's own (or the whole dock).
@@ -446,14 +446,14 @@ local function notify(msg)
 		tag = "agent:" .. (basename(cwd) or ""),
 		actions = opts.terminal and { { key = "default", label = "Show" } } or nil,
 	}
-	dock.ask("notifications.post", post, function(id)
+	shell.ask("notifications.post", post, function(id)
 		if id then
 			return
 		end
 		-- No notifications plugin: the dock lights up for a moment.
-		dock.attention({ key = "notify", color = opts.notify, pulses = 3, app = opts.terminal })
-		dock.timer(6000, function()
-			dock.attention.clear("notify")
+		shell.attention({ key = "notify", color = opts.notify, pulses = 3, app = opts.terminal })
+		shell.timer(6000, function()
+			shell.attention.clear("notify")
 		end)
 	end)
 end
@@ -490,7 +490,7 @@ function P.on_message(msg, reply)
 		local tag = type(p) == "table" and str(p.tag)
 		local name = tag and tag:match("^agent:(.*)$")
 		if name and opts.terminal then
-			dock.raise(opts.terminal, name ~= "" and name or nil)
+			shell.raise(opts.terminal, name ~= "" and name or nil)
 		end
 	end
 end

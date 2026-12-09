@@ -365,7 +365,7 @@
 #enabled = true
 #ask-topics = []                 # Topics a client may wait on
 
-# How plugins draw the eye (`dock.attention{…}`): a light rising from the
+# How plugins draw the eye (`shell.attention{…}`): a light rising from the
 # screen edge, from each item asking (or from the whole dock), the same
 # whether the dock is hidden or shown.
 #[attention]
@@ -374,19 +374,19 @@
 #strength = 0.6                  # Its peak opacity; 0–1 (0: no light)
 #reduce-motion = false           # No pulses: the light is just on
 
-# Plugins' banners (`dock.banner.show{…}`): cards rising out of the dock.
+# Plugins' banners (`shell.banner.show{…}`): cards rising out of the dock.
 #[banners]
 #max = 3                         # Shown at once; the others wait; 1–10
 #width = 360                     # px; 160–1200
 #output = "focused"              # focused, all, or an output pattern
 #countdown = true                # A bar shrinks as a banner's time runs
 
-# Plugins' on-screen displays (`dock.banner.show{ kind = 'osd' }`): a
+# Plugins' on-screen displays (`shell.banner.show{ kind = 'osd' }`): a
 # brightness or volume level in its own slot, nearest the dock.
 #[osd]
 #width = 260                     # px; 120–800
 
-# Plugins' areas (`dock.area.open{…}`): the dock's panel grown into a
+# Plugins' areas (`shell.area.open{…}`): the dock's panel grown into a
 # prompt or a panel. Bind `wl-dock area --focus` to answer prompts from
 # the keyboard.
 #[area]

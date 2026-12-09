@@ -35,14 +35,14 @@ When you save the file, the plugin loads it again and restarts the stream.
 
 An adapter is a Lua file that returns the command to run and a function
 that reads each line the command prints. It runs in the plugin's sandbox,
-so `dock.json.decode` and the rest of the [`dock` API](../../apps/wl-dock/PLUGINS.md#the-dock-api)
+so `shell.json.decode` and the rest of the [`shell` API](../../apps/wl-dock/PLUGINS.md#the-shell-api)
 are there. For sway:
 
 ```lua
 return {
   command = { 'swaymsg', '-m', '-t', 'subscribe', '["window"]' },
   line = function(line, s)
-    local ok, e = pcall(dock.json.decode, line)
+    local ok, e = pcall(shell.json.decode, line)
     if not ok or type(e) ~= 'table' or type(e.container) ~= 'table' then return end
     local c = e.container
     if e.change == 'close' then

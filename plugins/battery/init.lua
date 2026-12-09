@@ -14,7 +14,7 @@
 -- is plugged in. Without it, the dock pulses instead: three times when low,
 -- and until it is plugged in when critical.
 
-local ui, theme = dock.ui, dock.theme
+local ui, theme = shell.ui, shell.theme
 local P = {}
 local DEST = "org.freedesktop.UPower"
 local PATH = "/org/freedesktop/UPower/devices/DisplayDevice"
@@ -107,10 +107,10 @@ end
 local function close_note()
 	wanted = false
 	if note_id then
-		dock.emit("notifications.close", note_id)
+		shell.emit("notifications.close", note_id)
 		note_id = nil
 	end
-	dock.attention.clear("battery")
+	shell.attention.clear("battery")
 end
 
 -- Post `p`, in place of the one showing. `fallback()` runs if no plugin
@@ -119,7 +119,7 @@ local function post(p, fallback)
 	p.app, p.category, p.tag = "Battery", "device", "battery"
 	p.replaces = note_id
 	wanted = true
-	dock.ask("notifications.post", p, function(id)
+	shell.ask("notifications.post", p, function(id)
 		if not id then
 			if fallback then
 				fallback()
@@ -148,7 +148,7 @@ local function warn(lv)
 			value = pct,
 			sound = "battery-caution",
 		}, function()
-			dock.attention({ key = "battery", color = RED, pulses = 0, reveal = true })
+			shell.attention({ key = "battery", color = RED, pulses = 0, reveal = true })
 		end)
 	else
 		post({
@@ -159,12 +159,12 @@ local function warn(lv)
 			value = pct,
 			sound = "battery-low",
 		}, function()
-			dock.attention({ key = "battery", color = ORANGE, pulses = 3 })
+			shell.attention({ key = "battery", color = ORANGE, pulses = 3 })
 			pulses = pulses + 1
 			local mine = pulses
-			dock.timer(6000, function()
+			shell.timer(6000, function()
 				if mine == pulses and warned == "low" then
-					dock.attention.clear("battery")
+					shell.attention.clear("battery")
 				end
 			end)
 		end)
@@ -201,7 +201,7 @@ local function apply(props)
 		b[k] = v
 	end
 	check()
-	dock.redraw()
+	shell.redraw()
 end
 
 function P.setup(opts)
@@ -219,8 +219,8 @@ function P.setup(opts)
 	end
 	-- Wider along a bottom dock only; a side dock keeps square tiles.
 	local span = (opts.span == "wide" or opts.span == "extra-wide") and opts.span or "normal"
-	dock.span({ horizontal = span, vertical = "normal" })
-	local bus = dock.dbus.system()
+	shell.span({ horizontal = span, vertical = "normal" })
+	local bus = shell.dbus.system()
 	bus:get_all(DEST, PATH, IFACE, function(props, err)
 		if props then
 			apply(props)

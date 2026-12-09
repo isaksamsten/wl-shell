@@ -101,7 +101,7 @@ local function run(s, choice)
 	for _, a in ipairs(command) do
 		argv[#argv + 1] = a
 	end
-	dock.run(argv)
+	shell.run(argv)
 end
 
 return {

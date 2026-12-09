@@ -17,7 +17,7 @@ return {
 		if not line:find('"Window', 1, true) then -- workspaces, outputs...
 			return
 		end
-		local ok, e = pcall(dock.json.decode, line)
+		local ok, e = pcall(shell.json.decode, line)
 		if not ok or type(e) ~= "table" then
 			return
 		end

@@ -165,7 +165,6 @@ impl Widgets {
     pub fn start(&mut self, sink: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<()> {
         let settings = Settings {
             threads: 2,
-            namespace: &["shell", "dock"],
             host: "wallpaper",
             without: WITHOUT,
             modules: MODULES,

@@ -1,7 +1,7 @@
-//! `dock.watch(path, fn, opts)`: calling `fn(paths)` when files change.
+//! `shell.watch(path, fn, opts)`: calling `fn(paths)` when files change.
 //!
 //! ```lua
-//! local w = dock.watch('~/.calendars', function(paths) end, { recursive = true })
+//! local w = shell.watch('~/.calendars', function(paths) end, { recursive = true })
 //! w:cancel()
 //! ```
 //!

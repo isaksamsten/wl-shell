@@ -464,7 +464,7 @@ strength = 0.6                 # Its peak opacity; 0–1 (0: no light)
 reduce-motion = false          # No pulses: the light is just on
 ```
 
-See [PLUGINS.md](PLUGINS.md#attention) for `dock.attention{…}`.
+See [PLUGINS.md](PLUGINS.md#attention) for `shell.attention{…}`.
 
 ### Per-folder settings
 

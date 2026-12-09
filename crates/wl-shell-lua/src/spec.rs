@@ -45,7 +45,7 @@ pub enum Role {
     Plugin,
 }
 
-/// The app a widget backs (`dock.app`), by every name the dock knows it
+/// The app a widget backs (`shell.app`), by every name the dock knows it
 /// by: they differ between Wayland, desktop files and services.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppInfo {
@@ -77,7 +77,7 @@ pub struct InstanceSpec {
     pub plugin: String,
     pub source: Source,
     pub role: Role,
-    /// The app a widget backs (`dock.app`); None for a standalone widget
+    /// The app a widget backs (`shell.app`); None for a standalone widget
     /// or a plugin table. What [`Runtime::set_app`](crate::Runtime::set_app)
     /// learns later goes over it.
     pub app: Option<AppInfo>,

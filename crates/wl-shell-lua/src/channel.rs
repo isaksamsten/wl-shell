@@ -163,7 +163,7 @@ pub enum RequestKind {
     /// The asker of the ask with this id (a request's) went away: the
     /// plugin's `on_cancel(id)`, if it hasn't replied.
     Cancel(RequestId),
-    /// The plugin's own ask `ask` (`dock.ask`) has its reply, or none
+    /// The plugin's own ask `ask` (`shell.ask`) has its reply, or none
     /// (Err: why).
     Replied {
         ask: u64,

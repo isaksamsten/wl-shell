@@ -22,9 +22,8 @@
 //!   search path ([`Settings::dirs`], [`Runtime::set_dirs`]), then the
 //!   host's bundled ones ([`Settings::modules`]). `print` goes to the
 //!   host's log.
-//! - Host functions, in one table under each of the globals the host
-//!   names ([`Settings::namespace`]: `shell` and the host's own, `dock`),
-//!   with `host` saying which host it is ([`Settings::host`]):
+//! - Host functions, in one table under the global `shell`, with
+//!   `host` saying which host it is ([`Settings::host`]):
 //!   `redraw()`, `invalidate()`, `timer(ms, fn)`, `every(ms, fn)`,
 //!   `spawn(argv, {on_line, on_exit})`, `run(argv)`, `json.decode`,
 //!   `json.encode`, `read(path)`, `write(path, text)`, `clipboard(text)`,
@@ -41,7 +40,7 @@
 //!   tree, built from what the hook returned on the plugin's thread. A
 //!   standalone widget's item also hears its clicks (`on_click(button)`)
 //!   and the wheel (`on_scroll(dir, output)`), and an app's widget hears
-//!   `on_app()` when `dock.app` changes. A desktop widget (wl-wallpaper's)
+//!   `on_app()` when `shell.app` changes. A desktop widget (wl-wallpaper's)
 //!   answers `desktop(frame)` with its tree ([`Frame`]: its box, scale,
 //!   output, and the contrast of the wallpaper under it); its nodes hear
 //!   their events ([`RequestKind::DesktopInteraction`]), and the widget
