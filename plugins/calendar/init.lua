@@ -19,6 +19,15 @@
 -- once. EDS syncs the remote ones (CalDAV, Google, Microsoft 365, webcal);
 -- opening the popup asks it to refresh them.
 --
+-- On the desktop (wl-wallpaper) it is an agenda: today's date, and the
+-- events still to come over the next days, a click opening an event's
+-- link; optionally above them the month. Reminders are the dock's alone.
+--
+-- [desktop.agenda]
+-- plugin = "calendar"
+-- anchor = "top-left"
+-- month = true
+--
 -- [widget.calendar]
 -- name = "Calendar"
 -- calendars = ["Work", "Family"]
@@ -49,6 +58,12 @@
 --                 true), until the popup opens; the page's corner flicks
 --                 either way
 --
+-- On the desktop, also:
+--   agenda_days   As above; default 7
+--   max_events    The most events listed (default 8, 1-50)
+--   month         Show this month's grid above the agenda (default false)
+--   glass         On a frosted card (default true)
+--
 -- In `open` and `calendar_app`, {title}, {url}, {uid}, {location}, {start}
 -- (ISO date-time), {date} (ISO date), {calendar} (the EDS source UID) and
 -- {event} (GNOME Calendar's id of the occurrence) are replaced.
@@ -71,6 +86,7 @@ local wanted -- calendar names (lower case) and UIDs, or nil
 local week_start = 1 -- 0 = Sunday ... 6 = Saturday
 local week_numbers = false
 local agenda_days = 14
+local desk_days, max_events, show_month, glass = 7, 8, false, true
 local label_format = "%A %e %B"
 local time_format = "%H:%M"
 local face = shell.app == nil
@@ -2215,7 +2231,11 @@ local reminders = {} -- by banner key: { o = occurrence, snoozed = until when }
 local fired = {} -- the alarms that fired, by key: when their event ends
 local scan_timer, rescan_timer
 
+-- Reminders are banners: only where there are banners (the dock).
 local function reminding()
+	if not shell.banner then
+		return false
+	end
 	if remind == "auto" then
 		return alarm_daemon == false
 	end
@@ -2248,6 +2268,9 @@ end
 -- Light the dock for the reminder of `o`; without one, stop if no
 -- reminder shows.
 local function attend(o)
+	if not shell.attention then
+		return
+	end
 	if not o then
 		for _, r in pairs(reminders) do
 			if not r.snoozed then
@@ -2475,8 +2498,9 @@ function P.on_banner_closed(key)
 	attend(nil)
 end
 
--- What the label and icon depend on besides the events: the day, the next
--- event, and the events of today still to come.
+-- What the label, the icon and the desktop depend on besides the events:
+-- the day, the next event, and which of today's events are over, on or
+-- still to come.
 local function current_signature()
 	local t, now = today(), os.time()
 	local parts = { t }
@@ -2484,7 +2508,7 @@ local function current_signature()
 	-- Its start too: "Now" replaces its time.
 	parts[#parts + 1] = o and (o.s .. (o.s <= now and "n" or "") .. o.ev.title) or ""
 	for _, x in ipairs(query(t, t + 1)[t] or {}) do
-		parts[#parts + 1] = is_past(x, now) and "p" or "f"
+		parts[#parts + 1] = is_past(x, now) and "p" or (x.s <= now and not x.ev.allday) and "n" or "f"
 	end
 	return table.concat(parts, ":")
 end
@@ -2497,6 +2521,177 @@ local function tick()
 	if sig ~= signature or is_open or next(reminders) then
 		signature = sig
 		shell.redraw()
+	end
+end
+
+-- Desktop ------------------------------------------------------------------------
+
+-- Today's date, large.
+local function desk_header(t)
+	local _, _, d = civil(t)
+	local day = day_start(t)
+	return ui.row({
+		gap = 12,
+		align = "center",
+		ui.text({ d, size = 40, weight = "bold", color = theme.accent }),
+		ui.col({
+			grow = 1,
+			min_width = 0,
+			ui.text({ fdate("%A", day), weight = "bold", max_lines = 1 }),
+			ui.text({ fdate("%B %Y", day), style = "muted", max_lines = 1 }),
+		}),
+	})
+end
+
+-- This month's grid, today marked and a dot under each day with events;
+-- nothing in it takes the pointer.
+local function desk_month(t)
+	local y, m = civil(t)
+	local first = days_from_civil(y, m, 1)
+	local start = first - (weekday(first) - week_start) % 7
+	local rows = (first + month_len(y, m) - start + 6) // 7
+	local days = query(start, start + rows * 7)
+	local cells = { columns = { "1fr", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr" }, row_gap = 2, width = "100%" }
+	for i = 0, 6 do
+		cells[#cells + 1] = ui.text({
+			weekday_name((week_start + i) % 7),
+			style = "caption",
+			color = theme.muted,
+			align = "center",
+			max_lines = 1,
+		})
+	end
+	for d = start, start + rows * 7 - 1 do
+		local _, dm, dd = civil(d)
+		local now = d == t
+		local color = now and theme.accent_text or dm == m and theme.text or theme.muted
+		local dot = days[d] and dm == m and not now
+		cells[#cells + 1] = ui.col({
+			align = "center",
+			gap = 1,
+			padding = { 3, 0 },
+			radius = 8,
+			background = now and theme.accent or nil,
+			opacity = dm ~= m and 0.5 or nil,
+			ui.text({ dd, style = "caption", color = color, weight = now and "bold" or "normal" }),
+			ui.box({ width = 4, height = 4, radius = 2, background = dot and theme.muted or "transparent" }),
+		})
+	end
+	return ui.grid(cells)
+end
+
+-- An event in the agenda: its calendar's colour, its title, and when;
+-- a click opens its link (or runs `open`).
+local function desk_row(o, d, i, t, now)
+	local ev = o.ev
+	local sub = when_on(o, d)
+	if d == t and not ev.allday and o.s <= now then
+		sub = "Now · " .. sub
+	end
+	if ev.location then
+		sub = sub .. " · " .. ev.location
+	end
+	local opens = open_argv or link_of(ev)
+	return ui.row({
+		key = opens and ("desk" .. d .. "-" .. i) or nil,
+		gap = 8,
+		padding = { 3, 4 },
+		radius = 6,
+		align = "stretch",
+		hover = opens and { background = theme.hover } or nil,
+		on_click = opens and function()
+			open_event(o)
+		end or nil,
+		ui.box({ width = 3, radius = 2, background = ev.source.color }),
+		ui.col({
+			grow = 1,
+			min_width = 0,
+			gap = 1,
+			ui.text({ ev.title, max_lines = 1 }),
+			ui.text({ sub, style = "caption", color = theme.muted, max_lines = 1 }),
+		}),
+	})
+end
+
+-- The events not over yet from today on, by day, at most `max_events`.
+local function desk_agenda(t)
+	local now = os.time()
+	local days = query(t, t + desk_days)
+	local items = { gap = 8 }
+	local shown = 0
+	for d = t, t + desk_days - 1 do
+		local col = { gap = 1 }
+		for i, o in ipairs(sorted(days[d]) or {}) do
+			if shown >= max_events then
+				break
+			end
+			if not is_past(o, now) then
+				if #col == 0 then
+					col[1] = ui.text({
+						day_title(d, t),
+						style = "caption",
+						weight = "bold",
+						color = d == t and theme.accent or theme.muted,
+						max_lines = 1,
+					})
+				end
+				col[#col + 1] = desk_row(o, d, i, t, now)
+				shown = shown + 1
+			end
+		end
+		if #col > 0 then
+			items[#items + 1] = ui.col(col)
+		end
+	end
+	if #items == 0 then
+		local text
+		if problem then
+			text = problem
+		elseif loading() and #events == 0 then
+			text = "Loading…"
+		elseif #order == 0 then
+			text = "No calendars. Add one in GNOME Calendar."
+		elseif desk_days == 1 then
+			text = "No more events today"
+		else
+			text = string.format("No events in the next %d days", desk_days)
+		end
+		items[1] = ui.text({ text, style = "muted" })
+	end
+	return ui.col(items)
+end
+
+function P.desktop(frame)
+	local t = today()
+	-- The card's padding in the box too.
+	local width = math.max(200, math.min(300, frame.w - (glass and 36 or 0)))
+	local body = ui.col({
+		gap = 12,
+		width = width,
+		desk_header(t),
+		show_month and desk_month(t) or nil,
+		show_month and ui.divider({}) or nil,
+		desk_agenda(t),
+	})
+	if not glass then
+		return body
+	end
+	return ui.box({ variant = "glass", radius = 20, padding = 18, body })
+end
+
+-- Nothing to keep up to date while nobody sees it; when seen again, it
+-- catches up at once and asks EDS to sync.
+local ticker
+
+function P.on_visible(on)
+	if ticker then
+		ticker:cancel()
+		ticker = nil
+	end
+	if on then
+		refresh()
+		tick()
+		ticker = shell.every(30 * 1000, tick)
 	end
 end
 
@@ -2528,6 +2723,16 @@ function P.setup(opts)
 	end
 	if type(opts.agenda_days) == "number" then
 		agenda_days = math.max(1, math.min(366, math.floor(opts.agenda_days)))
+		desk_days = agenda_days
+	end
+	if type(opts.max_events) == "number" then
+		max_events = math.max(1, math.min(50, math.floor(opts.max_events)))
+	end
+	if type(opts.month) == "boolean" then
+		show_month = opts.month
+	end
+	if type(opts.glass) == "boolean" then
+		glass = opts.glass
 	end
 	if type(opts.format) == "string" then
 		label_format = opts.format
@@ -2539,7 +2744,7 @@ function P.setup(opts)
 		face = opts.face
 	end
 	-- Wider along a bottom dock only; a side dock keeps square tiles.
-	if opts.span == "wide" or opts.span == "extra-wide" then
+	if shell.span and (opts.span == "wide" or opts.span == "extra-wide") then
 		shell.span({ horizontal = opts.span, vertical = "normal" })
 	end
 	if type(opts.label) == "boolean" then
@@ -2581,7 +2786,7 @@ function P.setup(opts)
 	end
 
 	connect()
-	if remind == "auto" then
+	if remind == "auto" and shell.banner then
 		-- evolution-alarm-notify shows the reminders already when it runs.
 		bus:watch_names(ALARM_NOTIFY, function(name, owner)
 			if name == ALARM_NOTIFY then
@@ -2597,7 +2802,7 @@ function P.setup(opts)
 			rescan()
 		end)
 	end
-	shell.every(30 * 1000, tick)
+	ticker = shell.every(30 * 1000, tick)
 end
 
 return P

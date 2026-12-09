@@ -429,6 +429,72 @@ fn wait_log(log: &Log, want: &str) {
     }
 }
 
+/// The plugin as wl-wallpaper runs it (`shell.host` and the functions it
+/// leaves out, as in its widgets.rs): `desktop(frame)` draws the player
+/// playing on glass, with no time labels to redraw; its buttons reach
+/// the player.
+fn desktop_card(log: &Log) {
+    let (send, recv) = channel();
+    let send = Mutex::new(send);
+    let settings = Settings {
+        host: "wallpaper",
+        without: &["span", "banner", "area", "clipboard", "raise", "attention"],
+        dirs: vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        ..Settings::default()
+    };
+    let rt = Runtime::new(settings, move |e| {
+        let _ = send.lock().unwrap().send(e);
+    })
+    .unwrap();
+    rt.configure(vec![spec("desk", None, serde_json::json!({}))]);
+    let request = |kind: RequestKind| -> Reply {
+        let ticket = rt.request("desk", kind, WAIT).unwrap();
+        let end = Instant::now() + WAIT;
+        loop {
+            match recv.recv_timeout(end - Instant::now()).expect("no answer") {
+                Event::Answer(a) if a.id == ticket.id => return a.result.unwrap(),
+                Event::Failed { error, .. } => panic!("{error}"),
+                Event::Span { .. } => panic!("no span on the desktop"),
+                _ => {}
+            }
+        }
+    };
+    let frame = wl_shell_lua::Frame {
+        w: 2000.0,
+        h: 1000.0,
+        scale: 1,
+        output: None,
+        anchor: "bottom-left".into(),
+        scheme: "dark".into(),
+        backdrop: None,
+    };
+    let end = Instant::now() + WAIT;
+    let tree = loop {
+        if let Reply::Desktop(Some(tree)) = request(RequestKind::Desktop(frame.clone()))
+            && texts(&tree).contains(&"Song".to_string())
+        {
+            break tree;
+        }
+        assert!(Instant::now() < end, "no card");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(texts(&tree), ["Song", "Artist, Band"]);
+    assert!(tree.shows_image("https://example.com/art.png"));
+    assert!(format!("{tree:?}").contains("Glass"), "on glass");
+    let live = (tree.walk().into_iter()).find_map(|n| match n.kind {
+        Kind::Slider { live, .. } => Some(live),
+        _ => None,
+    });
+    assert_eq!(live.flatten().map(|l| l.rate), Some(1.0), "it moves");
+    let kind = RequestKind::DesktopInteraction {
+        output: None,
+        key: "previous".into(),
+        event: PopupEvent::Click,
+    };
+    assert_eq!(request(kind), Reply::Done);
+    wait_log(log, "Previous");
+}
+
 #[test]
 fn players_are_matched_followed_and_controlled() {
     let Some((_daemon, address)) = daemon() else {
@@ -522,6 +588,10 @@ fn players_are_matched_followed_and_controlled() {
     // Paused again: back to the one still playing.
     call(&address, "chromium.instance4242", "PlayPause");
     p.wait_label("nowplaying", Some("Song – Artist, Band"));
+
+    // On the desktop: a card with the one playing, its bar moving and
+    // its buttons reaching it; the dock's span left alone.
+    desktop_card(&spotify_log);
 
     // The popup: cover, title, time, and the buttons reach the player.
     let tree = p.popup("spotify").expect("a popup");

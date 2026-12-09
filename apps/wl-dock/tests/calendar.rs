@@ -489,7 +489,104 @@ fn shown_calendars_are_read_and_followed() {
     };
     p.request(closed);
     p.banners.borrow_mut().clear();
-    emit(&eds, "work", "ObjectsModified", vec![planning]);
+    emit(&eds, "work", "ObjectsModified", vec![planning.clone()]);
     p.pump(Duration::from_millis(1500));
     assert!(!p.banners.borrow().iter().any(|(_, shown)| *shown));
+
+    desktop_agenda(&eds, &planning);
+}
+
+/// The plugin as wl-wallpaper runs it (`shell.host` and the functions it
+/// leaves out, as in its widgets.rs): `desktop(frame)` is today's date
+/// and the events to come, on glass, the one with a link opening it; no
+/// reminders, no span, and nothing it can't call.
+fn desktop_agenda(eds: &zbus::Connection, planning: &str) {
+    let (send, recv) = channel();
+    let send = Mutex::new(send);
+    let settings = Settings {
+        host: "wallpaper",
+        without: &["span", "banner", "area", "clipboard", "raise", "attention"],
+        ..Settings::default()
+    };
+    let rt = Runtime::new(settings, move |e| {
+        let _ = send.lock().unwrap().send(e);
+    })
+    .unwrap();
+    rt.configure(vec![InstanceSpec {
+        id: "d".into(),
+        plugin: "calendar".into(),
+        source: Source::Code {
+            name: "calendar".into(),
+            code: Arc::from(CALENDAR),
+        },
+        role: Role::Widget,
+        app: None,
+        options: serde_json::json!({ "span": "extra-wide", "month": true }),
+        budget: 1_000_000,
+        shared: false,
+    }]);
+    let frame = wl_shell_lua::Frame {
+        w: 2000.0,
+        h: 1000.0,
+        scale: 1,
+        output: None,
+        anchor: "top-left".into(),
+        scheme: "dark".into(),
+        backdrop: None,
+    };
+    let desktop = || -> Arc<Node> {
+        let ticket = rt
+            .request("d", RequestKind::Desktop(frame.clone()), WAIT)
+            .unwrap();
+        let end = Instant::now() + WAIT;
+        loop {
+            match recv.recv_timeout(end - Instant::now()).expect("no answer") {
+                Event::Answer(a) if a.id == ticket.id => match a.result {
+                    Ok(Reply::Desktop(Some(tree))) => return tree,
+                    r => panic!("{r:?}"),
+                },
+                Event::Failed { error, .. } => panic!("{error}"),
+                Event::Span { .. } => panic!("no span on the desktop"),
+                Event::Banner { .. } => panic!("no reminders on the desktop"),
+                _ => {}
+            }
+        }
+    };
+    let end = Instant::now() + WAIT;
+    let tree = loop {
+        let events = vec![
+            vevent("b", "Beta"),
+            all_of_today("s", "Standup"),
+            planning.to_string(),
+        ];
+        emit(eds, "work", "ObjectsAdded", events);
+        let tree = desktop();
+        let t = texts(&tree);
+        if ["Beta", "Standup", "Planning"]
+            .iter()
+            .all(|w| t.iter().any(|g| g == w))
+        {
+            break tree;
+        }
+        assert!(Instant::now() < end, "{t:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let t = texts(&tree);
+    // Today's date, then the month, then the agenda by day.
+    assert_eq!(t[0], date("today", "+%-d"), "{t:?}");
+    assert_eq!(t[1], date("today", "+%A"), "{t:?}");
+    let at = |w: &str| t.iter().position(|g| g == w).unwrap();
+    assert!(
+        at("Standup") < at("Planning") && at("Planning") < at("Beta"),
+        "{t:?}"
+    );
+    let after = |w: &str| t[at(w) + 1].as_str();
+    assert!(after("Standup").starts_with("Now · "), "{t:?}");
+    assert!(t.iter().any(|g| g.starts_with("Tomorrow · ")), "{t:?}");
+    assert!(format!("{tree:?}").contains("Glass"), "on glass");
+    // Only the meeting has a link: its row alone takes clicks.
+    let clickable = (tree.walk().into_iter())
+        .filter(|n| n.handlers.click)
+        .count();
+    assert_eq!(clickable, 1);
 }

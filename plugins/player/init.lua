@@ -16,12 +16,21 @@
 --   plugin = "player"
 --   name = "Now Playing"
 --
+-- On the desktop (wl-wallpaper), a card with the cover, the title and
+-- artist, a seek bar and the buttons, following whichever player plays
+-- (or the `player` option's), and nothing while there is none:
+--
+--   [desktop.player]
+--   anchor = "bottom-left"
+--
 -- Options: `player`, a bus name suffix (`org.mpris.MediaPlayer2.<suffix>`,
 -- `*` at the end matching any rest) instead of matching the app by its
 -- names; `cover = false` keeps the icon as it is; `label = false` keeps
 -- the item's name instead of the title; `span = "wide"` or `"extra-wide"`
 -- widens the tile on a bottom dock while there is a player, to show the
--- title (and when extra-wide, the artist) next to the cover.
+-- title (and when extra-wide, the artist) next to the cover. On the
+-- desktop: `size`, the cover's size in pixels (default 96), and
+-- `glass = false` for no frosted card behind it.
 
 local ui, theme = shell.ui, shell.theme
 local mpris = require("shell.mpris")
@@ -31,11 +40,14 @@ local p, watcher, ticking
 local cover, show_label = true, true
 local span = "normal"
 local standalone = shell.app == nil
+local size, glass = 96, true
 
 -- Wide only with something to show beside the cover, and only along a
--- bottom dock.
+-- bottom dock (the dock's alone).
 local function respan()
-	shell.span({ horizontal = p and span or "normal", vertical = "normal" })
+	if shell.span then
+		shell.span({ horizontal = p and span or "normal", vertical = "normal" })
+	end
 end
 
 local function clock(s)
@@ -56,6 +68,12 @@ function P.setup(opts)
 	end
 	if opts.span == "wide" or opts.span == "extra-wide" then
 		span = opts.span
+	end
+	if type(opts.size) == "number" and opts.size >= 16 then
+		size = opts.size
+	end
+	if type(opts.glass) == "boolean" then
+		glass = opts.glass
 	end
 	watcher = mpris.watch({ app = shell.app, player = opts.player }, function(player)
 		p = player
@@ -205,21 +223,25 @@ local function controls()
 	})
 end
 
+local function slider()
+	local length = p.length or 0
+	return ui.slider({
+		key = "seek",
+		value = p.position or 0,
+		max = math.max(length, 1),
+		enabled = p.can_seek ~= false and length > 0,
+		live = p.playing and { rate = p.rate or 1, at = p.at } or nil,
+		on_commit = function(v)
+			p:set_position(v)
+		end,
+	})
+end
+
 local function seekbar()
 	local length = p.length or 0
-	local live = p.playing and { rate = p.rate or 1, at = p.at } or nil
 	return ui.col({
 		gap = 2,
-		ui.slider({
-			key = "seek",
-			value = p.position or 0,
-			max = math.max(length, 1),
-			enabled = p.can_seek ~= false and length > 0,
-			live = live,
-			on_commit = function(v)
-				p:set_position(v)
-			end,
-		}),
+		slider(),
 		ui.row({
 			ui.text({ clock(p:now()), style = "caption" }),
 			ui.spacer({}),
@@ -283,6 +305,75 @@ function P.popup()
 		ui.image({ src = p.art, fit = "cover", blur = 40, opacity = 0.45 }),
 		body,
 	})
+end
+
+-- Desktop --------------------------------------------------------------------
+
+-- The cover, `size` pixels square; clicking it raises the player.
+local function desk_cover()
+	local art = p.art and ui.image({ src = p.art, width = size, height = size, radius = 12, fit = "cover" })
+		or ui.box({
+			variant = "inset",
+			width = size,
+			height = size,
+			radius = 12,
+			align = "center",
+			justify = "center",
+			ui.icon({ "audio-x-generic", size = size * 0.45, color = theme.muted }),
+		})
+	if not p.can_raise then
+		return art
+	end
+	return ui.stack({
+		key = "raise",
+		width = size,
+		height = size,
+		radius = 12,
+		hover = { opacity = 0.85 },
+		on_click = function()
+			p:raise()
+		end,
+		art,
+	})
+end
+
+-- No time labels, so nothing needs a redraw while it plays: the seek
+-- bar moves on its own.
+function P.desktop(frame)
+	if not p then
+		return nil
+	end
+	-- The card's padding in the box too.
+	local width = math.max(size + 120, math.min(size + 280, frame.w - (glass and 28 or 0)))
+	local body = ui.row({
+		gap = 14,
+		align = "center",
+		width = width,
+		desk_cover(),
+		ui.col({
+			grow = 1,
+			min_width = 0,
+			gap = 6,
+			ui.col({
+				gap = 1,
+				ui.text({ p.title or p.identity or p.id, weight = "bold", max_lines = 1 }),
+				ui.text({ p.artist or p.identity or "", style = "muted", max_lines = 1 }),
+			}),
+			slider(),
+			controls(),
+		}),
+	})
+	if not glass then
+		return body
+	end
+	return ui.box({ variant = "glass", radius = 20, padding = 14, body })
+end
+
+-- Seen again: the position may have drifted from what the bar shows.
+function P.on_visible(on)
+	if on and watcher then
+		watcher:sync()
+	end
 end
 
 return P

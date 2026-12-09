@@ -43,6 +43,21 @@ pub enum Align {
 }
 
 impl Anchor {
+    /// As in the config (`frame.anchor`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Anchor::TopLeft => "top-left",
+            Anchor::Top => "top",
+            Anchor::TopRight => "top-right",
+            Anchor::Left => "left",
+            Anchor::Center => "center",
+            Anchor::Right => "right",
+            Anchor::BottomLeft => "bottom-left",
+            Anchor::Bottom => "bottom",
+            Anchor::BottomRight => "bottom-right",
+        }
+    }
+
     /// (horizontally, vertically)
     pub fn aligns(self) -> (Align, Align) {
         use Align::*;

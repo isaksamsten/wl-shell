@@ -54,8 +54,10 @@ use crate::config::Config;
 /// most.
 pub const TREE_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Host functions only the dock has.
-const WITHOUT: &[&str] = &["span", "banner", "area"];
+/// Host functions only the dock has: tiles, banners, areas, and what the
+/// wallpaper has no use for (the clipboard, raising windows, lighting
+/// the dock), so a shared plugin can tell (`if shell.banner then`).
+const WITHOUT: &[&str] = &["span", "banner", "area", "clipboard", "raise", "attention"];
 
 /// The instance of the placement `name`.
 pub fn instance(name: &str) -> String {
@@ -472,6 +474,85 @@ impl Widgets {
     }
 }
 
+/// The clock in `plugins/` on the desktop.
+#[cfg(test)]
+mod clock {
+    use super::tests::{frame, start, until};
+    use super::*;
+    use wl_shell_lua::Source;
+    use wl_shell_lua::ui::{Align, Kind};
+
+    const CLOCK: &str = include_str!("../../../plugins/clock/init.lua");
+
+    fn clock(name: &str, options: serde_json::Value) -> InstanceSpec {
+        InstanceSpec {
+            id: instance(name),
+            plugin: "clock".into(),
+            source: Source::Code {
+                name: "clock".into(),
+                code: Arc::from(CLOCK),
+            },
+            role: Role::Widget,
+            app: None,
+            options,
+            budget: 1_000_000,
+            shared: false,
+        }
+    }
+
+    fn texts(tree: &Node) -> Vec<String> {
+        (tree.walk().into_iter())
+            .filter_map(|n| match &n.kind {
+                Kind::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Digits in a zone with a title, lined up with the side it is on;
+    /// a face with a seconds hand that ticks without Lua. Neither takes
+    /// the pointer, and nothing the wallpaper lacks is called.
+    #[test]
+    fn digits_and_a_face() {
+        let (mut w, recv) = start();
+        let year = std::process::Command::new("date")
+            .args(["-u", "+%Y"])
+            .output()
+            .unwrap();
+        let year = String::from_utf8(year.stdout).unwrap().trim().to_string();
+        w.configure(vec![
+            clock(
+                "utc",
+                serde_json::json!({ "zone": "UTC", "title": "UTC", "format": "%Y", "date": false }),
+            ),
+            clock("face", serde_json::json!({ "face": true, "seconds": true })),
+        ]);
+        let (utc, face) = (instance("utc"), instance("face"));
+        let mut left = frame("dark", 1);
+        left.anchor = "bottom-left".into();
+        w.want(&utc, vec![("DP-1".into(), left)]);
+        w.want(&face, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| {
+            w.tree(&utc, "DP-1").is_some() && w.tree(&face, "DP-1").is_some()
+        });
+        let tree = w.tree(&utc, "DP-1").unwrap();
+        assert_eq!(texts(&tree), ["UTC", year.as_str()]);
+        assert_eq!(tree.layout.align, Some(Align::Start), "lined up left");
+        assert_eq!(w.hooks(&utc), Some(Hooks::default()));
+        let tree = w.tree(&face, "DP-1").unwrap();
+        let canvases: Vec<_> = (tree.walk().into_iter())
+            .filter_map(|n| match &n.kind {
+                Kind::Canvas { anim, .. } => Some(anim.as_ref().map(|a| a.frames.len())),
+                _ => None,
+            })
+            .collect();
+        // The hours and minutes, still; the seconds, a frame a second.
+        assert_eq!(canvases, [None, Some(60)]);
+        // The date under it.
+        assert_eq!(texts(&tree).len(), 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,7 +562,7 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
-    fn start() -> (Widgets, Receiver<Event>) {
+    pub(super) fn start() -> (Widgets, Receiver<Event>) {
         let (send, recv) = channel();
         let send = Mutex::new(send);
         let mut w = Widgets::default();
@@ -508,19 +589,24 @@ mod tests {
         }
     }
 
-    fn frame(scheme: &str, scale: i32) -> Frame {
+    pub(super) fn frame(scheme: &str, scale: i32) -> Frame {
         Frame {
             w: 300.0,
             h: 100.0,
             scale,
             output: None,
+            anchor: "top-right".into(),
             scheme: scheme.into(),
             backdrop: None,
         }
     }
 
     /// Feed events to `w` until `done` holds.
-    fn until(w: &mut Widgets, recv: &Receiver<Event>, mut done: impl FnMut(&Widgets) -> bool) {
+    pub(super) fn until(
+        w: &mut Widgets,
+        recv: &Receiver<Event>,
+        mut done: impl FnMut(&Widgets) -> bool,
+    ) {
         let end = Instant::now() + WAIT;
         while !done(w) {
             let left = end.saturating_duration_since(Instant::now());

@@ -82,6 +82,9 @@ pub struct Frame {
     /// The output's connector name (`DP-1`), else the host's name for
     /// it; None for a plugin with one tree for every output.
     pub output: Option<String>,
+    /// Where the widget is on the output (`"top-right"`, `"center"`,
+    /// …), so a tree can align to it.
+    pub anchor: String,
     /// `"dark"` or `"light"`: the wallpaper under the widget, not the
     /// desktop's scheme.
     pub scheme: String,

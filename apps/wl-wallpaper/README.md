@@ -251,11 +251,47 @@ small output shrinks it. Outputs without a wallpaper
 
 `frame` has the widget's box (`w`, `h`, logical pixels; the bound of an
 `"auto"` size), the output's `scale`, `output` (with `per_output = true`,
-the plugin draws a tree per output), `scheme` and `backdrop`. The host
-functions are under `shell`;
-`shell.host` is `"wallpaper"`, and `span`, `banner` and `area` are the
-dock's alone. A plugin is reloaded when its file is saved; one that fails
-shows nothing, and never makes the wallpaper flash.
+the plugin draws a tree per output), its `anchor` (as in the config, so a
+tree can line up with its side of the screen), `scheme` and `backdrop`.
+The host functions are under `shell`; `shell.host` is `"wallpaper"`, and
+`span`, `banner`, `area`, `clipboard`, `raise` and `attention` are the
+dock's alone (a shared plugin checks, as in `if shell.banner then`). A
+plugin is reloaded when its file is saved; one that fails shows nothing,
+and never makes the wallpaper flash.
+
+**The plugins that come with it.** `clock`, `player` and `calendar` (in
+the checkout's `plugins/`, installed to `/usr/share/wl-shell/plugins/`)
+draw on the desktop as well as on the dock:
+
+```toml
+[desktop.clock]                # The time and the date, in large type
+anchor = "top-right"
+# format = "%H:%M"  date = "%A %e %B"  size = 72  glass = false
+
+[desktop.tokyo]                # A face, in another zone
+plugin = "clock"
+anchor = "top-right"
+zone = "Asia/Tokyo"
+title = "Tokyo"
+face = true                    # size = 160; seconds = true adds a seconds hand (60 painted frames)
+
+[desktop.player]               # What plays, on glass; nothing while nothing does
+anchor = "bottom-left"
+# player = "spotify"  size = 96  glass = true
+
+[desktop.agenda]               # Today, and the events to come (from Evolution Data Server)
+plugin = "calendar"
+anchor = "top-left"
+month = true                   # The month above them
+# agenda_days = 7  max_events = 8  calendars = ["Work"]  glass = true
+```
+
+The clock redraws once a minute (once a second with seconds in its
+`format`), the player only when the track or its state changes (its seek
+bar moves by itself), the agenda when an event starts or ends; none of
+them while covered. A click on the player's cover raises the player, and
+one on an event with a link opens it. Reminders stay the dock's. Each
+plugin's file starts with all of its options.
 
 **Contrast.** Each widget's colors follow the wallpaper under it, not the
 desktop's scheme: over a dark area, its theme is `[appearance.dark]`'s,

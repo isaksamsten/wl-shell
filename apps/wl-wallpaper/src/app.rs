@@ -1110,6 +1110,7 @@ impl WlWallpaper {
                         h: d.laid.bound.1,
                         scale: out.scale,
                         output: None,
+                        anchor: d.anchor.name().into(),
                         scheme: scheme_name(scheme).into(),
                         // Rounded, so a box that moves a little isn't
                         // drawn again.

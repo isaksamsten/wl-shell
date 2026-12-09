@@ -484,6 +484,7 @@ impl State {
             t.set("h", frame.h)?;
             t.set("scale", frame.scale)?;
             t.set("output", frame.output.as_deref())?;
+            t.set("anchor", frame.anchor.as_str())?;
             t.set("scheme", frame.scheme.as_str())?;
             if let Some(b) = &frame.backdrop {
                 let backdrop = self.lua.create_table()?;

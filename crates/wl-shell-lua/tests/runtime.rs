@@ -158,8 +158,8 @@ fn desktop_frames() {
         "d",
         "return { desktop = function(f) \
            local b = f.backdrop \
-           return shell.ui.text { string.format('%gx%g@%d %s %s %s %.2f %s %s', \
-             f.w, f.h, f.scale, tostring(f.output), f.scheme, b.color, b.luminance, \
+           return shell.ui.text { string.format('%gx%g@%d %s %s %s %s %.2f %s %s', \
+             f.w, f.h, f.scale, tostring(f.output), f.anchor, f.scheme, b.color, b.luminance, \
              tostring(shell.span), tostring(shell.banner)) } \
          end }",
     )]);
@@ -170,6 +170,7 @@ fn desktop_frames() {
         h: 120.0,
         scale: 2,
         output: Some("DP-1".into()),
+        anchor: "bottom-left".into(),
         scheme: "light".into(),
         backdrop: Some(wl_shell_lua::Backdrop {
             luminance: 0.75,
@@ -186,7 +187,7 @@ fn desktop_frames() {
     };
     let text = format!("{tree:?}");
     assert!(
-        text.contains("360x120@2 DP-1 light #102030 0.75 nil nil"),
+        text.contains("360x120@2 DP-1 bottom-left light #102030 0.75 nil nil"),
         "{text}"
     );
 }
@@ -225,6 +226,7 @@ fn desktop_interaction() {
             h: 100.0,
             scale: 1,
             output: Some(output.into()),
+            anchor: "top-right".into(),
             scheme: "dark".into(),
             backdrop: None,
         };
