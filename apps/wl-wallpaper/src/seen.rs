@@ -131,4 +131,3 @@ mod tests {
         assert!(!s.hidden());
     }
 }
-

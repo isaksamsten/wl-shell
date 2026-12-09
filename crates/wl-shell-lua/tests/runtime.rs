@@ -487,6 +487,49 @@ fn bundled_modules_and_the_clock() {
     assert_eq!(label(&rt, &recv, "a"), Ok(Some("hi".into())));
 }
 
+/// `require` looks in the plugin's folder, then the host's folders, then
+/// the bundled modules.
+#[test]
+fn modules_from_the_shared_folders() {
+    let root = std::env::temp_dir().join(format!("wl-shell-lua-dirs-{}", std::process::id()));
+    let (own, shared) = (root.join("own"), root.join("shared"));
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(own.join("a.lua"), "return 'own'").unwrap();
+    std::fs::write(shared.join("a.lua"), "return 'shared'").unwrap();
+    std::fs::write(shared.join("b.lua"), "return 'shared'").unwrap();
+    let (send, recv) = channel();
+    let send = Mutex::new(send);
+    let settings = Settings {
+        threads: 1,
+        modules: &[("b", "return 'bundled'"), ("c", "return 'bundled'")],
+        dirs: vec![shared.clone()],
+        ..Settings::default()
+    };
+    let rt = Runtime::new(settings, move |e| {
+        let _ = send.lock().unwrap().send(e);
+    })
+    .unwrap();
+    let path = own.join("p.lua");
+    std::fs::write(
+        &path,
+        "local got = require('a') .. ',' .. require('b') .. ',' .. require('c')
+         assert(not pcall(require, 'd'))
+         return { label = function() return got end }",
+    )
+    .unwrap();
+    rt.configure(vec![InstanceSpec {
+        source: Source::File(path),
+        ..code("p", "")
+    }]);
+    loaded(&recv, "p");
+    assert_eq!(
+        label(&rt, &recv, "p"),
+        Ok(Some("own,shared,bundled".into()))
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn a_label_with_options() {
     let (rt, recv) = runtime();

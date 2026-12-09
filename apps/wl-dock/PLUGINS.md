@@ -96,12 +96,22 @@ wl-dock looks up a plugin called `name` in this order:
 1. `[plugin.<name>] path`, with `~/` expanded and relative paths taken from
    the config's folder
 2. `plugins/<name>.lua` next to the config file, usually
-   `~/.config/wl-dock/plugins/`
-3. the bundled plugin of that name
+   `~/.config/wl-dock/plugins/`: for plugins only the dock should load
+3. `$XDG_CONFIG_HOME/wl-shell/plugins/<name>.lua`, usually
+   `~/.config/wl-shell/plugins/`: the folder every wl-shell program that
+   runs plugins looks in (wl-dock, and wl-wallpaper's desktop widgets)
+4. the bundled plugin of that name
 
-A file in `plugins/` with the same name as a bundled plugin replaces it,
-even if you create the file while the dock is running. Plugin names use
-letters, digits, `-` and `_`.
+A file found earlier replaces one found later, even if you create (or
+remove) it while the dock is running: a file in `wl-dock/plugins/` replaces
+a shared one of the same name, which replaces a bundled one. Plugin names
+use letters, digits, `-` and `_`.
+
+A shared plugin can serve both programs from one file: the dock asks for
+`icon`, `label` and `popup`, wl-wallpaper for `desktop`. A plugin missing
+the hooks one program asks for isn't an error there; it just shows nothing.
+Use `shell` rather than `dock` for the host functions in such a plugin;
+`shell.host` says which program runs it (`'dock'` or `'wallpaper'`).
 
 A placement gets the options of its plugin table, with its own options
 applied key by key on top. A plugin table also adds the plugin's
@@ -1373,9 +1383,10 @@ reloads or stops, or when you call `:cancel()`.
 
 `require('name')` loads `name.lua` from the plugin's folder, where dots in
 the name are subfolders (`require('lib.util')` loads `lib/util.lua`). If
-there is no such file, it loads the bundled module of that name:
-[`mpris`](#the-mpris-module) or `anim` (spinners, rings, pulses and bars
-for animated canvases). The modules are the same in every wl-shell
+there is no such file, it looks in the shared folder
+(`~/.config/wl-shell/plugins/`), and then loads the bundled module of that
+name: [`mpris`](#the-mpris-module) or `anim` (spinners, rings, pulses and
+bars for animated canvases). The modules are the same in every wl-shell
 program that runs plugins; the bundled plugins are each program's own.
 
 #### Time zones

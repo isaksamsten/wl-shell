@@ -232,9 +232,13 @@ format = "%H:%M"               # every other key is an option for the plugin
 | `dim`     | `0`           | 0–1: darken the wallpaper behind it (lighten, where it is light), feathered |
 
 Plugins are looked up as in wl-dock: `[plugin.<name>] path`, then
-`plugins/<name>.lua` next to the config. A `[plugin.<name>]` table's
-other keys are options for every placement of the plugin, under the
-placement's own. Widgets at one anchor stack away from its edge in the
+`plugins/<name>.lua` next to the config (`~/.config/wl-wallpaper/plugins/`,
+for this program only), then `~/.config/wl-shell/plugins/<name>.lua`, the
+folder wl-dock looks in too. One file there can give the dock an icon and
+a popup and the desktop a widget; a plugin without a `desktop` hook just
+shows nothing here. A `[plugin.<name>]` table's other keys are options for
+every placement of the plugin, under the placement's own. Widgets at one
+anchor stack away from its edge in the
 order of the file. A widget is kept on its output: a large margin on a
 small output shrinks it. Outputs without a wallpaper
 (`[outputs.<p>] enabled = false`) have no widgets.

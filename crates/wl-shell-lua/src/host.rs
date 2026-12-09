@@ -25,8 +25,9 @@
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
 //!
 //! `argv` is a list of strings, or one string run with `sh -c`.
-//! `require(name)` loads `name.lua` from the plugin's folder, else the
-//! host's bundled module of that name.
+//! `require(name)` loads `name.lua` from the plugin's folder, else from
+//! the host's other module folders (`Settings::dirs`), else the host's
+//! bundled module of that name.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -63,6 +64,7 @@ pub(crate) fn namespace(lua: &Lua) -> mlua::Result<Table> {
 /// `settings.namespace`.
 pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::Result<()> {
     let modules = settings.modules;
+    let dirs = settings.dirs.clone();
     let g = lua.globals();
     for name in ["dofile", "loadfile"] {
         g.set(name, Value::Nil)?;
@@ -116,7 +118,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     ))?;
     g.set(
         "require",
-        lua.create_function(move |lua, name: String| require(lua, name, modules))?,
+        lua.create_function(move |lua, name: String| require(lua, name, modules, &dirs))?,
     )?;
 
     let ns = lua.create_table()?;
@@ -251,8 +253,14 @@ pub(crate) fn to_lua(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
 }
 
 /// `require(name)`: `name.lua` (dots are folders) in the plugin's
-/// folder, else the bundled module `name` in `modules`.
-fn require(lua: &Lua, name: String, modules: &[(&str, &str)]) -> mlua::Result<Value> {
+/// folder, else in each of `dirs`, else the bundled module `name` in
+/// `modules`.
+fn require(
+    lua: &Lua,
+    name: String,
+    modules: &[(&str, &str)],
+    dirs: &[PathBuf],
+) -> mlua::Result<Value> {
     let loaded: Table = lua.named_registry_value(LOADED)?;
     match loaded.get::<Value>(name.as_str())? {
         Value::Nil => {}
@@ -268,15 +276,15 @@ fn require(lua: &Lua, name: String, modules: &[(&str, &str)]) -> mlua::Result<Va
         )));
     }
     let host = host(lua)?;
-    let own = (host.dir.as_ref()).map(|dir| dir.join(format!("{}.lua", name.replace('.', "/"))));
+    let file = format!("{}.lua", name.replace('.', "/"));
+    let found = (host.dir.iter().chain(dirs))
+        .map(|dir| dir.join(&file))
+        .find(|path| path.exists());
     let bundled = modules
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, code)| *code);
-    let (code, chunk) = match (own, bundled) {
-        (Some(path), Some(code)) if !path.exists() => {
-            (code.to_string(), format!("@{name}.lua (bundled)"))
-        }
+    let (code, chunk) = match (found, bundled) {
         (Some(path), _) => {
             let code = std::fs::read_to_string(&path)
                 .map_err(|e| mlua::Error::runtime(format!("require: {}: {e}", path.display())))?;
@@ -284,8 +292,15 @@ fn require(lua: &Lua, name: String, modules: &[(&str, &str)]) -> mlua::Result<Va
         }
         (None, Some(code)) => (code.to_string(), format!("@{name}.lua (bundled)")),
         (None, None) => {
+            let looked: Vec<String> = (host.dir.iter().chain(dirs))
+                .map(|dir| dir.join(&file).display().to_string())
+                .collect();
+            let why = match looked.is_empty() {
+                true => "this plugin has no folder".to_string(),
+                false => format!("not in {}", looked.join(", ")),
+            };
             return Err(mlua::Error::runtime(format!(
-                "require: no module {name:?} (this plugin has no folder)"
+                "require: no module {name:?} ({why})"
             )));
         }
     };

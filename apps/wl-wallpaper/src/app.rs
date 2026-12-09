@@ -350,7 +350,8 @@ impl WlWallpaper {
         }
         let plugins = std::mem::take(&mut self.widgets.touched);
         if !plugins.is_empty() {
-            // A file appearing may replace a bundled plugin.
+            // A file appearing (or going) may replace a bundled plugin,
+            // or one in a folder further along the search path.
             self.configure_widgets(core);
             for path in &plugins {
                 self.widgets.reload(path);
@@ -816,10 +817,9 @@ impl WlWallpaper {
             return;
         }
         let config_path = Config::path(self.explicit.as_deref());
-        let dir = wl_shell_plugins::plugin_dir(config_path.as_deref());
-        self.widgets
-            .configure(widgets::specs(&self.config, dir.as_deref()));
-        let paths = widgets::watched(&self.config, dir.as_deref());
+        let dirs = wl_shell_plugins::Dirs::new(config_path.as_deref());
+        self.widgets.configure(widgets::specs(&self.config, &dirs));
+        let paths = widgets::watched(&self.config, &dirs);
         if paths == self.widgets.watching {
             return;
         }
@@ -1623,8 +1623,7 @@ impl Program for WlWallpaper {
                 return;
             }
             for d in &mut out.desks {
-                let Some(view) = (d.view.as_mut()).filter(|v| v.frame_surface() == Some(wl))
-                else {
+                let Some(view) = (d.view.as_mut()).filter(|v| v.frame_surface() == Some(wl)) else {
                     continue;
                 };
                 view.frame_done();

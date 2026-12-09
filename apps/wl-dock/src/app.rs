@@ -1076,9 +1076,9 @@ impl WlDock {
     /// pinned), and watch their files.
     fn configure_widgets(&mut self, core: &Core<Self>) {
         (self.widgets).set_banner_max(self.config.banners.max as usize);
-        let dir = widgets::plugin_dir(self.reloader.path().as_deref());
+        let dirs = wl_shell_plugins::Dirs::new(self.reloader.path().as_deref());
         self.widget_pins = pins::widgets(&self.pins);
-        let specs = widgets::specs(&self.config, dir.as_deref(), &self.widget_pins);
+        let specs = widgets::specs(&self.config, &dirs, &self.widget_pins);
         if self.widgets.configure(specs) {
             self.show_widget_names();
             self.show_widget_icons();
@@ -1094,7 +1094,7 @@ impl WlDock {
             self.share_app_names(app);
         }
         let paths = match self.config.widgets.enabled {
-            true => widgets::watched(&self.config, dir.as_deref()),
+            true => widgets::watched(&self.config, &dirs),
             false => Vec::new(),
         };
         if paths == self.widgets.watching {

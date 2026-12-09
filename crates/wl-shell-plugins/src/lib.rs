@@ -3,14 +3,18 @@
 //!
 //! A plugin `name` is looked up as `[plugin.<name>] path` if the config
 //! sets one (`~/` expands; relative to the config's folder), else as
-//! `plugins/<name>.lua` next to the config file (`plugin_dir`), else
-//! among the host's bundled plugins. A placement's options are its
-//! plugin table's, with its own over them (`Plugins::options`).
+//! `<name>.lua` in the first folder of the search path that has it
+//! (`Dirs`): `plugins/` next to the host's config file, for that host
+//! alone, then the folder every host shares (`shared_dir`:
+//! `~/.config/wl-shell/plugins`), else among the host's bundled
+//! plugins. A placement's options are its plugin table's, with its own
+//! over them (`Plugins::options`).
 //!
 //! Each host bundles only its own plugins (wl-dock's in
 //! `apps/wl-dock/plugins/`), but the modules plugins `require` are
-//! shared: every host gives the runtime `MODULES`. They reach the host
-//! through `shell`, never a host's own name.
+//! shared: every host gives the runtime `MODULES`, and `shared_dir` as a
+//! folder to `require` from. They reach the host through `shell`, never
+//! a host's own name.
 //!
 //! The `[widgets]` table differs per host; what its hosts share of it is
 //! the instruction budget's bounds (`budget`).
@@ -54,9 +58,12 @@ pub fn budget<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     wl_shell_config::de::bounded(d, 10_000, 1_000_000_000)
 }
 
-/// Where plugins live: `plugins` next to the config file.
-pub fn plugin_dir(config_path: Option<&Path>) -> Option<PathBuf> {
-    Some(config_path?.parent()?.join("plugins"))
+/// The folder of plugins every host looks in, after its own:
+/// `$XDG_CONFIG_HOME/wl-shell/plugins` (default
+/// `~/.config/wl-shell/plugins`).
+pub fn shared_dir() -> Option<PathBuf> {
+    let config = wl_shell_config::file::default_path("wl-shell")?;
+    Some(config.parent()?.join("plugins"))
 }
 
 /// `t` as JSON, for `setup(opts)`.
@@ -64,46 +71,78 @@ pub fn json(t: &toml::Table) -> serde_json::Value {
     serde_json::to_value(t).unwrap_or_else(|_| serde_json::Value::Object(Default::default()))
 }
 
+/// Where a host looks for plugin files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dirs {
+    /// The config file's folder: `[plugin.<name>] path` is relative to
+    /// it.
+    pub config: Option<PathBuf>,
+    /// The folders `<name>.lua` is looked for in, in order.
+    pub search: Vec<PathBuf>,
+}
+
+impl Dirs {
+    /// A host's: `plugins` next to its config file, then the shared
+    /// folder (`shared_dir`).
+    pub fn new(config_path: Option<&Path>) -> Self {
+        Self::with(config_path, shared_dir())
+    }
+
+    /// `plugins` next to the config file at `config_path`, then
+    /// `shared` (if it is another folder).
+    pub fn with(config_path: Option<&Path>, shared: Option<PathBuf>) -> Self {
+        let config = config_path.and_then(Path::parent).map(Path::to_path_buf);
+        let mut search: Vec<PathBuf> = config.iter().map(|c| c.join("plugins")).collect();
+        search.extend(shared.filter(|s| !search.contains(s)));
+        Dirs { config, search }
+    }
+}
+
 /// Where a host's plugins come from.
 #[derive(Clone, Copy, Debug)]
 pub struct Plugins<'a> {
     /// The config's `[plugin.<name>]` tables.
     pub tables: &'a BTreeMap<String, PluginConfig>,
-    /// Its `plugins` folder (`plugin_dir`).
-    pub dir: Option<&'a Path>,
+    /// Its folders (`Dirs`).
+    pub dirs: &'a Dirs,
     /// The host's bundled plugins: (name, code).
     pub bundled: &'a [(&'a str, &'a str)],
 }
 
 impl Plugins<'_> {
-    /// The file plugin `name` is looked for in first: `[plugin.<name>]
-    /// path` (`~/` expands; relative to the config's folder), else
-    /// `<dir>/<name>.lua`.
-    pub fn user_path(&self, name: &str) -> Option<PathBuf> {
-        let explicit = self.tables.get(name).and_then(|p| p.path.as_deref());
-        match explicit {
-            Some(path) => {
-                let base = self.dir.and_then(Path::parent);
-                let home = std::env::var_os("HOME");
-                Some(wl_shell_config::file::resolve(
-                    Path::new(path.trim()),
-                    base,
-                    home.as_deref(),
-                ))
-            }
-            None => Some(self.dir?.join(format!("{name}.lua"))),
+    /// `[plugin.<name>] path`, if set (`~/` expands; relative to the
+    /// config's folder).
+    fn explicit(&self, name: &str) -> Option<PathBuf> {
+        let path = self.tables.get(name)?.path.as_deref()?;
+        let home = std::env::var_os("HOME");
+        Some(wl_shell_config::file::resolve(
+            Path::new(path.trim()),
+            self.dirs.config.as_deref(),
+            home.as_deref(),
+        ))
+    }
+
+    /// The files plugin `name` is looked for in, in order: `[plugin.<name>]
+    /// path` alone, else `<name>.lua` in each folder of the search path.
+    pub fn user_paths(&self, name: &str) -> Vec<PathBuf> {
+        match self.explicit(name) {
+            Some(path) => vec![path],
+            None => (self.dirs.search.iter())
+                .map(|dir| dir.join(format!("{name}.lua")))
+                .collect(),
         }
     }
 
-    /// Where plugin `name`'s code comes from: its file if there is one
-    /// (or `path` names it), else the bundled plugin, else the file it
-    /// would be (which fails to load until it exists).
+    /// Where plugin `name`'s code comes from: `path` if set, else the
+    /// first of its files that exists, else the bundled plugin, else the
+    /// file it would be in the first folder (which fails to load until
+    /// it exists).
     pub fn source(&self, name: &str) -> Option<Source> {
-        let user = self.user_path(name);
-        let explicit = (self.tables.get(name)).is_some_and(|p| p.path.is_some());
-        if let Some(path) = &user
-            && (explicit || path.exists())
-        {
+        if let Some(path) = self.explicit(name) {
+            return Some(Source::File(path));
+        }
+        let paths = self.user_paths(name);
+        if let Some(path) = paths.iter().find(|p| p.exists()) {
             return Some(Source::File(path.clone()));
         }
         match self.bundled.iter().find(|(n, _)| *n == name) {
@@ -111,17 +150,18 @@ impl Plugins<'_> {
                 name: n.to_string(),
                 code: Arc::from(*code),
             }),
-            None => user.map(Source::File),
+            None => paths.into_iter().next().map(Source::File),
         }
     }
 
-    /// The files to watch for the plugins `names`: each one's own file,
-    /// whether or not it exists yet (one appearing replaces the bundled
-    /// plugin). Bad names are left out.
+    /// The files to watch for the plugins `names`: each one's files in
+    /// every folder, whether or not they exist yet (one appearing
+    /// replaces a bundled plugin, or one further along the path). Bad
+    /// names are left out.
     pub fn watched<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = (names.into_iter())
             .filter(|n| name_ok(n))
-            .filter_map(|name| self.user_path(name))
+            .flat_map(|name| self.user_paths(name))
             .collect();
         paths.sort();
         paths.dedup();
@@ -156,38 +196,77 @@ mod tests {
 
     #[test]
     fn lookup() {
-        let dir = std::env::temp_dir().join(format!("wl-shell-plugins-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("wl-shell-plugins-{}", std::process::id()));
+        let (host, shared) = (root.join("host"), root.join("shared"));
+        let dir = host.join("plugins");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
         let t = tables(
             r#"
             [plugin.mine]
             path = "elsewhere/mine.lua"
             "#,
         );
+        let dirs = Dirs::with(Some(&host.join("config.toml")), Some(shared.clone()));
+        assert_eq!(dirs.search, [dir.clone(), shared.clone()]);
         let p = Plugins {
             tables: &t,
-            dir: Some(&dir),
+            dirs: &dirs,
             bundled: BUNDLED,
         };
-        // A user file replaces the bundled one.
+        // A shared file replaces the bundled one, and the host's own
+        // replaces that.
         assert!(matches!(p.source("clock"), Some(Source::Code { .. })));
+        std::fs::write(shared.join("clock.lua"), "return {}").unwrap();
+        assert_eq!(
+            p.source("clock"),
+            Some(Source::File(shared.join("clock.lua")))
+        );
         std::fs::write(dir.join("clock.lua"), "return {}").unwrap();
         assert_eq!(p.source("clock"), Some(Source::File(dir.join("clock.lua"))));
         // `path` is relative to the config's folder, even if missing.
-        let base = dir.parent().unwrap();
         assert_eq!(
             p.source("mine"),
-            Some(Source::File(base.join("elsewhere/mine.lua")))
+            Some(Source::File(host.join("elsewhere/mine.lua")))
         );
-        // Unknown: the file it would be.
+        // Unknown: the file it would be in the host's folder.
         assert_eq!(p.source("other"), Some(Source::File(dir.join("other.lua"))));
-        let nowhere = Plugins { dir: None, ..p };
+        let nowhere = Dirs::default();
+        let nowhere = Plugins {
+            dirs: &nowhere,
+            ..p
+        };
         assert_eq!(nowhere.source("other"), None);
         assert_eq!(
             p.watched(["mine", "clock", "../bad", "clock"]),
-            [base.join("elsewhere/mine.lua"), dir.join("clock.lua")]
+            [
+                host.join("elsewhere/mine.lua"),
+                dir.join("clock.lua"),
+                shared.join("clock.lua"),
+            ]
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dirs() {
+        let shared = PathBuf::from("/c/wl-shell/plugins");
+        let d = Dirs::with(
+            Some(Path::new("/c/wl-dock/config.toml")),
+            Some(shared.clone()),
+        );
+        assert_eq!(d.config, Some(PathBuf::from("/c/wl-dock")));
+        assert_eq!(
+            d.search,
+            [PathBuf::from("/c/wl-dock/plugins"), shared.clone()]
+        );
+        // No config file: the shared folder only, and once.
+        assert_eq!(
+            Dirs::with(None, Some(shared.clone())).search,
+            std::slice::from_ref(&shared)
+        );
+        let same = Dirs::with(Some(Path::new("/c/wl-shell/config.toml")), Some(shared));
+        assert_eq!(same.search.len(), 1);
     }
 
     #[test]
@@ -200,9 +279,10 @@ mod tests {
             zone = "UTC"
             "#,
         );
+        let dirs = Dirs::default();
         let p = Plugins {
             tables: &t,
-            dir: None,
+            dirs: &dirs,
             bundled: &[],
         };
         let own: toml::Table = toml::from_str("format = '%M'").unwrap();
@@ -235,9 +315,5 @@ mod tests {
     fn names() {
         assert!(name_ok("clock") && name_ok("my-clock_2"));
         assert!(!name_ok("") && !name_ok("../x") && !name_ok("a.b") && !name_ok("a b"));
-        assert_eq!(
-            plugin_dir(Some(Path::new("/c/wl-dock/config.toml"))),
-            Some(PathBuf::from("/c/wl-dock/plugins"))
-        );
     }
 }

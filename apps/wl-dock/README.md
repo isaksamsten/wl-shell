@@ -414,9 +414,11 @@ popup-delay = 300
 budget = 1000000               # Lua instructions per hook call
 ```
 
-Your own plugins go in `~/.config/wl-dock/plugins/<name>.lua` and reload when
-you save them. See [PLUGINS.md](PLUGINS.md) for the widget settings, the
-bundled plugins' options, and a guide and reference for writing plugins.
+Your own plugins go in `~/.config/wl-dock/plugins/<name>.lua`, or in
+`~/.config/wl-shell/plugins/<name>.lua` to share them with wl-wallpaper's
+desktop widgets, and reload when you save them. See [PLUGINS.md](PLUGINS.md)
+for the widget settings, the bundled plugins' options, and a guide and
+reference for writing plugins.
 
 ### Notifications
 

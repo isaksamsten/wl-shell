@@ -3,7 +3,8 @@
 //! Each `[desktop.<name>]` placement runs a state of its own
 //! (`desktop:<name>`). Plugins are looked up and their options merged as
 //! in every host (wl-shell-plugins): `[plugin.<name>] path`, then
-//! `plugins/<name>.lua` next to the config file, then the bundled ones
+//! `plugins/<name>.lua` next to the config file, then the folder every
+//! host shares (`~/.config/wl-shell/plugins`), then the bundled ones
 //! (`BUNDLED`); a placement's options are its plugin table's, with its
 //! own over them. The runtime only exists while there are placements
 //! (the app starts and stops it): without widgets, no threads and no Lua.
@@ -17,9 +18,10 @@
 //! first output's frame and the largest scale, and its tree is laid out
 //! again for each output. Requests have deadlines: a late answer, or one
 //! a newer request superseded, is dropped. A hook that fails keeps the
-//! last tree; a plugin that fails (or has no `desktop` hook) shows
-//! nothing until it loads again, and one that never answered shows
-//! nothing.
+//! last tree; a plugin that fails shows nothing until it loads again,
+//! and one that never answered shows nothing. A plugin without a
+//! `desktop` hook (one meant for the dock, in the shared folder) is
+//! skipped quietly: it shows nothing.
 //!
 //! The app tells a plugin what the pointer did (`interact`: a node's
 //! event, to the handlers of the tree it happened on; `click` and
@@ -42,7 +44,7 @@ use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
     Event, Frame, InstanceSpec, Reply, RequestId, RequestKind, Role, Runtime, Settings, Ticket,
 };
-use wl_shell_plugins::{MODULES, Plugins};
+use wl_shell_plugins::{Dirs, MODULES, Plugins};
 
 use crate::config::Config;
 
@@ -61,21 +63,21 @@ pub fn instance(name: &str) -> String {
     format!("desktop:{name}")
 }
 
-/// Where the config's plugins come from, with plugins in `dir`.
-fn plugins<'a>(config: &'a Config, dir: Option<&'a Path>) -> Plugins<'a> {
+/// Where the config's plugins come from, with plugin files in `dirs`.
+fn plugins<'a>(config: &'a Config, dirs: &'a Dirs) -> Plugins<'a> {
     Plugins {
         tables: &config.plugin,
-        dir,
+        dirs,
         bundled: BUNDLED,
     }
 }
 
-/// The instances the config asks for; plugins in `dir`.
-pub fn specs(config: &Config, dir: Option<&Path>) -> Vec<InstanceSpec> {
+/// The instances the config asks for; plugin files in `dirs`.
+pub fn specs(config: &Config, dirs: &Dirs) -> Vec<InstanceSpec> {
     if !config.widgets.enabled {
         return Vec::new();
     }
-    let plugins = plugins(config, dir);
+    let plugins = plugins(config, dirs);
     let mut specs = Vec::new();
     for (name, p) in &config.desktop.0 {
         let Some(source) = plugins.source(&p.plugin) else {
@@ -98,12 +100,12 @@ pub fn specs(config: &Config, dir: Option<&Path>) -> Vec<InstanceSpec> {
 
 /// The plugin files to watch, whether or not they exist yet (one
 /// appearing replaces the bundled plugin).
-pub fn watched(config: &Config, dir: Option<&Path>) -> Vec<PathBuf> {
+pub fn watched(config: &Config, dirs: &Dirs) -> Vec<PathBuf> {
     if !config.widgets.enabled {
         return Vec::new();
     }
     let names = config.desktop.0.iter().map(|(_, p)| p.plugin.as_str());
-    plugins(config, dir).watched(names)
+    plugins(config, dirs).watched(names)
 }
 
 /// A tree's place: a placement on one output (drawn per output), or on
@@ -137,8 +139,8 @@ pub struct Widgets {
     asks: HashMap<RequestId, Slot>,
     /// What shows.
     trees: HashMap<Slot, Arc<Node>>,
-    /// Placements said to have no `desktop` hook.
-    warned: HashSet<String>,
+    /// Placements whose plugin has no `desktop` hook.
+    hookless: HashSet<String>,
     /// The widgets not seen, by (instance, output key).
     unseen: HashSet<(String, String)>,
     /// The slots whose plugin was told they aren't seen.
@@ -162,6 +164,7 @@ impl Widgets {
             host: "wallpaper",
             without: WITHOUT,
             modules: MODULES,
+            dirs: wl_shell_plugins::shared_dir().into_iter().collect(),
             ..Settings::default()
         };
         self.runtime = Some(Runtime::new(settings, sink)?);
@@ -182,7 +185,7 @@ impl Widgets {
         runtime.configure(specs);
         self.loaded.retain(|i, _| ids.contains(i));
         self.wanted.retain(|i, _| ids.contains(i));
-        self.warned.retain(|i| ids.contains(i));
+        self.hookless.retain(|i| ids.contains(i));
         self.unseen.retain(|(i, _)| ids.contains(i));
         self.told_unseen.retain(|(i, _)| ids.contains(i));
         self.forget(|i| !ids.contains(i));
@@ -410,15 +413,14 @@ impl Widgets {
         match event {
             Event::Loaded { instance, caps } => {
                 let Some(w) = caps.widget.filter(|w| w.desktop) else {
-                    if self.warned.insert(instance.clone()) {
-                        warn!("{instance}: the plugin has no `desktop` hook");
-                    }
+                    // Skipped quietly: a shared plugin may be the dock's.
+                    self.hookless.insert(instance.clone());
                     self.loaded.remove(&instance);
                     let before = self.trees.len();
                     self.forget(|i| i == instance);
                     return self.trees.len() != before;
                 };
-                self.warned.remove(&instance);
+                self.hookless.remove(&instance);
                 let hooks = Hooks {
                     per_output: w.per_output,
                     on_click: w.on_click,
@@ -770,7 +772,10 @@ mod tests {
         // A reload while hidden: the new state hears it.
         w.set_seen(&a, "eDP-1", false);
         w.set_seen(&a, "DP-1", false);
-        w.configure(vec![spec("a", &VISIBLE.replace("log = {}", "log = {'new'}"))]);
+        w.configure(vec![spec(
+            "a",
+            &VISIBLE.replace("log = {}", "log = {'new'}"),
+        )]);
         until(&mut w, &recv, |w| {
             text(w.tree(&a, "DP-1")).contains("new,false@nil")
         });
@@ -807,7 +812,7 @@ mod tests {
         w.configure(vec![spec("i", "return { icon = function() end }")]);
         let id = instance("i");
         w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
-        until(&mut w, &recv, |w| w.warned.contains(&id));
+        until(&mut w, &recv, |w| w.hookless.contains(&id));
         assert!(w.tree(&id, "DP-1").is_none() && !w.waiting(&id, "DP-1"));
     }
 
@@ -818,16 +823,18 @@ mod tests {
              [plugin.calendar]\npath = '/x/cal.lua'\ndays = 3\n",
         )
         .unwrap();
-        let specs = specs(&c, Some(Path::new("/c/plugins")));
+        let dirs = Dirs::with(Some(Path::new("/c/config.toml")), Some("/s/plugins".into()));
+        let specs = specs(&c, &dirs);
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["desktop:clock", "desktop:agenda"]);
         assert_eq!(specs[0].options, serde_json::json!({"format": "%H"}));
         assert_eq!(specs[1].options, serde_json::json!({"days": 3}));
         assert_eq!(specs[1].source, Source::File("/x/cal.lua".into()));
         assert_eq!(
-            watched(&c, Some(Path::new("/c/plugins"))),
+            watched(&c, &dirs),
             [
                 PathBuf::from("/c/plugins/clock.lua"),
+                PathBuf::from("/s/plugins/clock.lua"),
                 PathBuf::from("/x/cal.lua")
             ]
         );

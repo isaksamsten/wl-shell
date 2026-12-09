@@ -147,9 +147,12 @@ pub struct Settings {
     pub without: &'static [&'static str],
     /// Bytes of memory per state.
     pub memory: usize,
-    /// Modules `require` finds after the plugin's own folder: (name,
-    /// code).
+    /// Modules `require` finds after the plugin's own folder and
+    /// `dirs`: (name, code).
     pub modules: &'static [(&'static str, &'static str)],
+    /// Folders `require` looks in after the plugin's own (the folder
+    /// every host shares).
+    pub dirs: Vec<std::path::PathBuf>,
 }
 
 impl Default for Settings {
@@ -162,6 +165,7 @@ impl Default for Settings {
             memory: 64 << 20,
             without: &[],
             modules: &[],
+            dirs: Vec::new(),
         }
     }
 }

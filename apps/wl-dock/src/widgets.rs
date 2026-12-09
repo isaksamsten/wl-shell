@@ -10,8 +10,9 @@
 //! than one of its own, so the plugin runs once. Plugins are looked up
 //! and their options merged as in every host (wl-shell-plugins):
 //! `[plugin.<name>] path`, then `plugins/<name>.lua` next to the config
-//! file, then the bundled plugins (`BUNDLED`); a placement's options are
-//! its plugin table's, with its own over them.
+//! file, then the folder every host shares (`~/.config/wl-shell/plugins`),
+//! then the bundled plugins (`BUNDLED`); a placement's options are its
+//! plugin table's, with its own over them.
 //!
 //! `Widgets` is the dock's side of the runtime: what each instance
 //! provides (the registry), its open requests, and what the widgets show
@@ -33,9 +34,9 @@
 //! An app's widget knows the app by its names (`dock.app`): its ID and
 //! configured name from the start, and the desktop entry it matched (and
 //! that entry's `StartupWMClass` and name) once the worker has looked it
-//! up (`set_app`). Plugins `require` the modules every host bundles
-//! (`wl_shell_plugins::MODULES`) when their own folder has no such file;
-//! the plugins in `BUNDLED` are the dock's alone.
+//! up (`set_app`). Plugins `require` modules from the shared folder, and
+//! those every host bundles (`wl_shell_plugins::MODULES`), when their own
+//! folder has no such file; the plugins in `BUNDLED` are the dock's alone.
 //!
 //! The launcher's Tab levels take the launcher actions of the
 //! `[plugin.<name>]` instances (`launcher_actions`; actions.rs filters
@@ -89,7 +90,7 @@ use wl_shell_lua::{
     PopupOn, Registry, Reply, RequestId, RequestKind, Role, Runtime, Settings, Source, SourceDecl,
     Span, Spans, Ticket, Tile, Topic, View,
 };
-use wl_shell_plugins::{MODULES, Plugins, json};
+use wl_shell_plugins::{Dirs, MODULES, Plugins, json};
 use wl_shell_render::icons::AppEntry;
 
 use crate::actions::{self, PluginAction, PluginRun};
@@ -182,26 +183,25 @@ fn plugin_instance(name: &str) -> String {
     format!("plugin:{name}")
 }
 
-pub use wl_shell_plugins::plugin_dir;
-
-/// Where the config's plugins come from, with plugins in `dir`.
-fn plugins<'a>(config: &'a Config, dir: Option<&'a Path>) -> Plugins<'a> {
+/// Where the config's plugins come from, with plugin files in `dirs`.
+fn plugins<'a>(config: &'a Config, dirs: &'a Dirs) -> Plugins<'a> {
     Plugins {
         tables: &config.plugin,
-        dir,
+        dirs,
         bundled: BUNDLED,
     }
 }
 
 /// Where plugin `name`'s code comes from (`Plugins::source`).
-pub fn source(config: &Config, dir: Option<&Path>, name: &str) -> Option<Source> {
-    plugins(config, dir).source(name)
+pub fn source(config: &Config, dirs: &Dirs, name: &str) -> Option<Source> {
+    plugins(config, dirs).source(name)
 }
 
-/// The files to watch: each plugin's own file, whether or not it exists
-/// yet (one appearing replaces the bundled plugin).
-pub fn watched(config: &Config, dir: Option<&Path>) -> Vec<PathBuf> {
-    plugins(config, dir).watched(names(config))
+/// The files to watch: each plugin's files in every folder, whether or
+/// not they exist yet (one appearing replaces the bundled plugin, or one
+/// further along the path).
+pub fn watched(config: &Config, dirs: &Dirs) -> Vec<PathBuf> {
+    plugins(config, dirs).watched(names(config))
 }
 
 /// The plugins the config names.
@@ -221,7 +221,7 @@ pub fn standalone(config: &Config, name: &str) -> bool {
 
 /// `[plugin.<name>]`'s options for plugin `plugin`, with `own` over them.
 fn merged(config: &Config, plugin: &str, own: &toml::Table) -> serde_json::Value {
-    plugins(config, None).options(plugin, own)
+    plugins(config, &Dirs::default()).options(plugin, own)
 }
 
 /// The names app `app_id` goes by: its ID, its configured name, and
@@ -240,8 +240,8 @@ pub fn app_info(config: &Config, app_id: &str, entry: Option<&AppEntry>) -> AppI
 }
 
 /// The instances the config asks for, with the standalone widgets
-/// `placed` (their names, as pinned); plugins in `dir`.
-pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<InstanceSpec> {
+/// `placed` (their names, as pinned); plugin files in `dirs`.
+pub fn specs(config: &Config, dirs: &Dirs, placed: &[String]) -> Vec<InstanceSpec> {
     if !config.widgets.enabled {
         return Vec::new();
     }
@@ -252,7 +252,7 @@ pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<Inst
             warn!("[plugin.{name}]: bad plugin name (letters, digits, - and _)");
             continue;
         }
-        let Some(source) = source(config, dir, name) else {
+        let Some(source) = source(config, dirs, name) else {
             continue;
         };
         specs.push(InstanceSpec {
@@ -268,7 +268,7 @@ pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<Inst
     }
     for (app_id, app) in &config.app {
         let Some(widget) = &app.widget else { continue };
-        let Some(source) = source(config, dir, &widget.plugin) else {
+        let Some(source) = source(config, dirs, &widget.plugin) else {
             warn!("[app.{app_id}]: no plugin {:?}", widget.plugin);
             continue;
         };
@@ -294,7 +294,7 @@ pub fn specs(config: &Config, dir: Option<&Path>, placed: &[String]) -> Vec<Inst
             continue;
         }
         let plugin = widget.plugin_for(name);
-        let Some(source) = source(config, dir, plugin) else {
+        let Some(source) = source(config, dirs, plugin) else {
             warn!("[widget.{name}]: no plugin {plugin:?}");
             continue;
         };
@@ -465,6 +465,7 @@ impl Widgets {
     pub fn start(&mut self, sink: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<()> {
         let settings = Settings {
             modules: MODULES,
+            dirs: wl_shell_plugins::shared_dir().into_iter().collect(),
             ..Settings::default()
         };
         self.runtime = Some(Runtime::new(settings, sink)?);
@@ -1605,8 +1606,9 @@ mod tests {
             widget = "clock"
             "#,
         );
-        let dir = Path::new("/nonexistent/plugins");
-        let specs = specs(&c, Some(dir), &[]);
+        let dirs = Dirs::with(Some(Path::new("/nonexistent/config.toml")), None);
+        let dir = &dirs.search[0];
+        let specs = specs(&c, &dirs, &[]);
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["plugin:clock", "app:firefox", "app:foot"]);
         // The bundled clock, since there is no file.
@@ -1618,10 +1620,10 @@ mod tests {
         assert_eq!(specs[2].options["format"], "%M");
         assert_eq!(specs[2].options["zone"], "UTC");
         assert_eq!(specs[2].budget, 1_000_000);
-        assert_eq!(watched(&c, Some(dir)), [dir.join("clock.lua")]);
+        assert_eq!(watched(&c, &dirs), [dir.join("clock.lua")]);
         // Off: nothing runs.
         let off = parse("[widgets]\nenabled = false\n[app.foot]\nwidget = \"clock\"");
-        assert!(super::specs(&off, Some(dir), &[]).is_empty());
+        assert!(super::specs(&off, &dirs, &[]).is_empty());
     }
 
     #[test]
@@ -1641,13 +1643,13 @@ mod tests {
             zone = "UTC"
             "#,
         );
-        let dir = Path::new("/nonexistent/plugins");
+        let dirs = Dirs::with(Some(Path::new("/nonexistent/config.toml")), None);
         assert_eq!(c.widget["clock"].name.as_deref(), Some("Clock"));
         assert_eq!(c.widget["clock"].popup_delay, Some(600));
         assert_eq!(c.widget["utc"].plugin_for("utc"), "clock");
         // Only the placed ones, and only those with a table.
         let placed = ["utc".to_string(), "gone".to_string(), "clock".to_string()];
-        let specs = specs(&c, Some(dir), &placed);
+        let specs = specs(&c, &dirs, &placed);
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["plugin:clock", "widget:utc", "widget:clock"]);
         assert_eq!((specs[1].role, specs[1].app.as_ref()), (Role::Widget, None));
@@ -1683,28 +1685,32 @@ mod tests {
             path = "elsewhere/mine.lua"
             "#,
         );
+        let base = dir.parent().unwrap();
+        let dirs = Dirs {
+            config: Some(base.to_path_buf()),
+            search: vec![dir.clone()],
+        };
         // A user file replaces the bundled one.
         assert!(matches!(
-            source(&c, Some(&dir), "clock"),
+            source(&c, &dirs, "clock"),
             Some(Source::Code { .. })
         ));
         std::fs::write(dir.join("clock.lua"), "return {}").unwrap();
         assert_eq!(
-            source(&c, Some(&dir), "clock"),
+            source(&c, &dirs, "clock"),
             Some(Source::File(dir.join("clock.lua")))
         );
         // `path` is relative to the config's folder, even if missing.
-        let base = dir.parent().unwrap();
         assert_eq!(
-            source(&c, Some(&dir), "mine"),
+            source(&c, &dirs, "mine"),
             Some(Source::File(base.join("elsewhere/mine.lua")))
         );
         // Unknown: the file it would be.
         assert_eq!(
-            source(&c, Some(&dir), "other"),
+            source(&c, &dirs, "other"),
             Some(Source::File(dir.join("other.lua")))
         );
-        assert_eq!(source(&c, None, "other"), None);
+        assert_eq!(source(&c, &Dirs::default(), "other"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1714,7 +1720,7 @@ mod tests {
             "[app.firefox]\nwidget = 'player'\n[app.foot]\nname = ' Terminal '\nwidget = 'player'",
         );
         // Before its entry is known: its ID (and configured name).
-        let specs = specs(&c, None, &[]);
+        let specs = specs(&c, &Dirs::default(), &[]);
         assert_eq!(specs[0].app, Some(AppInfo::new("firefox")));
         assert_eq!(
             specs[1].app.as_ref().unwrap().name.as_deref(),
@@ -1848,7 +1854,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        let specs = specs(&c, None, &["notes".to_string()]);
+        let specs = specs(&c, &Dirs::default(), &["notes".to_string()]);
         assert!(specs.iter().any(|s| s.id == "widget:notes" && s.shared));
         w.configure(specs);
         let end = Instant::now() + Duration::from_secs(10);
@@ -2001,7 +2007,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        let specs = specs(&c, None, &["bell".to_string()]);
+        let specs = specs(&c, &Dirs::default(), &["bell".to_string()]);
         w.configure(specs.clone());
         let end = Instant::now() + Duration::from_secs(10);
         let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
@@ -2054,7 +2060,7 @@ mod tests {
         ring(&mut w, serde_json::json!({ "plugin": "late" }));
         until(&mut w, &|w| last(w).items.is_empty());
         let later = format!("{config}[app.kitty]\nwidget = 'late'\n");
-        let more = super::specs(&parse(&later), None, &["bell".to_string()]);
+        let more = super::specs(&parse(&later), &Dirs::default(), &["bell".to_string()]);
         w.configure(more);
         until(&mut w, &|w| last(w).items == ["kitty"]);
         w.configure(specs.clone());
@@ -2117,7 +2123,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
             while !done(w) {
@@ -2195,7 +2201,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let until = |w: &mut Widgets, done: &dyn Fn(&Widgets) -> bool| {
             while !done(w) {
@@ -2265,7 +2271,7 @@ mod tests {
         })
         .unwrap();
         let c = parse("[widget.nowplaying]\nplugin = 'player'\n[app.spotify]\nwidget = 'player'");
-        w.configure(specs(&c, None, &["nowplaying".to_string()]));
+        w.configure(specs(&c, &Dirs::default(), &["nowplaying".to_string()]));
         let end = Instant::now() + Duration::from_secs(5);
         let mut loaded = 0;
         while loaded < 2 {
@@ -2318,7 +2324,7 @@ mod tests {
         let c = parse(&format!(
             "[plugin.kitchen-sink]\npath = '{path}'\n[app.demo]\nwidget = 'kitchen-sink'"
         ));
-        let specs = specs(&c, None, &[]);
+        let specs = specs(&c, &Dirs::default(), &[]);
         w.configure(specs);
         let end = Instant::now() + Duration::from_secs(5);
         while !(w.supports_popup("demo") && w.icons().contains_key("demo")) {
@@ -2451,7 +2457,7 @@ mod tests {
         })
         .unwrap();
         let c = parse("[app.foot]\nwidget = { plugin = 'clock', format = 'at %Y' }");
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let year = std::process::Command::new("date")
             .arg("+%Y")
             .output()
@@ -2485,7 +2491,7 @@ mod tests {
             "[plugin.launcher-actions]\npath = '{path}'\ndry = true\n\
              [widgets]\nbudget = 1000000000"
         ));
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let next = || recv.recv_timeout(end - Instant::now()).expect("no event");
         while w.launcher_actions().is_empty() {
@@ -2612,7 +2618,7 @@ mod tests {
         let c = parse(
             "[plugin.convert]\ncommand = ['cp']\nnotify = false\nformats = ['png', '.JPEG', 'webp']",
         );
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let next = || recv.recv_timeout(end - Instant::now()).expect("no event");
         while w.launcher_actions().is_empty() {
@@ -2719,7 +2725,7 @@ mod tests {
             ssh.display(),
             notes.display()
         ));
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         let next = || recv.recv_timeout(end - Instant::now()).expect("no event");
         while w.launcher_sources().is_empty() {
@@ -2867,7 +2873,7 @@ mod tests {
             let _ = send.lock().unwrap().send(e);
         })
         .unwrap();
-        w.configure(specs(&parse("[plugin.calc]"), None, &[]));
+        w.configure(specs(&parse("[plugin.calc]"), &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(10);
         while w.launcher_sources().is_empty() {
             w.event(recv.recv_timeout(end - Instant::now()).expect("not loaded"));
@@ -3039,7 +3045,7 @@ mod tests {
         // In degrees, and with fewer digits: options.
         w.configure(specs(
             &parse("[plugin.calc]\nangle = 'deg'\nprecision = 4\ngrouping = false"),
-            None,
+            &Dirs::default(),
             &[],
         ));
         loop {
@@ -3078,7 +3084,7 @@ mod tests {
             scale: 1,
         }));
         let c = parse("[widget.clock]\n[app.foot]\nwidget = 'clock'");
-        w.configure(specs(&c, None, &["clock".to_string()]));
+        w.configure(specs(&c, &Dirs::default(), &["clock".to_string()]));
         let key = dock::widget_key("clock");
         let end = Instant::now() + Duration::from_secs(5);
         while !(w.icons().contains_key(&key) && w.labels().contains_key(&key)) {
@@ -3290,7 +3296,11 @@ mod tests {
                 base: base(64.0),
             },
         ]);
-        w.configure(specs(&c, None, &["ws".to_string(), "one".to_string()]));
+        w.configure(specs(
+            &c,
+            &Dirs::default(),
+            &["ws".to_string(), "one".to_string()],
+        ));
         let (ws, one) = (dock::widget_key("ws"), dock::widget_key("one"));
         let text = |w: &Widgets, dock: &str, key: &str| {
             (w.icons_on(dock).get(key)).and_then(|i| match &i.tree.kind {
@@ -3348,7 +3358,7 @@ mod tests {
             scale: 2,
         }));
         let c = parse("[app.foot]\nwidget = { plugin = 'clock', face = true }");
-        w.configure(specs(&c, None, &[]));
+        w.configure(specs(&c, &Dirs::default(), &[]));
         let end = Instant::now() + Duration::from_secs(5);
         while !w.icons().contains_key("foot") {
             let e = recv.recv_timeout(end - Instant::now()).expect("no icon");
