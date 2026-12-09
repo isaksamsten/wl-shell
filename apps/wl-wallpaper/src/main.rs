@@ -12,6 +12,7 @@ mod options;
 mod outputs;
 mod pointer;
 mod resolve;
+mod seen;
 mod state;
 mod surface;
 mod widgets;

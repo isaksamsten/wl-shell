@@ -24,7 +24,12 @@
 //! The app tells a plugin what the pointer did (`interact`: a node's
 //! event, to the handlers of the tree it happened on; `click` and
 //! `scroll`: outside them, to `on_click(button, output)` and
-//! `on_scroll(dir, output)`). Nothing waits for those answers.
+//! `on_scroll(dir, output)`), and whether its widgets are seen
+//! (`set_seen`, from their frame callbacks: seen.rs): a tree drawn per
+//! output hears `on_visible(on, output)` for its output, another
+//! `on_visible(on, nil)`, seen while it is seen on any output. A plugin
+//! that (re)loads takes its widgets to be seen, and hears it if not.
+//! Nothing waits for those answers.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -134,6 +139,10 @@ pub struct Widgets {
     trees: HashMap<Slot, Arc<Node>>,
     /// Placements said to have no `desktop` hook.
     warned: HashSet<String>,
+    /// The widgets not seen, by (instance, output key).
+    unseen: HashSet<(String, String)>,
+    /// The slots whose plugin was told they aren't seen.
+    told_unseen: HashSet<Slot>,
     /// Plugin files changed since they were last reloaded.
     pub touched: Vec<PathBuf>,
     /// The files watched now.
@@ -174,6 +183,8 @@ impl Widgets {
         self.loaded.retain(|i, _| ids.contains(i));
         self.wanted.retain(|i, _| ids.contains(i));
         self.warned.retain(|i| ids.contains(i));
+        self.unseen.retain(|(i, _)| ids.contains(i));
+        self.told_unseen.retain(|(i, _)| ids.contains(i));
         self.forget(|i| !ids.contains(i));
     }
 
@@ -188,6 +199,7 @@ impl Widgets {
             !gone(i)
         });
         self.asks.retain(|_, (i, _)| !gone(i));
+        self.told_unseen.retain(|(i, _)| !gone(i));
     }
 
     /// The file at `path` changed.
@@ -204,8 +216,55 @@ impl Widgets {
         if self.wanted.get(instance) == Some(&frames) {
             return false;
         }
+        // The outputs it no longer shows on aren't hidden.
+        (self.unseen).retain(|(i, o)| i != instance || frames.iter().any(|(k, _)| k == o));
         self.wanted.insert(instance.to_string(), frames);
-        self.ask(instance, false)
+        let gone = self.ask(instance, false);
+        self.tell_seen(instance);
+        gone
+    }
+
+    /// The widget of `instance` on `output` (its key) is seen, or not.
+    pub fn set_seen(&mut self, instance: &str, output: &str, seen: bool) {
+        let key = (instance.to_string(), output.to_string());
+        let changed = match seen {
+            true => self.unseen.remove(&key),
+            false => self.unseen.insert(key),
+        };
+        if changed {
+            self.tell_seen(instance);
+        }
+    }
+
+    /// Tell `instance`'s slots whether they are seen, where that changed
+    /// since they were told: a slot is, while it is on any output that
+    /// is seen.
+    fn tell_seen(&mut self, instance: &str) {
+        let Some(frames) = self.wanted.get(instance) else {
+            return;
+        };
+        let mut news = Vec::new();
+        for (slot, _) in self.slots(instance) {
+            let mut on = (frames.iter())
+                .filter(|(k, _)| slot.1.as_ref().is_none_or(|o| o == k))
+                .map(|(k, _)| !self.unseen.contains(&(instance.to_string(), k.clone())));
+            let seen = on.any(|s| s);
+            let told = !self.told_unseen.contains(&slot);
+            if seen != told {
+                news.push((slot, seen));
+            }
+        }
+        for (slot, seen) in news {
+            match seen {
+                true => self.told_unseen.remove(&slot),
+                false => self.told_unseen.insert(slot.clone()),
+            };
+            let kind = RequestKind::DesktopVisible {
+                on: seen,
+                output: slot.1,
+            };
+            self.tell(instance, kind, None);
+        }
     }
 
     /// The slots of `instance` and their frames, once it is loaded.
@@ -367,8 +426,12 @@ impl Widgets {
                 };
                 self.loaded.insert(instance.clone(), hooks);
                 // Drawn per output or not since it reloaded: the other
-                // kind's trees go; all are asked for again.
-                self.ask(&instance, true)
+                // kind's trees go; all are asked for again. A new state
+                // takes its widgets to be seen.
+                self.told_unseen.retain(|(i, _)| *i != instance);
+                let gone = self.ask(&instance, true);
+                self.tell_seen(&instance);
+                gone
             }
             Event::Failed { instance, .. } => {
                 self.loaded.remove(&instance);
@@ -657,6 +720,59 @@ mod tests {
         w.scroll(&id, "DP-1", "up");
         until(&mut w, &recv, |w| {
             text(w.tree(&id, "eDP-1")).contains("play@eDP-1,right@DP-1,up@DP-1")
+        });
+    }
+
+    /// Records what `on_visible` heard.
+    const VISIBLE: &str = "
+        local log = {}
+        return {
+          desktop = function(f) return shell.ui.text { table.concat(log, ',') } end,
+          on_visible = function(on, out)
+            log[#log + 1] = tostring(on) .. '@' .. tostring(out)
+            shell.redraw()
+          end,
+        }";
+
+    /// One tree for two outputs: hidden once hidden on both, seen once
+    /// seen on one; per output, each output's tree hears its own.
+    #[test]
+    fn on_visible_follows_the_outputs_it_is_seen_on() {
+        let (mut w, recv) = start();
+        let per_output = VISIBLE.replace("return {", "return { per_output = true,");
+        w.configure(vec![spec("a", VISIBLE), spec("p", &per_output)]);
+        let (a, p) = (instance("a"), instance("p"));
+        let two = vec![
+            ("DP-1".into(), frame("dark", 1)),
+            ("eDP-1".into(), frame("dark", 1)),
+        ];
+        w.want(&a, two.clone());
+        w.want(&p, two);
+        until(&mut w, &recv, |w| {
+            w.tree(&a, "DP-1").is_some() && w.tree(&p, "eDP-1").is_some()
+        });
+        // Seen at first: nothing is said.
+        w.set_seen(&a, "DP-1", true);
+        w.set_seen(&a, "DP-1", false);
+        w.set_seen(&p, "eDP-1", false);
+        until(&mut w, &recv, |w| {
+            text(w.tree(&p, "eDP-1")).contains("false@eDP-1")
+        });
+        assert!(!text(w.tree(&p, "DP-1")).contains("@DP-1"));
+        assert!(!text(w.tree(&a, "DP-1")).contains("false@"));
+        // Hidden on both, then seen on one.
+        w.set_seen(&a, "eDP-1", false);
+        w.set_seen(&a, "eDP-1", true);
+        w.set_seen(&a, "DP-1", true);
+        until(&mut w, &recv, |w| {
+            text(w.tree(&a, "DP-1")).contains("false@nil,true@nil")
+        });
+        // A reload while hidden: the new state hears it.
+        w.set_seen(&a, "eDP-1", false);
+        w.set_seen(&a, "DP-1", false);
+        w.configure(vec![spec("a", &VISIBLE.replace("log = {}", "log = {'new'}"))]);
+        until(&mut w, &recv, |w| {
+            text(w.tree(&a, "DP-1")).contains("new,false@nil")
         });
     }
 

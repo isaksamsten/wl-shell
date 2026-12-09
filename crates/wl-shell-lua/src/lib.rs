@@ -44,7 +44,9 @@
 //!   output, and the contrast of the wallpaper under it); its nodes hear
 //!   their events ([`RequestKind::DesktopInteraction`]), and the widget
 //!   clicks and the wheel outside them (`on_click(button, output)`,
-//!   [`RequestKind::DesktopClick`]; `on_scroll(dir, output)`).
+//!   [`RequestKind::DesktopClick`]; `on_scroll(dir, output)`), and when
+//!   it is seen or hidden (`on_visible(on, output)`,
+//!   [`RequestKind::DesktopVisible`]).
 //! - Launcher actions: the host looks up the ones whose `when` holds for
 //!   a [`Subject`] in the [`Registry`] (in Rust), asks for an action's
 //!   `choices(s)` and runs its `run(s, choice)` (see `subject.rs`).

@@ -515,6 +515,10 @@ impl Slot {
                             let outcome = state.click(&button, output.as_deref());
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
+                        RequestKind::DesktopVisible { on, output } => {
+                            let outcome = state.visible(on, output.as_deref());
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
                         RequestKind::DesktopInteraction { output, key, event } => {
                             let outcome = state.desktop_interaction(
                                 output.as_deref(),

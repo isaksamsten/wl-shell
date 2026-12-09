@@ -299,13 +299,32 @@ end
 function C.on_scroll(dir) playerctl('volume', dir == 'up' and '0.05+' or '0.05-') end
 ```
 
+**Animation.** `ui.time`, live sliders and progress bars (`live = {
+rate, at }`), values easing in (`transition`) and animated canvases
+(`frames`) play as in wl-dock's popups: live nodes are painted alone as
+they move, and canvases once into a sheet of frames that is then played
+without Lua or painting. They are paced by each widget's own frame
+callbacks, so a widget the compositor stops sending them to (one under
+a window, on an output that is off) stops, and costs nothing. Its
+plugin hears `on_visible(false, output)` 2 s after they stopped, and
+`on_visible(true, output)` once they come again, to stop and start its
+own timers; `output` is the output's connector with `per_output =
+true`, else `nil`, and a widget on several outputs is seen while it is
+seen on any. `[widgets] animations = false` stands every animation
+still.
+
+```lua
+local seen = true
+function C.on_visible(on) seen = on; if on then shell.redraw() end end
+```
+
 ```toml
 [widgets]
 enabled = true                 # false: no widgets anywhere
 budget = 1000000               # Lua instructions per hook call
 gap = 16                       # between widgets stacked at one anchor
 glass-blur = 24                # how much glass blurs the wallpaper, logical pixels
-animations = true
+animations = true              # false: animations stand still
 ```
 
 Without `[desktop.*]` tables, no plugin runtime runs: no threads and no

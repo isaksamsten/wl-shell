@@ -535,6 +535,15 @@ impl State {
         self.enter("on_scroll", || f.call::<()>((dir, output)))
     }
 
+    /// A desktop widget became visible or hidden (for the tree drawn for
+    /// `output`; None: for every output): `on_visible(on, output)`.
+    pub fn visible(&self, on: bool, output: Option<&str>) -> Outcome<()> {
+        let Some(f) = self.hook("on_visible") else {
+            return Outcome::Ok(());
+        };
+        self.enter("on_visible", || f.call::<()>((on, output)))
+    }
+
     /// The launcher action `id`'s table.
     fn action(&self, id: &str) -> mlua::Result<Table> {
         let actions: Table = self.plugin.get("actions")?;

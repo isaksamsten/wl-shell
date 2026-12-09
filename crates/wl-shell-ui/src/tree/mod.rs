@@ -24,7 +24,11 @@
 //! placed where it says (`present`); the owner commits the parent, then
 //! lets the replaced buffers go (`flush`). While something moves, the
 //! view asks for the parent's frame callbacks; the owner routes them
-//! back (`frame_done`) from its `Program::frame`.
+//! back (`frame_done`) from its `Program::frame`. With `own_frames`, it
+//! asks for its painted tree's subsurface's callbacks instead, so they
+//! stop when the tree is covered, not the parent (wl-wallpaper's
+//! widgets, on an output-sized parent); `want_frame` asks for one even
+//! if nothing moves, to learn whether it is seen.
 //!
 //! Disarmed (`set_armed(false)`, a prompt's buttons right after it
 //! opens), its buttons are painted disabled and take no clicks.
@@ -280,6 +284,11 @@ pub struct TreeView<P: Program> {
     gliding: Vec<(String, Spring, f64)>,
     /// What to tell the plugin, from keys and the timer.
     outbox: Vec<(String, PopupEvent)>,
+    /// Frame callbacks are asked of the tree's subsurface, not the
+    /// parent.
+    own_frames: bool,
+    /// The next `present` asks for a frame callback.
+    probe: bool,
 }
 
 impl<P: Program> TreeView<P> {
@@ -343,6 +352,8 @@ impl<P: Program> TreeView<P> {
             wheel_rest: None,
             gliding: Vec::new(),
             outbox: Vec::new(),
+            own_frames: false,
+            probe: false,
         })
     }
 
@@ -416,6 +427,46 @@ impl<P: Program> TreeView<P> {
             self.armed = armed;
             self.paint();
         }
+    }
+
+    /// Let animations play, or not (`[widgets] animations`): off, loops
+    /// stand at their start and values jump.
+    pub fn set_animations(&mut self, on: bool) {
+        if on != self.style.animations {
+            self.style.animations = on;
+            self.player.set_enabled(on);
+            self.paint();
+        }
+    }
+
+    /// Ask for frame callbacks on the tree's own subsurface, not the
+    /// parent's (see the module's docs).
+    pub fn set_own_frames(&mut self, on: bool) {
+        if on != self.own_frames {
+            self.own_frames = on;
+            // A callback asked of the other surface may never come.
+            self.pacer.shown();
+        }
+    }
+
+    /// The surface its frame callbacks come on, once it is attached.
+    pub fn frame_surface(&self) -> Option<&WlSurface> {
+        let layers = self.layers.as_ref()?;
+        Some(match self.own_frames {
+            true => layers.content.surface(),
+            false => &layers.parent,
+        })
+    }
+
+    /// Ask for a frame callback with the next `present`, even if nothing
+    /// moves (unless one is on its way): to learn that it is seen.
+    pub fn want_frame(&mut self) {
+        self.probe = true;
+    }
+
+    /// Whether it waits for a frame callback it asked for.
+    pub fn frame_pending(&self) -> bool {
+        self.pacer.waiting()
     }
 
     /// Closing: no more paints, and no input. A change `on_change`
@@ -815,6 +866,10 @@ impl<P: Program> TreeView<P> {
         if let Some(mut l) = self.layers.take() {
             for live in &mut l.lives {
                 self.stale.extend(live.buffer.take());
+            }
+            // Its surfaces go, and a callback asked of them with them.
+            if self.own_frames {
+                self.pacer.shown();
             }
         }
     }
@@ -1630,13 +1685,26 @@ impl<P: Program> TreeView<P> {
 
     /// Show it with its top left corner at `origin` on the parent, every
     /// rect passed through `xf` (a scale while it opens), with `alpha`.
-    /// While anything moves, asks for the parent's frame callback (the
-    /// next tick waits for it). The owner commits the parent, then calls
+    /// While anything moves (or after `want_frame`), asks for the
+    /// parent's frame callback, or its own with `own_frames` (the next
+    /// tick waits for it). The owner commits the parent, then calls
     /// `flush`.
     pub fn present(&mut self, origin: (f64, f64), xf: &dyn Fn(Rect) -> Rect, alpha: f64) {
+        if self.layers.is_none() || self.content.is_none() {
+            return;
+        }
+        let now = anim::now();
+        let ask = !self.frozen && !self.pacer.waiting() && (self.probe || self.moves(now));
+        // Asked now, or one is on its way.
+        self.probe = false;
         let (Some(layers), Some(c)) = (&mut self.layers, &self.content) else {
             return;
         };
+        if ask && self.own_frames {
+            // Before its commit, which takes the request.
+            let surface = layers.content.surface();
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        }
         let (cx, cy) = origin;
         let tree = Rect::new(cx, cy, c.size.0, c.size.1);
         layers.content.present(Some(&c.buffer), xf(tree), alpha);
@@ -1652,7 +1720,6 @@ impl<P: Program> TreeView<P> {
             l.sub.present(l.buffer.as_ref(), xf(at(l.part.rect)), alpha);
         }
         // The canvases' frames for now.
-        let now = anim::now();
         for (i, sub) in layers.sheet_subs.iter_mut().enumerate() {
             let Some(l) = self.sheets.layers.get(i) else {
                 sub.clear();
@@ -1661,9 +1728,11 @@ impl<P: Program> TreeView<P> {
             let buffer = self.sheets.shown(i, &self.player, now);
             sub.present(buffer, xf(at(l.part.rect)), alpha);
         }
-        let parent = layers.parent.clone();
-        if !self.frozen && !self.pacer.waiting() && self.moves(now) {
+        if ask && !self.own_frames {
+            let parent = layers.parent.clone();
             parent.frame(&self.qh, FrameCallbackData(parent.clone()));
+        }
+        if ask {
             self.pacer.drew();
         }
     }

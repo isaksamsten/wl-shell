@@ -32,6 +32,13 @@
 //! hear goes to the plugin (`Widgets::interact`), with an activation
 //! token for clicks. A click or the wheel outside its nodes goes to its
 //! `on_click(button, output)` or `on_scroll(dir, output)`.
+//!
+//! What moves on a widget (live layers, animated canvases, `ui.time`) is
+//! ticked by its `TreeView`'s timer, paced by the widget's own frame
+//! callbacks (on its tree's subsurface, not the root), and only
+//! presented, without syncing everything. Those callbacks also say
+//! whether it is seen (seen.rs): stopped for 2 s, its plugin hears
+//! `on_visible(false)`, and it ticks no more until they come again.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -57,7 +64,7 @@ use wl_shell_render::ui::{self, BoxVariant, Kind as NodeKind};
 use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::IRect;
 use wl_shell_ui::cache::{color_buffer, shm_buffer};
-use wl_shell_ui::tree::{TreeStyle, TreeView};
+use wl_shell_ui::tree::{TreeStyle, TreeView, next_tag};
 
 use crate::config::{self, Config};
 use crate::contrast::{self, Backdrop, Dim};
@@ -66,6 +73,7 @@ use crate::ipc::WallpaperRequest;
 use crate::loader::{Blur, Key, Loaded, Loader};
 use crate::pointer::{self, DeskId, Pointer};
 use crate::resolve::{Source, Wallpaper, resolve};
+use crate::seen::Seen;
 use crate::state::{self, State, Value};
 use crate::surface::{Buffer, Content, Kind, OutputSurface, Shown, Staged};
 use crate::widgets::{self, Widgets};
@@ -95,10 +103,17 @@ struct Desk {
     glass_wait: bool,
     /// Its tree, once the plugin drew one.
     view: Option<TreeView<WlWallpaper>>,
+    /// Tells its view's timers from an earlier view's.
+    view_id: u64,
     /// Painted since it was last presented.
     dirty: bool,
     /// Where its tree was last presented.
     at: Option<(f64, f64)>,
+    /// Whether it is seen, from its frame callbacks; kept from one view
+    /// to the next, as its plugin was told.
+    seen: Seen,
+    /// Tells its timers from an earlier desk's of the same name.
+    id: u64,
 }
 
 /// An output with a wallpaper: its surface, and its backdrop's.
@@ -158,6 +173,9 @@ pub struct WlWallpaper {
     reconfigure: bool,
     /// The pointer over the widgets.
     pointer: Pointer,
+    /// Widgets were painted (a live layer, a frame sheet) or ticked:
+    /// present them, without syncing everything.
+    redraw: bool,
 }
 
 impl WlWallpaper {
@@ -187,6 +205,7 @@ impl WlWallpaper {
             sizes: HashMap::new(),
             reconfigure: true,
             pointer: Pointer::default(),
+            redraw: false,
         }
     }
 
@@ -338,9 +357,16 @@ impl WlWallpaper {
             }
         }
         self.serve(core);
+        let redraw = std::mem::take(&mut self.redraw);
         if std::mem::take(&mut self.dirty) {
             self.sync(core);
+        } else if redraw {
+            // Only what was painted or ticked: no resolving, no layout.
+            for i in 0..self.outs.len() {
+                self.present_out(core, i, false);
+            }
         }
+        self.schedule_ticks(core);
     }
 
     /// The scheme in use: the config's mode, or the desktop's.
@@ -907,7 +933,9 @@ impl WlWallpaper {
         self.dirty = true;
     }
 
-    /// A tree (or a part of one) painted by the worker.
+    /// A tree (or a part of one) painted by the worker. A whole tree
+    /// may have another size: everything is synced; a live layer or a
+    /// frame sheet is only presented.
     fn worker_done(&mut self, done: Done) {
         let Some(assets) = &self.assets else {
             return;
@@ -929,8 +957,14 @@ impl WlWallpaper {
                         continue;
                     };
                     d.dirty = true;
-                    if whole && let Some(size) = view.size() {
-                        self.sizes.insert((d.name.clone(), key), size);
+                    match whole {
+                        true => {
+                            if let Some(size) = view.size() {
+                                self.sizes.insert((d.name.clone(), key), size);
+                            }
+                            self.dirty = true;
+                        }
+                        false => self.redraw = true,
                     }
                     break;
                 }
@@ -939,20 +973,21 @@ impl WlWallpaper {
                 for (_, d) in views {
                     if d.view.as_mut().is_some_and(|v| v.sheet_ready(tag, &sheet)) {
                         d.dirty = true;
+                        self.redraw = true;
                         break;
                     }
                 }
             }
             Done::ImageFetched { src } => {
+                // Painted again if shown: that comes as a tree.
                 for (_, d) in views {
                     if let Some(v) = &mut d.view {
                         v.image_arrived(&src);
                     }
                 }
             }
-            _ => return,
+            _ => {}
         }
-        self.dirty = true;
     }
 
     /// Lay the widgets out on every output (their boxes, which the dims
@@ -999,8 +1034,11 @@ impl WlWallpaper {
                         glass: false,
                         glass_wait: false,
                         view: None,
+                        view_id: 0,
                         dirty: false,
                         at: None,
+                        seen: Seen::default(),
+                        id: next_tag(),
                     },
                 };
                 out.desks.push(desk);
@@ -1096,8 +1134,8 @@ impl WlWallpaper {
             self.config.ui_theme(Scheme::Light),
         ];
         let animations = self.config.widgets.animations;
-        let now = Instant::now();
-        for out in &mut self.outs {
+        for i in 0..self.outs.len() {
+            let out = &mut self.outs[i];
             let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
                 continue;
             };
@@ -1138,6 +1176,7 @@ impl WlWallpaper {
                         view.set_max(max);
                         view.set_scale(out.scale);
                         view.set_glass(glass);
+                        view.set_animations(animations);
                         view.set_tree(tree);
                         view.attach(&root);
                     }
@@ -1154,8 +1193,12 @@ impl WlWallpaper {
                         let g = core.g.clone();
                         match TreeView::new(g, assets.clone(), &core.qh, tree, style, out.scale) {
                             Ok(mut view) => {
+                                // Its own callbacks, which stop when it
+                                // is covered (seen.rs).
+                                view.set_own_frames(true);
                                 view.attach(&root);
                                 d.view = Some(view);
+                                d.view_id = next_tag();
                                 d.at = None;
                             }
                             Err(e) => warn!("{}: {e}", d.instance),
@@ -1163,32 +1206,42 @@ impl WlWallpaper {
                     }
                     (None, Some(_)) => {
                         d.view = None;
+                        d.seen.forget();
                         gone = true;
                     }
                     (None, None) => {}
                 }
             }
-            // A staged wallpaper shows once the widgets are drawn for it,
-            // with them; until then, they wait too.
-            let surface = &mut out.surfaces[j];
-            if let Some(staged) = &surface.staged {
-                let widgets = &self.widgets;
-                let key = &out.key;
-                let ready = now >= staged.until
-                    || (out.desks.iter()).all(|d| {
-                        !widgets.waiting(&d.instance, key)
-                            && d.view.as_ref().is_none_or(|v| v.ready())
-                    });
-                if !ready {
-                    continue;
-                }
-                present_desks(&mut out.desks, true);
-                let staged = surface.staged.take().expect("staged");
-                surface.set_input(input_rects(&out.desks, &self.widgets));
-                surface.present(staged.shown, staged.transition, &core.qh);
-                flush_desks(&mut out.desks);
-                continue;
+            self.present_out(core, i, gone);
+        }
+    }
+
+    /// Show output `i`'s widgets as painted (and `gone`: one went), in
+    /// one commit of its root with where they take the pointer; with
+    /// the wallpaper staged for them once they are drawn for it (until
+    /// then, they wait too). Then watch whether they are seen.
+    fn present_out(&mut self, core: &Core<Self>, i: usize, gone: bool) {
+        let out = &mut self.outs[i];
+        let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
+            return;
+        };
+        let surface = &mut out.surfaces[j];
+        if let Some(staged) = &surface.staged {
+            let widgets = &self.widgets;
+            let key = &out.key;
+            let ready = Instant::now() >= staged.until
+                || (out.desks.iter()).all(|d| {
+                    !widgets.waiting(&d.instance, key) && d.view.as_ref().is_none_or(|v| v.ready())
+                });
+            if !ready {
+                return;
             }
+            present_desks(&mut out.desks, true);
+            let staged = surface.staged.take().expect("staged");
+            surface.set_input(input_rects(&out.desks, &self.widgets));
+            surface.present(staged.shown, staged.transition, &core.qh);
+            flush_desks(&mut out.desks);
+        } else {
             let presented = present_desks(&mut out.desks, false) || gone;
             // Where they take the pointer, with where they are.
             let input = surface.set_input(input_rects(&out.desks, &self.widgets));
@@ -1199,6 +1252,80 @@ impl WlWallpaper {
                 flush_desks(&mut out.desks);
             }
         }
+        self.watch_seen(core, i);
+    }
+
+    /// The widgets on output `i` that wait for a frame callback: check
+    /// that it comes (seen.rs).
+    fn watch_seen(&mut self, core: &Core<Self>, i: usize) {
+        let now = Instant::now();
+        let out = &mut self.outs[i];
+        for d in &mut out.desks {
+            if !d.view.as_ref().is_some_and(|v| v.frame_pending()) {
+                continue;
+            }
+            if let Some(after) = d.seen.asked(now) {
+                let id = (out.key.clone(), d.name.clone(), d.id);
+                let _ = core.timer(after, move |s: &mut Self, core| s.check_seen(core, id));
+            }
+        }
+    }
+
+    /// The check of whether widget `id` is seen (`watch_seen`).
+    fn check_seen(&mut self, core: &mut Core<Self>, id: (String, String, u64)) {
+        let (key, name, desk) = &id;
+        let Some(d) = (self.outs.iter_mut())
+            .filter(|o| o.key == *key)
+            .flat_map(|o| &mut o.desks)
+            .find(|d| d.name == *name && d.id == *desk)
+        else {
+            return;
+        };
+        let (hidden, again) = d.seen.check(Instant::now());
+        if hidden {
+            let instance = d.instance.clone();
+            self.widgets.set_seen(&instance, key, false);
+        }
+        if let Some(after) = again {
+            let _ = core.timer(after, move |s: &mut Self, core| s.check_seen(core, id));
+        }
+    }
+
+    /// Set the timers of the widgets' live layers and animations: each
+    /// once per tick, and only once its last frame is on screen (so not
+    /// while it isn't seen).
+    fn schedule_ticks(&mut self, core: &Core<Self>) {
+        for out in &mut self.outs {
+            for d in &mut out.desks {
+                let Some(due) = d.view.as_mut().and_then(|v| v.tick_due()) else {
+                    continue;
+                };
+                let id = (out.key.clone(), d.name.clone(), d.view_id);
+                let _ = core.timer(due, move |s: &mut Self, _| s.desk_tick(id));
+            }
+        }
+    }
+
+    /// Widget `id`'s timer: its moving layers are painted for now, its
+    /// canvases show their frames of now; what its inputs tell the
+    /// plugin goes.
+    fn desk_tick(&mut self, (key, name, view): (String, String, u64)) {
+        let Some(d) = (self.outs.iter_mut())
+            .filter(|o| o.key == key)
+            .flat_map(|o| &mut o.desks)
+            .find(|d| d.name == name && d.view_id == view)
+        else {
+            return;
+        };
+        let Some(v) = &mut d.view else { return };
+        v.tick();
+        let events = v.take_events();
+        d.dirty = true;
+        let instance = d.instance.clone();
+        for (node, ev) in events {
+            (self.widgets).interact(&instance, &key, node, ev, None);
+        }
+        self.redraw = true;
     }
 
     // -- the pointer -------------------------------------------------------
@@ -1486,17 +1613,25 @@ impl Program for WlWallpaper {
         self.dirty = true;
     }
 
+    /// A root's frame callback moves its crossfade on; a widget's says
+    /// its last frame is on screen, and that it is seen.
     fn frame(&mut self, core: &mut Core<Self>, wl: &WlSurface, time: u32) {
         let qh = core.qh.clone();
         for out in &mut self.outs {
-            let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) else {
-                continue;
-            };
-            surface.frame(time, &qh);
-            if surface.kind == Kind::Wallpaper {
-                for view in out.desks.iter_mut().filter_map(|d| d.view.as_mut()) {
-                    view.frame_done();
+            if let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) {
+                surface.frame(time, &qh);
+                return;
+            }
+            for d in &mut out.desks {
+                let Some(view) = (d.view.as_mut()).filter(|v| v.frame_surface() == Some(wl))
+                else {
+                    continue;
+                };
+                view.frame_done();
+                if d.seen.shown() {
+                    self.widgets.set_seen(&d.instance, &out.key, true);
                 }
+                return;
             }
         }
     }
@@ -1558,9 +1693,10 @@ fn desk_at(desks: &[Desk], widgets: &Widgets, x: f64, y: f64) -> Option<usize> {
 }
 
 /// Put the widgets' trees where they go on their root (all of them with
-/// `all`, else those painted anew or moved); whether any was. The owner
-/// commits the root, then flushes. A tree with glass isn't put anywhere
-/// before it is painted for it.
+/// `all`, else those painted anew or moved); whether any was. Each asks
+/// for a frame callback, moving or not, to learn whether it is seen. The
+/// owner commits the root, then flushes. A tree with glass isn't put
+/// anywhere before it is painted for it.
 fn present_desks(desks: &mut [Desk], all: bool) -> bool {
     let mut any = false;
     for d in desks {
@@ -1571,6 +1707,7 @@ fn present_desks(desks: &mut [Desk], all: bool) -> bool {
         }
         let at = desktop::tree_origin(d.laid.rect, d.anchor, size);
         if all || d.dirty || d.at != Some(at) {
+            view.want_frame();
             view.present(at, &|r| r, 1.0);
             d.at = Some(at);
             d.dirty = false;

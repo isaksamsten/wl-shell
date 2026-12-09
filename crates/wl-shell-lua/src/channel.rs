@@ -203,6 +203,14 @@ pub enum RequestKind {
         button: String,
         output: Option<String>,
     },
+    /// A desktop widget became visible (`on`) or hidden: its frame
+    /// callbacks came again, or stopped. For the tree drawn for `output`
+    /// (None: a plugin with one tree for every output, seen on any of
+    /// them): its `on_visible(on, output)`.
+    DesktopVisible {
+        on: bool,
+        output: Option<String>,
+    },
 }
 
 /// The longest topic.
@@ -292,7 +300,8 @@ impl RequestKind {
             | RequestKind::Click(_)
             | RequestKind::Scroll { .. }
             | RequestKind::DesktopInteraction { .. }
-            | RequestKind::DesktopClick { .. } => Topic::Interaction,
+            | RequestKind::DesktopClick { .. }
+            | RequestKind::DesktopVisible { .. } => Topic::Interaction,
             RequestKind::Choices { .. } => Topic::Choices,
             RequestKind::Run { .. } | RequestKind::Open { .. } => Topic::Run,
             RequestKind::Items { .. } => Topic::Items,
