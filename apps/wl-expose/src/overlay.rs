@@ -10,9 +10,8 @@
 //! output. The two start at full size and shrink all the way into place
 //! over the background. Everything else is in
 //! `content`, a transparent subsurface that hides it all until the
-//! thumbnails start spreading out. With wp_alpha_modifier_v1, that starts
-//! early in the shrink, as the screenshot fades out and the thumbnails fade
-//! in; otherwise the screenshot disappears at once near its end. Thumbnails
+//! thumbnails start spreading out, when the screenshot disappears at once,
+//! leaving the wallpaper, a while before the card arrives. Thumbnails
 //! of windows the window stream placed on the output start as their
 //! windows in the screenshot, stacked like them (opening.rs); the others
 //! start smaller, pulled toward the center.
@@ -780,9 +779,6 @@ struct Opening {
     /// The card starts as the screenshot at full output size and shrinks;
     /// otherwise only the thumbnails slide in.
     shrink: bool,
-    /// The screenshot fades out as the thumbnails fade in, with
-    /// wp_alpha_modifier_v1; otherwise they swap at once.
-    crossfade: bool,
 }
 
 /// The closing transition.
@@ -804,14 +800,10 @@ struct Closing {
 /// screenshot over the blurred background; the thumbnails then slide in over
 /// the rest of it, on the wallpaper.
 const SHRINK_SHARE: f64 = 0.6;
-/// Without a crossfade, the share of the shrink still left when the
-/// screenshot disappears and the thumbnails start spreading: eased out, the
-/// card has nearly arrived by then and finishes under them.
+/// The share of the shrink still left when the screenshot disappears and
+/// the thumbnails start spreading: eased out, the card has nearly arrived
+/// by then and finishes under them.
 const SPREAD_OVERLAP: f64 = 0.7;
-/// With a crossfade, the share of the shrink after which the screenshot
-/// starts fading out to the wallpaper and the thumbnails start fading in and
-/// spreading; the fade is done when the card arrives.
-const FADE_START: f64 = 0.45;
 /// How far toward the center of the content the thumbnails start, as a
 /// share of their distance to it (1 = all start at the center), and how
 /// small they start; they spread outward to their places.
@@ -934,9 +926,6 @@ pub struct Overlay {
     shrink: f64,
     /// The thumbnails' way out from near the center (0) to their place (1).
     slide: f64,
-    /// The thumbnails' opacity in the opening crossfade, 0 to 1; the
-    /// screenshot's is the rest.
-    fade: f64,
     /// The closing transition, once closing.
     closing: Option<Closing>,
     /// Everything's opacity in the closing fade-out, 1 to 0.
@@ -1131,7 +1120,6 @@ impl Overlay {
             opening: None,
             shrink: 1.0,
             slide: 1.0,
-            fade: 1.0,
             closing: None,
             close_alpha: 1.0,
             output: only_output.cloned(),
@@ -1272,14 +1260,6 @@ impl Overlay {
         }
     }
 
-    /// Every subsurface in `content` that shows something.
-    fn content_subs(&mut self) -> impl Iterator<Item = &mut Sub> {
-        let windows = self.windows.iter_mut().flat_map(Window::subs);
-        windows
-            .chain(self.pill_sub.iter_mut())
-            .chain(self.close_sub.iter_mut())
-    }
-
     /// Every subsurface that shows something: the card, its screenshot and
     /// shadow, and what is in `content`.
     fn all_subs(&mut self) -> impl Iterator<Item = &mut Sub> {
@@ -1296,65 +1276,15 @@ impl Overlay {
             .chain(self.close_sub.iter_mut())
     }
 
-    /// Start the crossfade from the screenshot to the thumbnails: false
-    /// without wp_alpha_modifier_v1.
-    fn start_crossfade(&mut self) -> bool {
-        let g = self.g.clone();
-        let qh = self.qh.clone();
-        if !self.card_shot.start_fade(&g, 1.0, &qh) {
-            return false;
-        }
-        for sub in self.content_subs() {
-            sub.start_fade(&g, 0.0, &qh);
-        }
-        self.fade = 0.0;
-        true
-    }
-
-    /// Crossfade `t` of the way (0 to 1) from the screenshot to the
-    /// wallpaper and the thumbnails, or without a crossfade, swap at 1. The
-    /// screenshot is committed by `place_card`, the windows by
-    /// `place_window`.
-    fn crossfade(&mut self, t: f64) {
-        if self.screenshot.is_none() {
-            return;
-        }
-        if t >= 1.0 {
-            self.fade = 1.0;
-            self.release_shot();
-            // While closing, they keep fading.
-            // While closing, they keep fading; windows shrunk for a close
-            // keep their dimming.
-            if self.closing.is_none() {
-                let windows = (self.windows.iter_mut())
-                    .filter(|w| !w.pending_close && w.zoom >= 1.0)
-                    .flat_map(Window::subs);
-                for sub in windows
-                    .chain(self.pill_sub.iter_mut())
-                    .chain(self.close_sub.iter_mut())
-                {
-                    sub.end_fade();
-                }
-            }
-        } else {
-            self.fade = t;
-        }
-        self.apply_alpha();
-        if let Some(sub) = &self.pill_sub {
-            sub.surface.commit();
-        }
-    }
-
-    /// Set the opacity of every fading surface from the opening crossfade,
-    /// the closing transition, requested closes and closed windows.
-    /// Committing is the caller's.
+    /// Set the opacity of every fading surface from the closing transition,
+    /// requested closes and closed windows. Committing is the caller's.
     fn apply_alpha(&mut self) {
-        let (fade, c) = (self.fade, self.close_alpha);
+        let c = self.close_alpha;
         if let Some(alpha) = &self.main_alpha {
             alpha.set_multiplier((c.clamp(0.0, 1.0) * u32::MAX as f64).round() as u32);
         }
         self.card.set_alpha(c);
-        self.card_shot.set_alpha((1.0 - fade) * c);
+        self.card_shot.set_alpha(c);
         for sub in self.card_shadow.iter().flat_map(|s| &s.strips) {
             sub.set_alpha(c);
         }
@@ -1365,9 +1295,8 @@ impl Overlay {
             Some(cl) if cl.reverse => self.slide,
             _ => 1.0,
         };
-        let a = fade * c;
         for win in &mut self.windows {
-            let dim = a * win.dim();
+            let dim = c * win.dim();
             let thumb = if win.start.is_none() {
                 dim * going
             } else {
@@ -1382,10 +1311,10 @@ impl Overlay {
             }
         }
         for sub in self.pill_sub.iter().chain(&self.close_sub) {
-            sub.set_alpha(a * going);
+            sub.set_alpha(c * going);
         }
         for l in &mut self.leaving {
-            let la = a * l.alpha();
+            let la = c * l.alpha();
             for sub in l.win.subs() {
                 sub.set_alpha(la);
             }
@@ -1770,9 +1699,9 @@ impl Overlay {
     }
 
     /// Advance the opening transition to `now`: shrink the card, and on the
-    /// way crossfade from the screenshot on it to the wallpaper and the
-    /// windows, which spread out while the card settles. Returns whether it
-    /// is still running.
+    /// way swap the screenshot on it for the wallpaper and the windows,
+    /// which spread out while the card settles. Returns whether it is still
+    /// running.
     fn animate_opening(&mut self, now: Instant) -> bool {
         let Some(o) = self.opening else {
             return false;
@@ -1788,28 +1717,15 @@ impl Overlay {
         };
         let card = progress(elapsed, shrink_time);
         self.shrink = ease_out(card);
-        let spread_start = if o.crossfade {
-            shrink_time.mul_f64(FADE_START)
-        } else {
-            shrink_time.mul_f64(1.0 - SPREAD_OVERLAP)
-        };
+        let spread_start = shrink_time.mul_f64(1.0 - SPREAD_OVERLAP);
         let started = elapsed >= spread_start;
         if started {
-            // The windows start fading in (or appear) and moving.
+            // The windows appear and start moving, over the wallpaper.
             self.show_content();
+            if self.screenshot.is_some() {
+                self.release_shot();
+            }
         }
-        let fade = if o.crossfade {
-            let t = progress(
-                elapsed.saturating_sub(spread_start),
-                shrink_time.saturating_sub(spread_start),
-            );
-            smoothstep(t)
-        } else if started {
-            1.0
-        } else {
-            0.0
-        };
-        self.crossfade(fade);
         let slide_time = duration.saturating_sub(spread_start);
         let slide = progress(elapsed.saturating_sub(spread_start), slide_time);
         self.slide = if started { ease_out(slide) } else { 0.0 };
@@ -2270,12 +2186,9 @@ impl Overlay {
         }
         self.attach_background();
         let animated = !self.style.open_duration.is_zero();
-        // The thumbnails start transparent, to fade in.
-        let crossfade = shrink && animated && self.start_crossfade();
         self.opening = animated.then_some(Opening {
             start: None,
             shrink,
-            crossfade,
         });
         if shrink {
             // The screen looks unchanged: the screenshot covers the output.
@@ -2414,7 +2327,7 @@ impl Overlay {
     /// Returns its ID.
     pub fn mark_closing(&mut self, i: usize) -> Option<CaptureId> {
         let (g, qh) = (self.g.clone(), self.qh.clone());
-        let alpha = self.fade * self.close_alpha;
+        let alpha = self.close_alpha;
         let win = self.windows.get_mut(i)?;
         win.pending_close = true;
         let id = win.id;

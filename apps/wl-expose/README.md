@@ -131,7 +131,7 @@ shows its wallpaper, with its desktop widgets, instead of
 `background-image`. As the overview opens, it asks the daemon for a
 picture of the output it is on, as the desktop looks under the windows,
 and waits for it (at most `--timeout`). The screenshot then shrinks into
-the card and fades to that picture, so the desktop seems to zoom out
+the card and gives way to that picture, so the desktop seems to zoom out
 while the windows spread over it. The widgets are still in it: a clock
 doesn't tick while the overview is open. Around the card is the plain
 `background` color (over black), not a copy of the picture, which would
