@@ -4,7 +4,9 @@
 -- in its frontmatter. `wl-note desktop NOTE` does both; the small `+` here
 -- does it for a note picked from the archive. The sheets can't be edited:
 -- a click unarchives the note and opens it in wl-note's column. Archiving
--- it there puts it back on the desktop.
+-- it there puts it back on the desktop. Hovering a sheet's tape peels it;
+-- a click there rips it off, and the note goes back to the archive
+-- without opening.
 --
 -- [desktop.notes]
 -- anchor = "top-left"
@@ -270,6 +272,18 @@ local function edit(n)
 	wl_note({ "unarchive", "--focus", n.path })
 end
 
+-- Rip it off the desktop: it stays in the archive, unopened.
+local function rip(n)
+	for i, m in ipairs(desk) do
+		if m.path == n.path then
+			table.remove(desk, i)
+			break
+		end
+	end
+	shell.redraw()
+	wl_note({ "desktop", "--off", n.path })
+end
+
 local function open_link(url)
 	if url:match("^https?://") or url:match("^mailto:") then
 		shell.run({ "xdg-open", url })
@@ -290,15 +304,29 @@ local function wobble(s)
 	return (h % 2001) / 1000 - 1
 end
 
--- The sheet's paper: a soft shadow, the paper turned by `angle`, an
--- overdue edge and tape. `t` (0-1) lifts it off the wallpaper.
+-- Where the tape sits, from the sheet's middle before it is turned.
+local function tape_spot(n)
+	return wobble(n.path .. "tape") * 20, -SH / 2 + 9
+end
+
+-- The sheet's paper: a soft shadow, the paper turned by `angle` and an
+-- overdue edge. `t` (0-1) lifts it off the wallpaper. The tape is a
+-- canvas of its own (`draw_tape`), so that it hovers by itself.
 local function draw_paper(c, n, bg, angle, t)
 	t = t or 0
 	local w, h = SW, SH
 	c:save()
 	c:translate(w / 2, h / 2)
-	-- Lifted, it straightens a little and its shadow spreads.
-	c:rotate(angle * (1 - 0.5 * t))
+	c:rotate(angle)
+	-- Lifted, it straightens a little, turning about its tape so that it
+	-- stays under it, and its shadow spreads.
+	local tx, ty = 0, 0
+	if tape then
+		tx, ty = tape_spot(n)
+	end
+	c:translate(tx, ty)
+	c:rotate(-0.5 * t * angle)
+	c:translate(-tx, -ty)
 	local spread, drop = 2 + 4 * t, 3 + 5 * t
 	for i = 4, 1, -1 do
 		local g = spread * i / 2
@@ -317,12 +345,34 @@ local function draw_paper(c, n, bg, angle, t)
 	if n.overdue then
 		c:rect({ x = -w / 2 + 8, y = -h / 2 + 8, w = 5, h = h - 16, fill = OVERDUE })
 	end
-	if tape then
+	c:restore()
+end
+
+-- The tape's canvas: its size, and where the tape's middle is in it.
+-- Room on the right and below for the peeled end; it stays above the
+-- sheet's text, so that clicks there still open the note.
+local TAPE_W, TAPE_H, TAPE_X = 68, 30, 34
+
+-- A strip of tape at (`x`, `y`), turned by `turn`. `t` (0-1) peels its
+-- right end off the paper.
+local function draw_tape(c, x, y, turn, t)
+	local peel = 26 * t
+	c:save()
+	c:translate(x, y)
+	c:rotate(turn)
+	-- What still sticks.
+	c:rect({ x = -30, y = -9, w = 60 - peel, h = 18, radius = 1, fill = alpha("#ffffff", 0.45) })
+	c:rect({ x = -30, y = -9, w = 60 - peel, h = 18, radius = 1, stroke = alpha("#ffffff", 0.25), width = 0.5 })
+	if peel > 0.5 then
+		-- The free end, its shadow on the paper, drooping as it comes
+		-- off; its sticky side catches more light.
 		c:save()
-		c:translate(wobble(n.path .. "tape") * 20, -h / 2 + 9)
-		c:rotate(wobble(n.path .. "tilt") * 0.06 - angle)
-		c:rect({ x = -30, y = -9, w = 60, h = 18, radius = 1, fill = alpha("#ffffff", 0.45) })
-		c:rect({ x = -30, y = -9, w = 60, h = 18, radius = 1, stroke = alpha("#ffffff", 0.25), width = 0.5 })
+		c:translate(30 - peel, -9)
+		c:rect({ x = 1 + 2 * t, y = 2 + 3 * t, w = peel, h = 18, radius = 1, fill = alpha("#000000", 0.1 * t) })
+		c:rotate(0.3 * t)
+		c:rect({ x = 0, y = 0, w = peel, h = 18, radius = 1, fill = alpha("#ffffff", 0.45 + 0.25 * t) })
+		c:rect({ x = 0, y = 0, w = peel, h = 18, radius = 1, stroke = alpha("#ffffff", 0.35), width = 0.5 })
+		c:line({ x1 = 0, y1 = 0, x2 = 0, y2 = 18, stroke = alpha("#000000", 0.12 * t), width = 1 })
 		c:restore()
 	end
 	c:restore()
@@ -398,6 +448,36 @@ local function content(n, fg)
 	return ui.col(col)
 end
 
+-- The tape over a sheet turned by `angle`, in a canvas of its own: it
+-- peels on hover, and a click rips the note off the desktop.
+local function tape_strip(n, angle)
+	local tx, ty = tape_spot(n)
+	local px = SW / 2 + tx * math.cos(angle) - ty * math.sin(angle)
+	local py = SH / 2 + tx * math.sin(angle) + ty * math.cos(angle)
+	local left, top = math.max(0, px - TAPE_X), math.max(0, py - 9)
+	local x, y = px - left, py - top
+	local turn = wobble(n.path .. "tilt") * 0.06
+	return ui.box({
+		padding = { top = top, left = left },
+		ui.canvas({
+			key = "tape:" .. n.path,
+			viewbox = { TAPE_W, TAPE_H },
+			width = TAPE_W,
+			height = TAPE_H,
+			frames = 12,
+			value = 0,
+			hover = 1,
+			transition = 220,
+			on_click = function()
+				rip(n)
+			end,
+			draw = function(c, t)
+				draw_tape(c, x, y, turn, t)
+			end,
+		}),
+	})
+end
+
 local function sheet(n, dark)
 	local bg, fg = paper(n.color, dark)
 	local angle = math.rad(tilt) * wobble(n.path)
@@ -428,6 +508,7 @@ local function sheet(n, dark)
 			padding = { 8 + 18 + (tape and 6 or 0), 8 + 18, 8 + 16, 8 + 18 + (n.overdue and 4 or 0) },
 			content(n, fg),
 		}),
+		tape and tape_strip(n, angle) or nil,
 	})
 end
 
