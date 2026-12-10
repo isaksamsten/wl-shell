@@ -4,8 +4,10 @@
 //! One show at a time. What a request while a show is on does is up to the
 //! program (`Daemon::busy`). A client that disconnects cancels its show.
 
+pub mod ask;
 pub mod ipc;
 pub mod listen;
+pub mod shared;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -15,8 +17,10 @@ use wl_shell_core::reexports::calloop::EventLoop;
 use wl_shell_core::{Core, Error, Program, Shell};
 use wl_shell_log::warn;
 
+pub use ask::{Answer, ask};
 pub use ipc::{Reply, Request};
 pub use listen::{Client, Incoming, Listener};
+pub use shared::SharedImage;
 
 /// How a show ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +127,11 @@ pub fn client_to(req: &impl Request, missing: &str) -> ExitCode {
             }
             Ok(Reply::Cancelled) => return ExitCode::FAILURE,
             Ok(Reply::Done) => return ExitCode::SUCCESS,
+            Ok(Reply::Shared(m)) => {
+                // The descriptor isn't for a terminal.
+                println!("{m}");
+                return ExitCode::SUCCESS;
+            }
             Ok(Reply::Error(m)) => return fail(&m),
             Err(e) => return fail(&format!("daemon: {e}")),
         }

@@ -1,9 +1,13 @@
-//! What `wl-wallpaper set`, `reset`, `get` and `reload` ask the daemon, in
-//! the shared line protocol (see `wl_shell_daemon::ipc`). Pure, unit
-//! tested.
+//! What `wl-wallpaper set`, `reset`, `get` and `reload` ask the daemon, and
+//! wl-expose's `snapshot`, in the shared line protocol (see
+//! `wl_shell_daemon::ipc`). Pure, unit tested.
 //!
 //! `set`, `reset` and `reload` are answered `done` (or an error); `get`
 //! with `picked` and one `<output-key>\t<path or color>` line per output.
+//! `snapshot` (with `output <key>`, and `have <token>` for the picture the
+//! client has) is answered `shared <token> <width> <height>` with the
+//! picture's memfd (see `wl_shell_daemon::shared` and snapshot.rs), or
+//! `done` if the client's is still good.
 
 use wl_shell_config::Scheme;
 use wl_shell_daemon::ipc::{Request, line, payload};
@@ -31,6 +35,12 @@ pub enum WallpaperRequest {
     Get { output: Option<String> },
     /// Read the config and the overrides again.
     Reload,
+    /// A picture of output `output`'s desktop (None: the only output),
+    /// unless it is still the one `have` names.
+    Snapshot {
+        output: Option<String>,
+        have: Option<String>,
+    },
 }
 
 fn parse_scheme(s: &str) -> Result<Scheme, String> {
@@ -72,6 +82,12 @@ impl Request for WallpaperRequest {
             } => line("reset", None) + &output(o) + &scheme(s),
             WallpaperRequest::Get { output: o } => line("get", None) + &output(o),
             WallpaperRequest::Reload => line("reload", None),
+            WallpaperRequest::Snapshot { output: o, have } => {
+                let have = have
+                    .as_deref()
+                    .map_or(String::new(), |t| line("have", Some(t)));
+                line("snapshot", None) + &output(o) + &have
+            }
         }
     }
 
@@ -94,9 +110,23 @@ impl Request for WallpaperRequest {
             }
             ("get", None, Nothing) => *self = Get { output: None },
             ("reload", None, Nothing) => *self = Reload,
-            ("output", p, Set { output, .. } | Reset { output, .. } | Get { output }) => {
+            ("snapshot", None, Nothing) => {
+                *self = Snapshot {
+                    output: None,
+                    have: None,
+                }
+            }
+            (
+                "output",
+                p,
+                Set { output, .. }
+                | Reset { output, .. }
+                | Get { output }
+                | Snapshot { output, .. },
+            ) => {
                 *output = Some(payload(p, text)?);
             }
+            ("have", p, Snapshot { have, .. }) => *have = Some(payload(p, text)?),
             ("scheme", p, Set { scheme, .. } | Reset { scheme, .. }) => {
                 *scheme = Some(parse_scheme(&payload(p, text)?)?);
             }
@@ -148,6 +178,14 @@ mod tests {
                 output: Some("eDP-1".into()),
             },
             Reload,
+            Snapshot {
+                output: Some("DP-1".into()),
+                have: Some("1a-ff".into()),
+            },
+            Snapshot {
+                output: None,
+                have: None,
+            },
         ] {
             assert_eq!(
                 WallpaperRequest::decode(req.encode().as_bytes()),
@@ -171,5 +209,7 @@ mod tests {
         assert!(bad("get\nget\nend\n"));
         assert!(bad("set x\nend\n"));
         assert!(bad("bogus\nend\n"));
+        assert!(bad("get\nhave x\nend\n"));
+        assert!(bad("snapshot\nscheme dark\nend\n"));
     }
 }

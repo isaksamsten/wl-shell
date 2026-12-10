@@ -1,11 +1,14 @@
 //! Full-screen layer surface: a card on an opaque background, with one
 //! subsurface per window thumbnail on it.
 //!
-//! The main surface shows the background color, or the background image
-//! blurred and tinted with it. Above it are the card's shadow, the card,
-//! which shows the background image (or the card color), and over the card
-//! a screenshot of the output. The two start at full size and shrink all the
-//! way into place over the blurred background. Everything else is in
+//! The main surface shows the background color, or the config's background
+//! image blurred and tinted with it. The card shows wl-wallpaper's picture
+//! of the output (its wallpaper and widgets) if it sent one, which the
+//! overlay waits for before mapping (`wait_for_wallpaper`), with the plain
+//! color around it; else the config's image. Above the main surface are
+//! the card's shadow, the card, and over the card a screenshot of the
+//! output. The two start at full size and shrink all the way into place
+//! over the background. Everything else is in
 //! `content`, a transparent subsurface that hides it all until the
 //! thumbnails start spreading out. With wp_alpha_modifier_v1, that starts
 //! early in the shrink, as the screenshot fades out and the thumbnails fade
@@ -43,6 +46,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -50,6 +54,7 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::{
     compositor::{FrameCallbackData, Region},
     dispatch2::Dispatch2,
+    globals::ProvidesBoundGlobal,
     shell::{
         WaylandSurface,
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface},
@@ -76,6 +81,7 @@ use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::toplevel::Toplevel;
 use wl_shell_core::windows::Placed;
 use wl_shell_core::{FrameClock, Shell};
+use wl_shell_daemon::SharedImage;
 use wl_shell_log::warn;
 use wl_shell_render::worker::PillRequest;
 use wl_shell_render::{Image, blur, icons, shadow, text};
@@ -624,9 +630,28 @@ pub struct Wallpaper {
     width: u32,
     height: u32,
     /// Holds the pixels, which the blurred backgrounds are made from.
-    pool: RefCell<RawPool>,
+    pixels: Pixels,
+    /// Whether it is also shown around the card, blurred and tinted (the
+    /// config's image); else the background color is.
+    backdrop: bool,
     /// Blurred backgrounds, most recently used first.
     blurred: RefCell<Vec<(BlurKey, WlBuffer)>>,
+}
+
+/// A wallpaper's pixels: decoded here, or wl-wallpaper's picture.
+enum Pixels {
+    Pool(RefCell<RawPool>),
+    Shared(SharedImage),
+}
+
+impl Pixels {
+    /// Read the first `len` bytes.
+    fn with_data<R>(&self, len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Pixels::Pool(pool) => f(&pool.borrow_mut().mmap()[..len]),
+            Pixels::Shared(img) => f(&img.data()[..len]),
+        }
+    }
 }
 
 /// What a blurred background was made for: output size, blur and tint.
@@ -646,7 +671,28 @@ impl Wallpaper {
             buffer,
             width: img.width,
             height: img.height,
-            pool: RefCell::new(pool),
+            pixels: Pixels::Pool(RefCell::new(pool)),
+            backdrop: true,
+            blurred: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// wl-wallpaper's picture of an output, shown from the memory it
+    /// shares: nothing is copied.
+    pub fn shared(g: &Globals, img: SharedImage, qh: &Qh) -> std::io::Result<Self> {
+        let shm = g.shm.bound_global().map_err(std::io::Error::other)?;
+        let pool = shm.create_pool(img.as_fd(), img.len() as i32, qh, Ignore);
+        let (w, h, stride) = (img.width as i32, img.height as i32, img.stride() as i32);
+        let format = wl_shm::Format::Argb8888;
+        let buffer = pool.create_buffer(0, w, h, stride, format, qh, Ignore);
+        // The buffer keeps the memory.
+        pool.destroy();
+        Ok(Self {
+            buffer,
+            width: img.width,
+            height: img.height,
+            pixels: Pixels::Shared(img),
+            backdrop: false,
             blurred: RefCell::new(Vec::new()),
         })
     }
@@ -674,16 +720,15 @@ impl Wallpaper {
             cache.insert(0, entry);
             return Ok(buffer);
         }
-        let img = {
-            let mut pool = self.pool.borrow_mut();
-            let len = self.width as usize * self.height as usize * 4;
+        let len = self.width as usize * self.height as usize * 4;
+        let img = self.pixels.with_data(len, |data| {
             let pixels = blur::Pixels {
                 width: self.width,
                 height: self.height,
-                data: &pool.mmap()[..len],
+                data,
             };
             blur::blurred(pixels, w, h, blur, tint)
-        };
+        });
         let buffer = shm_buffer(g, img.width, img.height, &img.data, Ignore, qh)?;
         cache.insert(0, (key, buffer.clone()));
         // Only the newest one can be attached: one overlay at a time.
@@ -826,6 +871,9 @@ pub struct Overlay {
     /// Opaque; the main surface's buffer without a wallpaper.
     background: WlBuffer,
     wallpaper: Option<Rc<Wallpaper>>,
+    /// wl-wallpaper's picture of the output is on its way: the overlay
+    /// doesn't map before it is in (or the deadline passes).
+    wallpaper_pending: bool,
     /// The card without a wallpaper.
     card_color: WlBuffer,
     /// Attached to `content` to show it.
@@ -1032,6 +1080,7 @@ impl Overlay {
             layer,
             background,
             wallpaper,
+            wallpaper_pending: false,
             card_color,
             transparent,
             placeholder,
@@ -1176,11 +1225,13 @@ impl Overlay {
         }
     }
 
-    /// Attach the main surface's buffer: the blurred wallpaper with the
-    /// background color over it, or the opaque background color.
+    /// Attach the main surface's buffer: the config's background image,
+    /// blurred, with the background color over it; or the opaque
+    /// background color (also around wl-wallpaper's picture, whose copy
+    /// would show the desktop's widgets twice).
     fn attach_background(&self) {
         let blurred = (self.wallpaper.as_ref())
-            .filter(|_| self.width > 0 && self.height > 0)
+            .filter(|wp| wp.backdrop && self.width > 0 && self.height > 0)
             .and_then(|wp| {
                 // In buffer pixels, so an unblurred one stays sharp.
                 let s = self.scale.max(1) as u32;
@@ -2169,6 +2220,34 @@ impl Overlay {
         self.maybe_map();
     }
 
+    /// wl-wallpaper was asked for its picture of the output: wait for it
+    /// (`set_wallpaper`) before mapping, at most until the deadline.
+    pub fn wait_for_wallpaper(&mut self) {
+        if !self.mapped {
+            self.wallpaper_pending = true;
+        }
+    }
+
+    /// wl-wallpaper's picture arrived (None: it didn't, and what the
+    /// config names stays): the card and the background show it, from
+    /// the map, or now if the deadline passed before it came.
+    pub fn set_wallpaper(&mut self, wallpaper: Option<Rc<Wallpaper>>) {
+        self.wallpaper_pending = false;
+        let Some(wallpaper) = wallpaper else {
+            return self.maybe_map();
+        };
+        // The old one goes once the new one is attached.
+        let _old = self.wallpaper.replace(wallpaper);
+        if self.mapped {
+            self.attach_background();
+            self.attach_card();
+            self.card.surface.commit();
+            self.layer.commit();
+        } else {
+            self.maybe_map();
+        }
+    }
+
     /// Map once configured, every capture knows its size (frames fill in
     /// as they arrive) and the screenshot is in, or the deadline passed.
     pub fn maybe_map(&mut self) {
@@ -2177,8 +2256,9 @@ impl Overlay {
         }
         let shot_ready =
             !self.awaiting_output && self.screenshot.as_ref().is_none_or(|s| s.frame.is_some());
-        if !self.deadline_passed && !(shot_ready && self.windows.iter().all(|w| w.capture.sized()))
-        {
+        let ready =
+            shot_ready && !self.wallpaper_pending && self.windows.iter().all(|w| w.capture.sized());
+        if !self.deadline_passed && !ready {
             return;
         }
         self.mapped = true;

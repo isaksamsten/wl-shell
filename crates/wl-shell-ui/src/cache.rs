@@ -288,13 +288,37 @@ pub fn shm_buffer<P: Program>(
     img: &Image,
     qh: &QueueHandle<Shell<P>>,
 ) -> std::io::Result<WlBuffer> {
+    Ok(shm_pool(g, img, qh)?.0)
+}
+
+/// `shm_buffer`, with its memory kept mapped, so what it shows can be read
+/// back without a copy (and without the memory a copy would take).
+pub fn shm_buffer_kept<P: Program>(
+    g: &Globals,
+    img: &Image,
+    qh: &QueueHandle<Shell<P>>,
+) -> std::io::Result<(WlBuffer, Kept)> {
+    let (buffer, pool) = shm_pool(g, img, qh)?;
+    let kept = Kept {
+        pool: std::cell::RefCell::new(pool),
+        width: img.width,
+        height: img.height,
+    };
+    Ok((buffer, kept))
+}
+
+fn shm_pool<P: Program>(
+    g: &Globals,
+    img: &Image,
+    qh: &QueueHandle<Shell<P>>,
+) -> std::io::Result<(WlBuffer, RawPool)> {
     let len = img.data.len();
     if len > i32::MAX as usize || len != img.width as usize * img.height as usize * 4 || len == 0 {
         return Err(std::io::Error::other("bad buffer size"));
     }
     let mut pool = RawPool::new(len, &g.shm).map_err(std::io::Error::other)?;
     pool.mmap()[..len].copy_from_slice(&img.data);
-    Ok(pool.create_buffer(
+    let buffer = pool.create_buffer(
         0,
         img.width as i32,
         img.height as i32,
@@ -302,7 +326,25 @@ pub fn shm_buffer<P: Program>(
         wl_shm::Format::Argb8888,
         Ignore,
         qh,
-    ))
+    );
+    Ok((buffer, pool))
+}
+
+/// The pixels of a buffer made by `shm_buffer_kept`: premultiplied BGRA,
+/// `width * 4` bytes a row.
+#[derive(Debug)]
+pub struct Kept {
+    pool: std::cell::RefCell<RawPool>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Kept {
+    /// Read the pixels.
+    pub fn with_data<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let len = self.width as usize * self.height as usize * 4;
+        f(&self.pool.borrow_mut().mmap()[..len])
+    }
 }
 
 /// A 1x1 buffer of an 0xRRGGBBAA color, for scaling with a viewport.

@@ -27,14 +27,14 @@ use wl_shell_core::spawn::{self, Output};
 use wl_shell_core::toplevel;
 use wl_shell_core::windows::Placed;
 use wl_shell_core::{Core, Program, Shell};
-use wl_shell_daemon::{Daemon, Outcome, Reply};
+use wl_shell_daemon::{Answer, Daemon, Outcome, Reply, SharedImage};
 use wl_shell_log::warn;
 use wl_shell_render::worker::Done;
 use wl_shell_render::{Image, icons};
 
 use crate::assets::Assets;
 use crate::config::Config;
-use crate::ipc::Request;
+use crate::ipc::{Request, SnapshotRequest, parse_snapshot};
 use crate::layout::Dir;
 use crate::overlay::{Overlay, Wallpaper};
 
@@ -52,6 +52,14 @@ pub struct Expose {
     wallpaper: Option<Rc<Wallpaper>>,
     /// The image path and mtime `wallpaper` was loaded from (or failed to).
     wallpaper_source: Option<(PathBuf, Option<SystemTime>)>,
+    /// wl-wallpaper's last picture of an output (its wallpaper and
+    /// widgets): the output's key, the picture's token, and the picture.
+    snapshot: Option<(String, String, Rc<Wallpaper>)>,
+    /// Counts shows, so an answer from wl-wallpaper for an earlier one
+    /// is told apart.
+    show_tag: u64,
+    /// The current show asked wl-wallpaper for its picture.
+    asked: bool,
     /// The worker thread for icons and titles, started with the daemon.
     assets: Option<Rc<Assets>>,
     /// The current overlay, while a show is in progress.
@@ -73,6 +81,9 @@ impl Expose {
             reloader: Reloader::load(explicit).map_err(|e| format!("config: {e}"))?,
             wallpaper: None,
             wallpaper_source: None,
+            snapshot: None,
+            show_tag: 0,
+            asked: false,
             assets: None,
             overlay: None,
             closing: None,
@@ -258,6 +269,95 @@ impl Expose {
             .as_ref()
             .is_some_and(|o| o.surface() == surface)
     }
+
+    /// Ask wl-wallpaper's daemon, if it runs, for its picture of
+    /// `output` (the overlay's), once per show and before it maps: the
+    /// overlay waits for it, and opens on the desktop as it looks.
+    fn ask_wallpaper(&mut self, core: &Core<Self>, output: &WlOutput) {
+        if self.asked || !self.config().wl_wallpaper {
+            return;
+        }
+        if self.overlay.as_ref().is_none_or(Overlay::mapped) {
+            return;
+        }
+        let Some(key) = core.output(output).map(|o| o.key) else {
+            return;
+        };
+        self.asked = true;
+        let have = (self.snapshot.as_ref())
+            .filter(|(k, ..)| *k == key)
+            .map(|(_, token, _)| token.clone());
+        let req = SnapshotRequest {
+            output: key.clone(),
+            have,
+        };
+        let tag = self.show_tag;
+        let asked =
+            wl_shell_daemon::ask(core, "wl-wallpaper", &req, move |e: &mut Self, core, a| {
+                e.wallpaper_answer(core, tag, &key, a);
+            });
+        // Not running: the config's background stays.
+        if asked.is_ok()
+            && let Some(overlay) = &mut self.overlay
+        {
+            overlay.wait_for_wallpaper();
+        }
+    }
+
+    /// wl-wallpaper answered for output `key`: keep its picture, and show
+    /// it if show `tag` is still on.
+    fn wallpaper_answer(&mut self, core: &Core<Self>, tag: u64, key: &str, answer: Answer) {
+        let wallpaper = match answer {
+            // Still the one kept.
+            Ok((Reply::Done, _)) => (self.snapshot.as_ref())
+                .filter(|(k, ..)| k == key)
+                .map(|(.., wp)| wp.clone()),
+            Ok((Reply::Shared(what), fds)) => match self.received(core, key, &what, fds) {
+                Ok(wp) => Some(wp),
+                Err(e) => {
+                    warn!("wl-wallpaper: {e}");
+                    None
+                }
+            },
+            Ok((Reply::Error(e), _)) => {
+                warn!("wl-wallpaper: {e}");
+                None
+            }
+            Ok((other, _)) => {
+                warn!("wl-wallpaper: unexpected answer {other:?}");
+                None
+            }
+            Err(e) => {
+                warn!("{e}");
+                None
+            }
+        };
+        if tag != self.show_tag {
+            return;
+        }
+        if let Some(overlay) = &mut self.overlay {
+            overlay.set_wallpaper(wallpaper);
+        }
+    }
+
+    /// wl-wallpaper's picture of output `key`, described by `what`, in
+    /// the memory `fds` brings: kept for next time.
+    fn received(
+        &mut self,
+        core: &Core<Self>,
+        key: &str,
+        what: &str,
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<Rc<Wallpaper>, String> {
+        let (token, w, h) = parse_snapshot(what)?;
+        let fd = fds.into_iter().next().ok_or("its picture didn't come")?;
+        let img = SharedImage::from_fd(fd, w, h).map_err(|e| format!("its picture: {e}"))?;
+        let wallpaper =
+            Wallpaper::shared(&core.g, img, &core.qh).map_err(|e| format!("its picture: {e}"))?;
+        let wallpaper = Rc::new(wallpaper);
+        self.snapshot = Some((key.to_string(), token, wallpaper.clone()));
+        Ok(wallpaper)
+    }
 }
 
 /// The key of `app_id`'s icon with `config`'s size, theme and shadow at
@@ -368,9 +468,9 @@ impl Program for Expose {
         }
     }
 
-    /// The overlay is on the focused output now: take its screenshot.
-    /// The overlay is on the focused output now: take its screenshot, and
-    /// open from where its windows are.
+    /// The overlay is on the focused output now: take its screenshot, ask
+    /// wl-wallpaper for its picture of it, and open from where its
+    /// windows are.
     fn surface_enter(&mut self, core: &mut Core<Self>, surface: &WlSurface, output: &WlOutput) {
         if let Some(overlay) = &mut self.overlay
             && overlay.surface() == surface
@@ -378,6 +478,7 @@ impl Program for Expose {
             let scale = core.output(output).map(|o| o.scale);
             overlay.entered(output, scale);
             overlay.set_starts(Self::windows_on(core, output));
+            self.ask_wallpaper(core, output);
         }
     }
 
@@ -539,6 +640,13 @@ impl Daemon for Expose {
         }
         self.overlay = Some(overlay);
         self.outcome = None;
+        self.show_tag += 1;
+        self.asked = false;
+        // On the only output, wl-wallpaper can be asked now; else once the
+        // overlay is known to be on one (`surface_enter`).
+        if let Some(output) = &only_output {
+            self.ask_wallpaper(core, output);
+        }
 
         let timeout = Duration::from_millis(req.timeout_ms.into());
         let token = core.timer(timeout, |expose: &mut Self, _| {

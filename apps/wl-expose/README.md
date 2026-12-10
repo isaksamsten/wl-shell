@@ -86,6 +86,7 @@ font-size = 14
 # window-event-stream = "..." # see "Opening from the windows"
 # close-command = "..."     # see "Closing windows"
 close-radius = 13           # close button radius, px
+wl-wallpaper = true         # see "The wallpaper"
 
 [appearance]
 mode = "auto"               # "auto" (follow the desktop), "dark" or "light"
@@ -122,6 +123,25 @@ title-background = "ffffffb3"
 Keys in `[appearance.dark]` and `[appearance.light]` override `[appearance]` for
 that color scheme. If you set a background image, `background` tints it. Set
 `background` to `00000000` to show the image without a tint.
+
+### The wallpaper
+
+When [wl-wallpaper](../wl-wallpaper/README.md)'s daemon runs, wl-expose
+shows its wallpaper, with its desktop widgets, instead of
+`background-image`. As the overview opens, it asks the daemon for a
+picture of the output it is on, as the desktop looks under the windows,
+and waits for it (at most `--timeout`). The screenshot then shrinks into
+the card and fades to that picture, so the desktop seems to zoom out
+while the windows spread over it. The widgets are still in it: a clock
+doesn't tick while the overview is open. Around the card is the plain
+`background` color (over black), not a copy of the picture, which would
+show the widgets twice; `background-blur` is for `background-image` only.
+
+The picture comes over the daemon's socket, in memory the two share. The
+daemon makes a new one only when the wallpaper or a widget changed since
+the last one, which wl-expose keeps. Without the daemon, or with
+`wl-wallpaper = false`, the background is `background-image` or
+`background`.
 
 ### Closing windows
 

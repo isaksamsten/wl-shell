@@ -10,3 +10,5 @@ license.workspace = true
 wl-shell-core.workspace = true
 wl-shell-log.workspace = true
 
+rustix = { workspace = true, features = ["fs", "mm", "net"] }
+

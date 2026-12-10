@@ -4,8 +4,9 @@
 //! payload escapes `\` as `\\` and newlines as `\n`. The client sends a
 //! request (the program's own lines) terminated by `end` and keeps the
 //! connection open: closing it cancels the show. The daemon answers with any
-//! number of `warn` lines and one final `picked`, `cancelled`, `done` or
-//! `error` line, then closes.
+//! number of `warn` lines and one final `picked`, `cancelled`, `done`,
+//! `shared` or `error` line, then closes. A `shared` line comes with a file
+//! descriptor (SCM_RIGHTS), which its payload describes (see `shared`).
 
 use std::path::PathBuf;
 
@@ -46,6 +47,9 @@ pub enum Reply {
     Cancelled,
     /// The request was taken; there is nothing to wait for.
     Done,
+    /// A file descriptor goes with this line; the payload says what it
+    /// is, in the program's terms.
+    Shared(String),
     Error(String),
 }
 
@@ -112,6 +116,7 @@ impl Reply {
             Reply::Picked(id) => line("picked", Some(id)),
             Reply::Cancelled => line("cancelled", None),
             Reply::Done => line("done", None),
+            Reply::Shared(m) => line("shared", Some(m)),
             Reply::Error(m) => line("error", Some(m)),
         }
     }
@@ -124,6 +129,7 @@ impl Reply {
             ("picked", pl) => Reply::Picked(p(pl)?),
             ("cancelled", None) => Reply::Cancelled,
             ("done", None) => Reply::Done,
+            ("shared", pl) => Reply::Shared(p(pl)?),
             ("error", pl) => Reply::Error(p(pl)?),
             _ => return Err(format!("unknown reply '{text}'")),
         })
@@ -203,6 +209,7 @@ mod tests {
             Reply::Picked("a\\b".into()),
             Reply::Cancelled,
             Reply::Done,
+            Reply::Shared("tok 3840 2160".into()),
             Reply::Error("no windows to show".into()),
         ] {
             let enc = r.encode();

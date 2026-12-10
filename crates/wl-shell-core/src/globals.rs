@@ -12,7 +12,7 @@ use smithay_client_toolkit::{
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::GlobalList,
-    protocol::{wl_buffer::WlBuffer, wl_shm::WlShm},
+    protocol::{wl_buffer::WlBuffer, wl_shm::WlShm, wl_shm_pool::WlShmPool},
 };
 use wayland_protocols::{
     ext::{
@@ -66,6 +66,8 @@ macro_rules! ignore_events {
 
 ignore_events!(
     WlShm,
+    // No events; pools made of memory another program shares.
+    WlShmPool,
     WlBuffer,
     WpViewporter,
     WpViewport,

@@ -8,11 +8,15 @@
 //! loop, such as wl-dock.
 
 use std::cell::RefCell;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IoSlice, Read, Write};
+use std::mem::MaybeUninit;
 use std::net::Shutdown;
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 use wl_shell_core::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
 use wl_shell_core::{Core, Error, Program};
@@ -36,6 +40,11 @@ impl Client {
         self.id
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(stream: UnixStream) -> Self {
+        Self { id: 0, stream }
+    }
+
     /// Send a reply that isn't the last (a warning). Best effort: replies
     /// are tiny, and a client that went away needs none.
     pub fn send(&self, reply: &Reply) {
@@ -45,6 +54,28 @@ impl Client {
     /// Send the final reply and close, which also ends the client's watch.
     pub fn answer(self, reply: Reply) {
         self.send(&reply);
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Send the final reply with `fd` attached (a `Reply::Shared`), and
+    /// close. The client gets its own copy of the descriptor.
+    pub fn answer_with_fd(self, reply: Reply, fd: BorrowedFd<'_>) {
+        let text = reply.encode();
+        let bytes = text.as_bytes();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let fds = [fd];
+        control.push(SendAncillaryMessage::ScmRights(&fds));
+        let iov = [IoSlice::new(bytes)];
+        // The line is short: it goes at once, the descriptor with its first
+        // byte.
+        match rustix::net::sendmsg(&self.stream, &iov, &mut control, SendFlags::NOSIGNAL) {
+            Ok(n) if n < bytes.len() => {
+                let _ = (&self.stream).write_all(&bytes[n..]);
+            }
+            Ok(_) => {}
+            Err(e) => warn!("reply: {e}"),
+        }
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 }

@@ -127,7 +127,7 @@ fn send(req: &DockRequest, timeout: Duration) -> Option<Output> {
                     return None;
                 }
             },
-            Ok(Reply::Done | Reply::Cancelled) => return None,
+            Ok(Reply::Done | Reply::Cancelled | Reply::Shared(_)) => return None,
             Ok(Reply::Error(m)) => {
                 warn!("{m}");
                 return None;

@@ -41,6 +41,7 @@
 //! `on_visible(false)`, and it ticks no more until they come again.
 
 use std::collections::{HashMap, HashSet};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -55,7 +56,7 @@ use wl_shell_config::desktop::DesktopScheme;
 use wl_shell_config::output::{Ident, Pattern};
 use wl_shell_config::{ConfigFile, Scheme, reload::mtime};
 use wl_shell_core::{Core, Program, Shell};
-use wl_shell_daemon::{Incoming, Listener, Reply};
+use wl_shell_daemon::{Incoming, Listener, Reply, SharedImage};
 use wl_shell_log::{info, warn};
 use wl_shell_lua::Frame;
 use wl_shell_lua::channel::{Activation, PopupEvent};
@@ -63,7 +64,7 @@ use wl_shell_render::Image;
 use wl_shell_render::ui::{self, BoxVariant, Kind as NodeKind};
 use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::IRect;
-use wl_shell_ui::cache::{color_buffer, shm_buffer};
+use wl_shell_ui::cache::{color_buffer, shm_buffer_kept};
 use wl_shell_ui::tree::{TreeStyle, TreeView, next_tag};
 
 use crate::config::{self, Config};
@@ -74,6 +75,7 @@ use crate::loader::{Blur, Key, Loaded, Loader};
 use crate::pointer::{self, DeskId, Pointer};
 use crate::resolve::{Source, Wallpaper, resolve};
 use crate::seen::Seen;
+use crate::snapshot::{self, Layer};
 use crate::state::{self, State, Value};
 use crate::surface::{Buffer, Content, Kind, OutputSurface, Shown, Staged};
 use crate::widgets::{self, Widgets};
@@ -684,8 +686,10 @@ impl WlWallpaper {
                 };
                 let buffer = Rc::new(Buffer {
                     wl: buffer,
+                    serial: next_tag(),
                     thumb: None,
                     glass: Some(Arc::new(glass)),
+                    pixels: None,
                 });
                 self.buffers.insert(content.clone(), Rc::downgrade(&buffer));
                 Some(buffer)
@@ -757,14 +761,16 @@ impl WlWallpaper {
             return; // superseded
         }
         let buffer = match loaded.result {
-            Ok(img) => shm_buffer(&core.g, &img, &core.qh).map_err(|e| e.to_string()),
+            Ok(img) => shm_buffer_kept(&core.g, &img, &core.qh).map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
         let buffer = match buffer {
-            Ok(buffer) => Rc::new(Buffer {
+            Ok((buffer, pixels)) => Rc::new(Buffer {
                 wl: buffer,
+                serial: next_tag(),
                 thumb: loaded.thumb,
                 glass: loaded.glass,
+                pixels: Some(pixels),
             }),
             Err(e) => {
                 // What is shown stays.
@@ -1198,6 +1204,8 @@ impl WlWallpaper {
                                 // Its own callbacks, which stop when it
                                 // is covered (seen.rs).
                                 view.set_own_frames(true);
+                                // For pictures of the desktop.
+                                view.set_keep_pixels(true);
                                 view.attach(&root);
                                 d.view = Some(view);
                                 d.view_id = next_tag();
@@ -1461,12 +1469,100 @@ impl WlWallpaper {
             let Incoming::Request { client, req } = incoming else {
                 continue;
             };
+            if let WallpaperRequest::Snapshot { output, have } = &req {
+                match self.snapshot(output.as_deref(), have.as_deref()) {
+                    Ok(Some((token, img))) => {
+                        let what = format!("{token} {} {}", img.width, img.height);
+                        client.answer_with_fd(Reply::Shared(what), img.as_fd());
+                    }
+                    Ok(None) => client.answer(Reply::Done),
+                    Err(e) => client.answer(Reply::Error(e)),
+                }
+                continue;
+            }
             let reply = {
                 let mut warn = |m: String| client.send(&Reply::Warn(m));
                 self.handle(core, req, &mut warn)
             };
             client.answer(reply.unwrap_or_else(Reply::Error));
         }
+    }
+
+    /// A picture of output `key`'s desktop (None: the only output), as it
+    /// shows now: its wallpaper with its widgets, at the wallpaper's
+    /// buffer size (snapshot.rs); with its token. None if `have` is its
+    /// token: the client's is still good.
+    fn snapshot(
+        &self,
+        key: Option<&str>,
+        have: Option<&str>,
+    ) -> Result<Option<(String, SharedImage)>, String> {
+        let out = match key {
+            Some(k) => (self.outs.iter())
+                .find(|o| o.key == k)
+                .or_else(|| (self.outs.iter()).find(|o| o.ident.name.as_deref() == Some(k)))
+                .ok_or_else(|| format!("no wallpaper on output {k:?}"))?,
+            None => match &self.outs[..] {
+                [out] => out,
+                _ => return Err("which output? (there are several)".into()),
+            },
+        };
+        let surface = (out.surfaces.iter())
+            .find(|s| s.kind == Kind::Wallpaper)
+            .ok_or_else(|| format!("no wallpaper on output {:?}", out.key))?;
+        let (Some(shown), Some((lw, _))) = (surface.shown(), surface.size) else {
+            return Err(format!("output {:?} shows nothing yet", out.key));
+        };
+        let (bw, bh) = shown.made_for;
+        // Buffer pixels per logical pixel.
+        let f = bw as f64 / lw.max(1) as f64;
+        let shots: Vec<_> = (out.desks.iter())
+            .filter_map(|d| Some((d.view.as_ref()?, d.at?)))
+            .flat_map(|(view, (x, y))| {
+                view.shots().into_iter().map(move |s| {
+                    let r = s.rect;
+                    let rect = ((x + r.x) * f, (y + r.y) * f, r.w * f, r.h * f);
+                    (s, rect)
+                })
+            })
+            .collect();
+        let made_of: Vec<_> = shots.iter().map(|(s, r)| (s.serial, *r)).collect();
+        let token = snapshot::token(shown.buffer.serial, (bw, bh), &made_of);
+        if have == Some(token.as_str()) {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let mut img = match (&shown.content, &shown.buffer.pixels) {
+            (_, Some(px)) if (px.width, px.height) == (bw, bh) => px.with_data(|data| Image {
+                width: bw,
+                height: bh,
+                data: data.to_vec(),
+            }),
+            (Content::Color(c), _) => snapshot::filled(bw, bh, *c),
+            (Content::Image(key), _) => snapshot::filled(bw, bh, key.color),
+        };
+        for (s, rect) in &shots {
+            s.pixels.with_data(|pixels| {
+                let layer = Layer {
+                    pixels,
+                    width: s.pixels.width,
+                    height: s.pixels.height,
+                    rect: *rect,
+                };
+                snapshot::draw(&mut img, &layer);
+            });
+        }
+        let shared = SharedImage::new(img.width, img.height, &img.data)
+            .map_err(|e| format!("picture of {:?}: {e}", out.key))?;
+        info!(
+            "picture of {}: {}x{}, {} layers, in {} ms",
+            out.key,
+            bw,
+            bh,
+            shots.len(),
+            start.elapsed().as_millis()
+        );
+        Ok(Some((token, shared)))
     }
 
     fn handle(
@@ -1554,6 +1650,7 @@ impl WlWallpaper {
                     (false, _) => Ok(Reply::Picked(lines.join("\n"))),
                 }
             }
+            WallpaperRequest::Snapshot { .. } => Err("snapshot: answered with a picture".into()),
             WallpaperRequest::Reload => {
                 self.reload_config(warn);
                 self.reload_state(warn);

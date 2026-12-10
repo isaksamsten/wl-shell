@@ -406,3 +406,12 @@ over it. When idle, the daemon draws nothing and wakes for nothing.
 
 The image files in use are watched: saving over one shows the new version.
 
+[wl-expose](../wl-expose/README.md) asks the daemon for a picture of an
+output as it opens (the `snapshot` request on its socket): the wallpaper
+as shown, with the widgets drawn over it where they are, at the
+wallpaper's buffer size. It is made only when asked, in a sealed memfd
+that goes with the answer, and not again while nothing on the output
+changed since the picture the client has. For it, the daemon keeps the
+wallpaper's and the widgets' buffers mapped: their own memory, not a
+copy.
+

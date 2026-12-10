@@ -47,6 +47,7 @@
 //! goes, from the timer), `on_submit` hears Enter. What the timer or the
 //! keys tell the plugin waits in `take_events`.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,12 +56,13 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEventKind};
-use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
+use wayland_client::{Proxy, QueueHandle, backend::ObjectId};
 
 use wl_shell_core::globals::Globals;
 use wl_shell_core::{Program, Shell};
 use wl_shell_log::warn;
+use wl_shell_render::Image;
 use wl_shell_render::ui::{self, Kind, PopupEvent, Swipe};
 use wl_shell_render::worker::Assets;
 
@@ -205,6 +207,17 @@ struct Layers {
     parent: WlSurface,
 }
 
+/// One layer of what a tree shows, for a picture of it
+/// (`TreeView::shots`).
+pub struct Shot<'a> {
+    /// Unique in the process to the buffer it is, which is new whenever
+    /// it changes (buffer IDs are reused; these never are).
+    pub serial: u64,
+    /// Where it is shown, logical pixels from the tree's origin.
+    pub rect: Rect,
+    pub pixels: &'a cache::Kept,
+}
+
 /// What to paint a tree with, besides the tree.
 #[derive(Clone)]
 pub struct TreeStyle {
@@ -289,6 +302,9 @@ pub struct TreeView<P: Program> {
     own_frames: bool,
     /// The next `present` asks for a frame callback.
     probe: bool,
+    /// With `set_keep_pixels`: the pixels of its buffers, and their
+    /// serials (`Shot::serial`), by buffer.
+    kept: Option<KeptMap>,
 }
 
 impl<P: Program> TreeView<P> {
@@ -354,6 +370,7 @@ impl<P: Program> TreeView<P> {
             outbox: Vec::new(),
             own_frames: false,
             probe: false,
+            kept: None,
         })
     }
 
@@ -964,7 +981,7 @@ impl<P: Program> TreeView<P> {
         let l = &mut layers.lives[i];
         l.wanted = None;
         l.time_due = r.time_due;
-        match cache::shm_buffer(&self.g, &r.image, &self.qh) {
+        match new_buffer(&self.g, &self.qh, &mut self.kept, &r.image) {
             Ok(buffer) => {
                 if let Some(old) = l.buffer.replace(buffer) {
                     self.stale.push(old);
@@ -981,7 +998,7 @@ impl<P: Program> TreeView<P> {
     }
 
     fn content_ready(&mut self, request: &ui::Request, r: &ui::Rendered) {
-        let buffer = match cache::shm_buffer(&self.g, &r.image, &self.qh) {
+        let buffer = match new_buffer(&self.g, &self.qh, &mut self.kept, &r.image) {
             Ok(buffer) => buffer,
             Err(e) => return warn!("tree buffer: {e}"),
         };
@@ -1107,8 +1124,9 @@ impl<P: Program> TreeView<P> {
         if !self.sheets.wants(tag) {
             return false;
         }
+        let (g, qh, kept) = (&self.g, &self.qh, &mut self.kept);
         let buffers = (sheet.images.iter())
-            .filter_map(|image| match cache::shm_buffer(&self.g, image, &self.qh) {
+            .filter_map(|image| match new_buffer(g, qh, kept, image) {
                 Ok(buffer) => Some(buffer),
                 Err(e) => {
                     warn!("tree frame buffer: {e}");
@@ -1753,8 +1771,60 @@ impl<P: Program> TreeView<P> {
     /// The parent was committed: the buffers it no longer shows go.
     pub fn flush(&mut self) {
         for buffer in self.stale.drain(..) {
+            if let Some(kept) = &mut self.kept {
+                kept.remove(&buffer.id());
+            }
             buffer.destroy();
         }
+    }
+
+    // -- pictures ------------------------------------------------------------
+
+    /// Keep the pixels of the buffers painted from now on, for `shots`
+    /// (wl-wallpaper's pictures of the desktop); they are the buffers'
+    /// own memory, kept mapped.
+    pub fn set_keep_pixels(&mut self, on: bool) {
+        if on != self.kept.is_some() {
+            self.kept = on.then(HashMap::new);
+        }
+    }
+
+    /// What it shows now, bottom first: the painted tree, then its live
+    /// layers and its canvases' frames as they are stacked. Only those
+    /// whose pixels are kept (`set_keep_pixels`).
+    pub fn shots(&self) -> Vec<Shot<'_>> {
+        let (Some(kept), Some(c), Some(layers)) = (&self.kept, &self.content, &self.layers) else {
+            return Vec::new();
+        };
+        let shot = |buffer: &WlBuffer, rect: Rect| {
+            (kept.get(&buffer.id())).map(|(serial, pixels)| Shot {
+                serial: *serial,
+                rect,
+                pixels,
+            })
+        };
+        let at = |r: ui::Rect| {
+            Rect::new(
+                (r.x as f64).round(),
+                (r.y as f64).round(),
+                (r.w as f64).round().max(1.0),
+                (r.h as f64).round().max(1.0),
+            )
+        };
+        let mut out: Vec<Shot> = shot(&c.buffer, Rect::new(0.0, 0.0, c.size.0, c.size.1))
+            .into_iter()
+            .collect();
+        let now = anim::now();
+        let lives = (layers.lives.iter())
+            .filter_map(|l| Some((l.part.index, l.buffer.as_ref()?, l.part.rect)));
+        let sheets = (self.sheets.layers.iter().enumerate()).filter_map(|(i, l)| {
+            let buffer = self.sheets.shown(i, &self.player, now)?;
+            Some((l.part.index, buffer, l.part.rect))
+        });
+        let mut above: Vec<_> = lives.chain(sheets).collect();
+        above.sort_by_key(|(index, ..)| *index);
+        out.extend(above.into_iter().filter_map(|(_, b, r)| shot(b, at(r))));
+        out
     }
 }
 
@@ -1764,10 +1834,28 @@ impl<P: Program> Drop for TreeView<P> {
         self.detach();
         self.stale.extend(self.sheets.drain());
         if let Some(c) = self.content.take() {
-            c.buffer.destroy();
+            self.stale.push(c.buffer);
         }
         self.flush();
     }
+}
+
+/// The kept pixels of a view's buffers, and their serials, by buffer.
+type KeptMap = HashMap<ObjectId, (u64, cache::Kept)>;
+
+/// A buffer of `img`, its pixels kept in `kept` if that is on.
+fn new_buffer<P: Program>(
+    g: &Globals,
+    qh: &QueueHandle<Shell<P>>,
+    kept: &mut Option<KeptMap>,
+    img: &Image,
+) -> std::io::Result<WlBuffer> {
+    let Some(kept) = kept else {
+        return cache::shm_buffer(g, img, qh);
+    };
+    let (buffer, pixels) = cache::shm_buffer_kept(g, img, qh)?;
+    kept.insert(buffer.id(), (next_tag(), pixels));
+    Ok(buffer)
 }
 
 fn button_enabled(tree: &ui::Node, key: &str, armed: bool) -> bool {

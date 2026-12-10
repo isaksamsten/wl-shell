@@ -2899,6 +2899,7 @@ dependencies = [
 name = "wl-shell-daemon"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "wl-shell-core",
  "wl-shell-log",
 ]

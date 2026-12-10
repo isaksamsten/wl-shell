@@ -70,6 +70,10 @@ pub struct Config {
     /// The close button's radius.
     #[serde(deserialize_with = "close_radius")]
     pub close_radius: u32,
+    /// With wl-wallpaper's daemon running, show its picture of the output
+    /// (the wallpaper and its desktop widgets) instead of
+    /// `background-image`.
+    pub wl_wallpaper: bool,
     pub appearance: Appearance,
 }
 
@@ -92,6 +96,7 @@ impl Default for Config {
             window_event_stream: None,
             close_command: None,
             close_radius: 13,
+            wl_wallpaper: true,
             appearance: Appearance::default(),
         }
     }
@@ -313,6 +318,7 @@ mod tests {
             close-command = "niri msg action close-window --id {id}"
             window-event-stream = "windows.sh"
             close-radius = 16
+            wl-wallpaper = false
 
             [appearance]
             mode = "light"
@@ -353,6 +359,7 @@ mod tests {
             Some("niri msg action close-window --id {id}")
         );
         assert_eq!(c.window_event_stream.as_deref(), Some("windows.sh"));
+        assert!(!c.wl_wallpaper);
         let look = c.close_look();
         assert_eq!(look.radius, 16);
         assert_eq!(
