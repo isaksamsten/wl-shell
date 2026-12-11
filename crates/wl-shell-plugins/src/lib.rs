@@ -491,7 +491,7 @@ mod tests {
     fn libraries_are_no_plugins() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         let libs = root.join(LIBRARIES);
-        for lib in ["anim", "mpris"] {
+        for lib in ["anim", "mpris", "backlight"] {
             assert!(libs.join(format!("{lib}.lua")).is_file(), "{lib}");
         }
         assert!(!libs.join("init.lua").exists() && !root.join("shell.lua").exists());

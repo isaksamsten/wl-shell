@@ -30,6 +30,7 @@
 -- notifications plugin (do not disturb).
 
 local ui, theme = shell.ui, shell.theme
+local backlight = require("shell.backlight")
 
 local P = {
 	topics = { "control.toggle", "control.open", "control.close", "control.quick", "notifications.dnd.changed" },
@@ -1337,81 +1338,30 @@ local function audio_start()
 	)
 end
 
--- -- brightness: /sys/class/backlight, set through logind ------------------------
+-- -- brightness: the shell.backlight library ------------------------------------
 
 K.LOGIND = "org.freedesktop.login1"
 K.LOGIND_PATH = "/org/freedesktop/login1"
 K.MANAGER = "org.freedesktop.login1.Manager"
 K.SESSION = "/org/freedesktop/login1/session/auto"
 K.SESSION_IFACE = "org.freedesktop.login1.Session"
-K.SYS = "/sys/class/backlight/"
 
-local light = { device = nil, max = nil, raw = nil, set_at = 0 }
+local light -- the backlight (shell.backlight), unless `brightness = false`
 
-local function light_number(file)
-	local text = shell.read(K.SYS .. light.device .. "/" .. file)
-	return text and tonumber(text:match("%d+"))
-end
-
-local function light_found(name)
-	light.device = name
-	light.max, light.raw = light_number("max_brightness"), light_number("brightness")
-	if not light.max or light.max <= 0 or not light.raw then
-		print("cannot read " .. K.SYS .. name)
-		light.device = nil
-		return
-	end
-	shell.watch(K.SYS .. name .. "/brightness", function()
-		-- Not while it is being set here: logind may not have caught up.
-		if shell.now() - light.set_at > 1 then
-			light.raw = light_number("brightness") or light.raw
-			soon()
-		end
-	end)
-	soon()
-end
-
-local function light_start(opt)
-	if opt == false then
-		return
-	elseif type(opt) == "string" and opt ~= "" then
-		light_found(opt)
-		return
-	end
-	local first
-	spawn({ "ls", K.SYS }, function()
-		if first then
-			light_found(first)
-		end
-	end, function(line)
-		first = first or (line ~= "" and line or nil)
-	end)
+local function light_on()
+	return light ~= nil and light.device ~= nil
 end
 
 -- The level, 0 to 1.
 local function light_level()
-	return light.device and clamp(light.raw / light.max, 0, 1) or 0
+	local l = light and light:level()
+	return l and l / 100 or 0
 end
 
 local function light_set(v)
-	if not light.device then
-		return
+	if light then
+		light:set(v * 100)
 	end
-	local value = math.max(1, math.floor(clamp(v, 0.01, 1) * light.max + 0.5))
-	light.raw, light.set_at = value, shell.now()
-	system:call({
-		dest = K.LOGIND,
-		path = K.SESSION,
-		iface = K.SESSION_IFACE,
-		method = "SetBrightness",
-		signature = "ssu",
-		args = { "backlight", light.device, value },
-		on_reply = function(_, err)
-			if err then
-				print("SetBrightness: " .. tostring(err))
-			end
-		end,
-	})
 end
 
 -- -- power profiles: power-profiles-daemon --------------------------------------
@@ -2362,10 +2312,10 @@ function P.popup()
 		width = 360,
 		popup_header(),
 		grid,
-		(out or light.device) and ui.col({
+		(out or light_on()) and ui.col({
 			gap = 4,
 			out and volume_row(out, "vol", false) or nil,
-			light.device and brightness_row() or nil,
+			light_on() and brightness_row() or nil,
 		}) or nil,
 	})
 end
@@ -2374,8 +2324,8 @@ function P.on_open()
 	for _, t in pairs(toggles) do
 		refresh_toggle(t)
 	end
-	if light.device and shell.now() - light.set_at > 1 then
-		light.raw = light_number("brightness") or light.raw
+	if light then
+		light:refresh()
 	end
 	shell.redraw()
 end
@@ -2425,7 +2375,7 @@ function Tile.state()
 	end
 	s.levels = {
 		vol = out and clamp(level(out) / opts.max_volume, 0, 1) or nil,
-		light = light.device and light_level() or nil,
+		light = light_on() and light_level() or nil,
 		bat = bat_present() and clamp(bat.Percentage / 100, 0, 1) or nil,
 		signal = s.net and s.net.strength and clamp(s.net.strength / 100, 0, 1) or nil,
 	}
@@ -3520,7 +3470,10 @@ function P.setup(o)
 	bt_start()
 	ppd_start()
 	bat_start()
-	light_start(o.brightness)
+	if o.brightness ~= false then
+		local device = type(o.brightness) == "string" and o.brightness or nil
+		light = backlight.open({ device = device, min = 1, watch = true }, soon)
+	end
 	if o.sound ~= false then
 		audio_start()
 	end

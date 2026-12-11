@@ -43,6 +43,10 @@ quick settings. The plugin comes with wl-shell, and does nothing until you add i
 A part whose source isn't there leaves its tiles and sections out or
 says so. For example, without NetworkManager there is no Wi-Fi tile.
 
+For brightness, volume and keyboard-light keys, add the
+[levels plugin](../levels/README.md). The sliders here follow what it
+sets, and the [osd plugin](../osd/README.md) shows each change.
+
 ## Install
 
 wl-shell's packages install this plugin to `/usr/share/wl-shell/plugins/`,

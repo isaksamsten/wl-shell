@@ -649,7 +649,7 @@ cp -r plugins/workspaces ~/.config/wl-shell/plugins/
 | [`workspaces`](../../plugins/workspaces/README.md)    | A workspace switcher for umbriel and niri (others by an adapter): a wheel of screens with the apps' icons; a popup of every workspace's strip; the wheel switches and scrolls |
 | [`control`](../../plugins/control/README.md)          | A control center: Wi-Fi, Bluetooth, sound, brightness and toggles                                            |
 | [`battery`](../../plugins/battery/README.md)          | The battery as a ring, with low-battery warnings                                                             |
-| [`brightness`](../../plugins/brightness/README.md)    | The backlight from your brightness keys, in an on-screen display                                             |
+| [`levels`](../../plugins/levels/README.md)            | Brightness, volume, microphone and keyboard-light keys                                                       |
 | [`osd`](../../plugins/osd/README.md)                  | System changes (volume, brightness…) in the on-screen display                                                |
 | [`agent`](../../plugins/agent/README.md)              | Claude Code and Codex permission prompts                                                                     |
 
@@ -1444,8 +1444,10 @@ in the plugin's own folder first, so a plugin in a folder names its helpers
 in full. Nothing is built in.
 
 The libraries that come with wl-shell are under `shell.`:
-[`shell.mpris`](#the-mpris-module) and `shell.anim` (spinners, rings,
-pulses and bars for animated canvases). They are files in
+[`shell.mpris`](#the-mpris-module), `shell.anim` (spinners, rings,
+pulses and bars for animated canvases) and `shell.backlight` (the
+screen's backlight, read from sysfs and set through logind; see the top
+of its file). They are files in
 `wl-shell/plugins/shell/`, installed with the plugins, and the same in
 every wl-shell program that runs plugins. A file of yours earlier on the
 search path replaces one (`~/.config/wl-shell/plugins/shell/anim.lua`

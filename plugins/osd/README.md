@@ -50,9 +50,9 @@ and add its table to your config:
 
 It is a background plugin. It needs no tile and nothing to pin.
 
-If you also use the [brightness plugin](../brightness/README.md), only one
-of the two should show brightness. Set `osd = false` in
-`[plugin.brightness]`, or turn `brightness` off here.
+To change the levels from your keys, pair it with the
+[levels plugin](../levels/README.md). It sets them, and this plugin
+shows them.
 
 ## Options
 
@@ -123,7 +123,7 @@ Other plugins can send it with `shell.emit('osd.show', { … })`.
   republishes the metadata) and only while it plays. A player followed
   anew doesn't show its current track.
 - **Brightness.** A write to the backlight's `brightness` file (logind,
-  `brightnessctl`, the brightness plugin) shows. A change the firmware
+  `brightnessctl`, the levels plugin) shows. A change the firmware
   makes by itself doesn't, since sysfs only tells inotify about writes.
 
 ## Troubleshooting
