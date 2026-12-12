@@ -57,7 +57,8 @@
 //!
 //! Messages (`emit`, `ask`) go to the `[plugin.<name>]` instances that
 //! take their topic, by name: an emit to every one, an ask to the first.
-//! A plugin's own messages don't come back to it. The dock keeps who
+//! A message doesn't come back to the state that sent it (an app's
+//! placement may message its plugin's own state). The dock keeps who
 //! waits for each open ask (`Asker`): a socket client (its reply comes
 //! out as `Effect::reply`) or a plugin (it gets it as `Replied`). A
 //! client that goes away cancels its ask (`cancel_ask`); a plugin that
@@ -1220,8 +1221,9 @@ impl Widgets {
                 message,
                 ask,
             } => {
-                // Not back to the plugin that sent it.
-                let own = plugin_instance(&message.from);
+                // Not back to the state that sent it (an app's placement
+                // of a plugin may message the plugin's own state).
+                let own = instance.clone();
                 match ask {
                     None => {
                         self.emit(message, Some(&own));

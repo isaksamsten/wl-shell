@@ -721,6 +721,7 @@ fn canvas_images() {
         h: 40.0,
         radius,
         opacity,
+        color: None,
     };
     let cmds = vec![
         image(ImageSource::App("firefox".into()), 5.0, 5.0, 0.0, 1.0),
@@ -771,6 +772,7 @@ fn canvas_pixels_hash_cheaply() {
         h: 1.0,
         radius: 0.0,
         opacity: 1.0,
+        color: None,
     };
     let printed = format!("{cmd:?}");
     assert!(

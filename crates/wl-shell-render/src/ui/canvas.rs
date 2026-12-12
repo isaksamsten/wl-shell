@@ -130,7 +130,8 @@ pub enum Cmd {
         align: TextAlign,
     },
     /// An image in the box (`x`, `y`, `w`, `h`), all of it showing
-    /// (centred, its aspect kept), cut round to `radius`.
+    /// (centred, its aspect kept), cut round to `radius`. A symbolic
+    /// icon takes `color` (default: the text's).
     Image {
         source: ImageSource,
         x: f32,
@@ -139,6 +140,7 @@ pub enum Cmd {
         h: f32,
         radius: f32,
         opacity: f32,
+        color: Option<Color>,
     },
 }
 
@@ -348,6 +350,7 @@ pub(crate) fn paint(
                 h,
                 radius,
                 opacity,
+                color,
             } => {
                 if *w <= 0.0 || *h <= 0.0 {
                     continue;
@@ -357,11 +360,11 @@ pub(crate) fn paint(
                 let Some(img) = image(source, px) else {
                     continue;
                 };
-                // Symbolic icons take the text's color.
+                // Symbolic icons take the text's color, or their own.
                 let tint = match source {
-                    ImageSource::Icon(name) if name.ends_with("-symbolic") => {
-                        Some(theme.get(super::tree::ThemeColor::Text))
-                    }
+                    ImageSource::Icon(name) if name.ends_with("-symbolic") => Some(
+                        color.map_or(theme.get(super::tree::ThemeColor::Text), |c| theme.rgba(c)),
+                    ),
                     _ => None,
                 };
                 let Some(src) = pixmap_of(&img, tint) else {

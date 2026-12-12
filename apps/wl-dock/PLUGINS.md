@@ -652,6 +652,7 @@ cp -r plugins/workspaces ~/.config/wl-shell/plugins/
 | [`levels`](../../plugins/levels/README.md)            | Brightness, volume, microphone and keyboard-light keys                                                       |
 | [`osd`](../../plugins/osd/README.md)                  | System changes (volume, brightness…) in the on-screen display                                                |
 | [`agent`](../../plugins/agent/README.md)              | Claude Code and Codex permission prompts                                                                     |
+| [`tray`](../../plugins/tray/README.md)                | A system tray (StatusNotifierItem): the watcher, a shelf of the apps' icons, their menus in a panel, and each app's item on its own tile |
 
 The plugins in [`plugins/`](../../plugins) are good starting points for
 your own.
@@ -930,7 +931,9 @@ wl-dock ask --topic build.confirm --set project=wl-shell < request.json
 - Plugins message each other with `shell.emit(topic, payload)` and
   `shell.ask(topic, payload, fn)`: `fn(out, nil)` gets the reply as it was
   given (a table stays a table), `fn(nil, why)` that there is none. A
-  plugin's own messages don't come back to it.
+  message doesn't come back to the state that sent it; an app's
+  placement of a plugin can message the plugin's `[plugin.<name>]`
+  state.
 
 A plugin that takes messages (or owns bus names) and is also a standalone
 widget runs once: its pinned `@name` uses the `[plugin.<name>]` table's
@@ -1571,6 +1574,13 @@ Values for the layout props:
   omitted if invalid. `pixels` can also be a tuple
   `{width, height, stride, has_alpha, bits, channels, bytes}` with RGB(A)8
   data in a Lua byte string. Raw pixels take precedence over `src`.
+- `shell.ui.argb(pixmaps, size)` turns a StatusNotifierItem's
+  `IconPixmap` (as D-Bus gives it: a list of `{ w, h, bytes }` in ARGB32,
+  network byte order, or one of them) into an image handle for `pixels`
+  (in `ui.image` and `c:image`), of the smallest that is at least `size`
+  pixels on its longer side, else the biggest. It returns `nil` when no
+  entry is sound (bytes not `w * h * 4` long, sides not 1–1024), and
+  never raises on data from the bus.
 - `ui.time{ at = t }` takes Unix seconds (such as `shell.now()`) and shows
   `now`, `2 min`, a local time, `Yesterday`, or a date. The dock updates it
   without calling the plugin or requiring `shell.redraw()`.
@@ -1730,7 +1740,7 @@ pointing down. Angles are in radians, clockwise. A canvas can hold at most
 | `c:arc{x, y, r, from, to, pie}`                                      | An arc from `from` to `to` (radians from 3 o'clock); with `pie = true`, closed through the center                                                                                                                                                                            |
 | `c:path{d = 'M 0 0 L 10 10 Z'}`                                      | SVG path data (relative commands and arcs too)                                                                                                                                                                                                                               |
 | `c:text{'12', x, y, size, color, bold, align}`                       | One line of text. Its `align` edge and vertical middle are at (`x`, `y`). `size` defaults to 12. It moves and scales with the transform but doesn't rotate                                                                                                                   |
-| `c:image{app \| icon \| src \| pixels, x, y, w, h, radius, opacity}` | An image in the box, all of it showing and turned with the transform: `app`, a desktop entry's icon; `icon`, a theme icon (a `-symbolic` one in the text color); `src`, a local file (not a URL: a canvas is painted once); `pixels`, a D-Bus image. Exactly one of the four |
+| `c:image{app \| icon \| src \| pixels, x, y, w, h, radius, opacity}` | An image in the box, all of it showing and turned with the transform: `app`, a desktop entry's icon; `icon`, a theme icon (a `-symbolic` one in the text color, or in `color`); `src`, a local file (not a URL: a canvas is painted once); `pixels`, a D-Bus image. Exactly one of the four |
 | `c:save()`, `c:restore()`                                            | Push and pop the transform                                                                                                                                                                                                                                                   |
 | `c:translate(x, y)`, `c:rotate(a)`, `c:scale(x[, y])`                | Transform what comes next                                                                                                                                                                                                                                                    |
 

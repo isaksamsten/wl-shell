@@ -42,6 +42,66 @@ const MAX_FRAME_COMMANDS: usize = 4 * MAX_COMMANDS;
 pub(crate) struct Pixels(pub Arc<Image>);
 impl UserData for Pixels {}
 
+/// The largest side `ui.argb` takes.
+const MAX_ARGB_SIDE: i64 = 1024;
+
+/// `ui.argb(pixmaps, size)`: a StatusNotifierItem's `IconPixmap` (a list
+/// of `{ w, h, bytes }`, ARGB32 in network byte order, or one of them)
+/// as an image handle, of the smallest that is at least `size` pixels on
+/// its longer side, else the biggest. `nil` if no entry is a sound image:
+/// what comes from the bus never raises, only a bad argument does.
+fn argb(lua: &Lua, (list, size): (Table, Option<f64>)) -> mlua::Result<Option<AnyUserData>> {
+    let entry = |t: &Table| -> Option<(i64, i64, mlua::LuaString)> {
+        let w = match t.raw_get::<Value>(1).ok()? {
+            Value::Integer(w) => w,
+            Value::Number(n) if n.fract() == 0.0 => n as i64,
+            _ => return None,
+        };
+        let h = match t.raw_get::<Value>(2).ok()? {
+            Value::Integer(h) => h,
+            Value::Number(n) if n.fract() == 0.0 => n as i64,
+            _ => return None,
+        };
+        let Value::String(bytes) = t.raw_get::<Value>(3).ok()? else {
+            return None;
+        };
+        let sides = 1..=MAX_ARGB_SIDE;
+        (sides.contains(&w) && sides.contains(&h) && bytes.as_bytes().len() as i64 == w * h * 4)
+            .then_some((w, h, bytes))
+    };
+    // One pixmap, or a list of them.
+    let mut found = Vec::new();
+    if matches!(list.raw_get::<Value>(1)?, Value::Table(_)) {
+        for v in list.sequence_values::<Value>() {
+            if let Ok(Value::Table(t)) = v
+                && let Some(e) = entry(&t)
+            {
+                found.push(e);
+            }
+        }
+    } else if let Some(e) = entry(&list) {
+        found.push(e);
+    }
+    let side = |e: &(i64, i64, mlua::LuaString)| e.0.max(e.1);
+    let want = size.filter(|s| s.is_finite()).unwrap_or(f64::INFINITY);
+    let best = (found.iter())
+        .filter(|e| side(e) as f64 >= want)
+        .min_by_key(|e| side(e))
+        .or_else(|| found.iter().max_by_key(|e| side(e)));
+    let Some((w, h, bytes)) = best else {
+        return Ok(None);
+    };
+    // A R G B to R G B A.
+    let rgba = (bytes.as_bytes().as_chunks::<4>().0.iter())
+        .flat_map(|[a, r, g, b]| [*r, *g, *b, *a])
+        .collect::<Vec<u8>>();
+    let (w, h) = (*w as i32, *h as i32);
+    match Image::from_pixels((w, h, w * 4, true, 8, 4), rgba.into_iter()) {
+        Some(img) => lua.create_userdata(Pixels(Arc::new(img))).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Add `ns.ui` and `ns.theme`.
 pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
     let ui = lua.create_table()?;
@@ -62,7 +122,8 @@ pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
     )
     .set_name("=ui")
     .call::<()>((ui.clone(), kinds))?;
-    ns.set("ui", ui)?;
+    ns.set("ui", ui.clone())?;
+    ui.set("argb", lua.create_function(argb)?)?;
     let theme = lua.create_table()?;
     for (name, _) in ThemeColor::ALL {
         theme.set(name, name)?;
@@ -1139,6 +1200,7 @@ impl UserData for Recorder {
                 h: p.f32("h").map_err(e)?.unwrap_or(0.0).max(0.0),
                 radius: p.f32("radius").map_err(e)?.unwrap_or(0.0).max(0.0),
                 opacity: p.f32("opacity").map_err(e)?.unwrap_or(1.0).clamp(0.0, 1.0),
+                color: p.color("color").map_err(e)?,
             })
         });
     }
@@ -1293,7 +1355,7 @@ mod tests {
         };
         let cmds = record_one(
             "c:image{ app = 'firefox', x = 30, y = 40, w = 26, h = 26 }
-             c:image{ icon = 'mail-unread-symbolic', w = 10, h = 10, radius = 2, opacity = 0.5 }
+             c:image{ icon = 'mail-unread-symbolic', w = 10, h = 10, radius = 2, opacity = 0.5, color = '#ffffff' }
              c:image{ src = '~/a.png', w = 10, h = 10 }
              c:image{ pixels = { 1, 1, 4, true, 8, 4, '\\1\\2\\3\\4' }, w = 10, h = 10 }",
         )
@@ -1308,12 +1370,13 @@ mod tests {
                 h: 26.0,
                 radius: 0.0,
                 opacity: 1.0,
+                color: None,
             }
         );
         assert!(matches!(
             &cmds[1],
-            Cmd::Image { source: canvas::ImageSource::Icon(n), radius: 2.0, opacity: 0.5, .. }
-                if n == "mail-unread-symbolic"
+            Cmd::Image { source: canvas::ImageSource::Icon(n), radius: 2.0, opacity: 0.5, color: Some(c), .. }
+                if n == "mail-unread-symbolic" && *c == Color::parse("#ffffff").unwrap()
         ));
         assert!(matches!(
             &cmds[2],
@@ -1329,6 +1392,86 @@ mod tests {
         assert!(err("c:image{ app = 'a', icon = 'b' }").contains("exactly one"));
         assert!(err("c:image{ src = 'https://example.com/a.png' }").contains("local"));
         assert!(err("c:image{ pixels = 3 }").contains("pixels"));
+    }
+
+    #[test]
+    fn argb_pixmaps_become_image_handles() {
+        let (lua, _, _) = build("return nil");
+        // The image a handle holds, or None for nil.
+        let image = |code: &str| -> Option<Arc<Image>> {
+            match lua.load(code).eval::<Value>().unwrap() {
+                Value::Nil => None,
+                Value::UserData(u) => Some(u.borrow::<Pixels>().unwrap().0.clone()),
+                v => panic!("{v:?}"),
+            }
+        };
+        // Opaque red, then half-transparent blue: premultiplied B G R A.
+        let two =
+            image("return shell.ui.argb({ { 2, 1, '\\255\\255\\0\\0\\128\\0\\0\\255' } }, 22)")
+                .unwrap();
+        assert_eq!((two.width, two.height), (2, 1));
+        assert_eq!(two.data, [0, 0, 255, 255, 128, 0, 0, 128]);
+        // One pixmap alone is a list of one.
+        let one = image("return shell.ui.argb({ 1, 1, '\\255\\0\\255\\0' })").unwrap();
+        assert_eq!(one.data, [0, 255, 0, 255]);
+        // The smallest at least as big as asked, else the biggest.
+        lua.load(
+            "function sizes(...)
+               local out = {}
+               for _, n in ipairs({ ... }) do out[#out + 1] = { n, n, string.rep('\\255', n * n * 4) } end
+               return out
+             end",
+        )
+        .exec()
+        .unwrap();
+        let width = |code: &str| image(code).map(|i| i.width);
+        assert_eq!(
+            width("return shell.ui.argb(sizes(16, 64, 32), 24)"),
+            Some(32)
+        );
+        assert_eq!(
+            width("return shell.ui.argb(sizes(16, 64, 32), 32)"),
+            Some(32)
+        );
+        assert_eq!(width("return shell.ui.argb(sizes(16, 22), 48)"), Some(22));
+        assert_eq!(width("return shell.ui.argb(sizes(16, 22))"), Some(22));
+        // Bad data from the bus: nil, or left out.
+        assert_eq!(width("return shell.ui.argb({}, 16)"), None);
+        assert_eq!(
+            width("return shell.ui.argb({ { 2, 2, 'short' } }, 16)"),
+            None
+        );
+        assert_eq!(width("return shell.ui.argb({ { 0, 0, '' } }, 16)"), None);
+        assert_eq!(
+            width("return shell.ui.argb({ { 2000, 1, string.rep('x', 8000) } }, 16)"),
+            None
+        );
+        assert_eq!(
+            width(
+                "local s = sizes(8) s[2] = { 'x' } s[3] = { 4, 4, 'bad' } return shell.ui.argb(s, 16)"
+            ),
+            Some(8)
+        );
+        // A bad argument is an error.
+        assert!(lua.load("return shell.ui.argb('nope', 16)").exec().is_err());
+        assert!(lua.load("return shell.ui.argb({}, {})").exec().is_err());
+        // Trees and canvases take the handle.
+        let (_lua, tree, _) = build(
+            "local px = shell.ui.argb({ 1, 1, '\\255\\0\\0\\255' }, 16)
+             return shell.ui.col{
+               shell.ui.image{ pixels = px, width = 22, height = 22 },
+               shell.ui.canvas{ draw = function(c) c:image{ pixels = px, x = 30, y = 30, w = 40, h = 40 } end },
+             }",
+        );
+        let tree = tree.unwrap().unwrap();
+        assert!(
+            matches!(&tree.children[0].kind, Kind::Image { pixels: Some(p), .. } if p.width == 1)
+        );
+        assert!(matches!(
+            &tree.children[1].kind,
+            Kind::Canvas { commands, .. }
+                if matches!(&commands[0], Cmd::Image { source: canvas::ImageSource::Pixels(_), .. })
+        ));
     }
 
     #[test]
@@ -1541,8 +1684,10 @@ mod tests {
         );
         assert!(err("return shell.ui.grid{ columns = 0 }").contains("columns"));
         assert!(
-            err("local t = shell.ui.col{} for i = 1, 6000 do t[i] = shell.ui.spacer{} end return t")
-                .contains("nodes")
+            err(
+                "local t = shell.ui.col{} for i = 1, 6000 do t[i] = shell.ui.spacer{} end return t"
+            )
+            .contains("nodes")
         );
         // nil: no tree.
         assert_eq!(build("return nil").1, Ok(None));
