@@ -783,7 +783,12 @@ fn banners_and_areas() {
               shell.banner.close('n-2')
             end
           end,
-          banner = function(key)
+          banner = function(key, ctx)
+            if ctx.vertical then
+              assert(ctx.position == 'left' or ctx.position == 'right')
+              return shell.ui.progress{ orientation = 'vertical', value = 0.5 }
+            end
+            assert(ctx.position == 'bottom')
             return shell.ui.button{ key = 'x', label = key,
                                    on_click = function() log[#log + 1] = 'click ' .. key end }
           end,
@@ -832,6 +837,13 @@ fn banners_and_areas() {
     };
     assert!(tree(View::Banner("n-1".into())).is_some());
     assert!(tree(View::Banner("n-2".into())).is_some());
+    for view in [View::LeftBanner, View::RightBanner] {
+        let bar = tree(view("n-1".into())).unwrap();
+        assert!(matches!(
+            bar.kind,
+            wl_shell_lua::ui::Kind::Progress { vertical: true, .. }
+        ));
+    }
     assert!(tree(View::Area("perm".into())).is_some());
     assert!(tree(View::Banner("never".into())).is_none());
     let click = |key: &str| {

@@ -969,7 +969,7 @@ end
 
 -- -- drawing --------------------------------------------------------------------------
 
-function P.banner()
+function P.banner(_, ctx)
 	if not cur then
 		return nil
 	end
@@ -977,6 +977,23 @@ function P.banner()
 	local icon = cur.image and ui.image({ src = cur.image, width = 28, height = 28, radius = 4, fit = "cover" })
 		or ui.icon({ name = cur.icon, size = 20, opacity = dim })
 	if cur.value then
+		if ctx and ctx.vertical then
+			return ui.col({
+				align = "center",
+				gap = 10,
+				ui.text({ cur.text, width = 48, align = "center", max_lines = 1 }),
+				ui.progress({
+					key = "level:" .. cur.kind,
+					orientation = "vertical",
+					value = cur.value,
+					transition = 120,
+					grow = true,
+					width = 12,
+					opacity = dim,
+				}),
+				icon,
+			})
+		end
 		return ui.row({
 			gap = 12,
 			align = "center",

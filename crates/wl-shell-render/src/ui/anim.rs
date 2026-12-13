@@ -637,6 +637,7 @@ mod tests {
         assert_eq!(p.t(&ring(0.9), 10.01), 0.9);
         assert_eq!(p.due(&spinner(0.0), 10.5, 0.01), None);
         let mut bar = Node::new(Kind::Progress {
+            vertical: false,
             value: 0.0,
             max: 1.0,
             live: None,

@@ -635,6 +635,7 @@ pub enum Kind {
         enabled: bool,
     },
     Progress {
+        vertical: bool,
         value: f64,
         max: f64,
         live: Option<Live>,

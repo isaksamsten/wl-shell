@@ -262,6 +262,13 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
             };
             s.flex_shrink = 0.0;
         }
+        Kind::Progress { vertical: true, .. } => {
+            s.size.width = Dimension::length(PROGRESS_HEIGHT);
+            s.min_size.height = LengthPercentageAuto::length(40.0);
+            if !row_parent {
+                s.size.height = Dimension::length(120.0);
+            }
+        }
         Kind::Progress { .. } => {
             s.size.height = Dimension::length(PROGRESS_HEIGHT);
             s.min_size.width = LengthPercentageAuto::length(40.0);

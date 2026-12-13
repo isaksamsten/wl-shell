@@ -733,12 +733,12 @@ impl State {
     /// The set of the open banners' or areas' keys.
     fn open_views(&self, view: &View) -> &Mutex<BTreeSet<String>> {
         match view {
-            View::Banner(_) => &self.host.banners,
+            View::Banner(_) | View::LeftBanner(_) | View::RightBanner(_) => &self.host.banners,
             View::Area(_) => &self.host.areas,
         }
     }
 
-    /// A banner's or an area's tree: `banner(key)` or `area(key)`; None
+    /// A banner's or an area's tree: `banner(key, ctx)` or `area(key)`; None
     /// without the hook, or once it is closed. Its handlers replace the
     /// last tree's of the same.
     pub fn tree(&self, view: &View) -> Outcome<Option<Node>> {
@@ -750,9 +750,21 @@ impl State {
         }
         self.enter(view.kind(), || {
             let mut builder = Builder::new(&self.lua)?;
-            let tree = builder
-                .root(f.call::<Value>(view.key())?)
-                .map_err(mlua::Error::runtime)?;
+            let value = match view {
+                View::Area(key) => f.call::<Value>(key.as_str())?,
+                _ => {
+                    let position = match view {
+                        View::LeftBanner(_) => "left",
+                        View::RightBanner(_) => "right",
+                        _ => "bottom",
+                    };
+                    let ctx = self.lua.create_table()?;
+                    ctx.set("position", position)?;
+                    ctx.set("vertical", position != "bottom")?;
+                    f.call::<Value>((view.key(), ctx))?
+                }
+            };
+            let tree = builder.root(value).map_err(mlua::Error::runtime)?;
             let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
             handlers.set(view.handlers(), builder.handlers())?;
             Ok(tree)
@@ -779,7 +791,14 @@ impl State {
         }
         let forget = (|| -> mlua::Result<()> {
             let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
-            handlers.set(view.handlers(), Value::Nil)
+            if let View::Area(_) = view {
+                handlers.set(view.handlers(), Value::Nil)
+            } else {
+                for banner in [View::Banner, View::LeftBanner, View::RightBanner] {
+                    handlers.set(banner(view.key().into()).handlers(), Value::Nil)?;
+                }
+                Ok(())
+            }
         })();
         if let Err(e) = forget {
             return Outcome::Error(format!("{}: {e}", view.closed_hook()));

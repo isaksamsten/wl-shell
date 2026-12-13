@@ -1039,16 +1039,23 @@ countdown = false`) leaves it out.
   card outside any node does nothing: wrap the tree in a plain
   `ui.button` for that (a notification's default action).
 - Banners end with the state that showed them. At most 32 per plugin.
+- `banner(key, ctx)` receives `ctx.position` (`'bottom'`, `'left'` or
+  `'right'`) and `ctx.vertical` (true on either side). The dock can ask
+  for one tree per distinct edge across outputs. The key stays first;
+  hooks that don't need the context can ignore it.
 - **OSD.** `kind = 'osd'` makes an on-screen display, for a brightness
   or volume key: it shows at once in a slot of its own, the first in the
-  stack's column (just above a bottom dock's panel, centered; at the
-  bottom of the column beside a side dock), and the cards move past it
-  while it shows. It never counts toward `max` and never waits. One shows
+  stack's column (centered above a bottom dock or alongside a side dock).
+  On a side dock, `align` places the slot at the panel's top, center or
+  bottom. Cards stack below a `start` slot and above the other two.
+  An OSD containing a vertical progress bar uses its tree's width and
+  `[osd] length` for its height, including padding. Other OSDs use
+  `[osd] width`. It never counts toward `max` and never waits. One shows
   at a time: an OSD with another key (from any plugin) takes the slot,
   changing only the tree, and the old one hears `'replaced'`. Shown again
   with its key, its tree changes and its time starts over; nothing moves.
   Its timeout is 1500 ms by default; `priority` and `countdown` are
-  errors. It fades in rising a little and fades out where it is, with no
+  errors. It slides in from the dock and fades out in place, with no
   `×`, swipe, countdown or `+N`. It takes the pointer only if its tree
   has handlers (a slider, a button), and then pauses while hovered; a
   plain level indicator lets clicks through. It never reveals the dock.
@@ -1056,7 +1063,13 @@ countdown = false`) leaves it out.
 ```lua
 shell.banner.show{ key = 'brightness', kind = 'osd' }
 
-function P.banner(key)
+function P.banner(key, ctx)
+  if ctx.vertical then
+    return ui.col{ align = 'center', gap = 10,
+      ui.text(string.format('%.0f%%', level * 100)),
+      ui.progress{ orientation = 'vertical', value = level, grow = true },
+      ui.icon{ name = 'display-brightness-symbolic' } }
+  end
   return ui.row{ gap = 10, ui.icon{ name = 'display-brightness-symbolic' },
     ui.progress{ value = level } }
 end
@@ -1070,7 +1083,9 @@ output = "focused"      # "focused" (the focused output's dock), "all", or an ou
 countdown = true        # A bar shows a banner's time left (unless it says otherwise)
 
 [osd]
-width = 260             # px; 120–800. An OSD's own width
+width = 260             # Horizontal card width, px; 120–800
+length = 260            # Vertical card height, px; 160–800
+align = "center"        # Side docks: "start", "center" or "end"
 ```
 
 ### Areas
@@ -1199,7 +1214,7 @@ All hooks are optional. A plugin needs at least one of `icon`, `label`,
 | `on_app()`                   | `shell.app` gained names (see above)                             |                                                                            |
 | `on_message(msg, reply)`     | A message on one of its `topics` (see [Messages](#messages))    | `msg`: `topic`, `payload`, `meta`, `from`; `reply`: for an ask, else `nil` |
 | `on_cancel(id)`              | The client of an ask it hasn't answered went away               | `id`: the ask's `reply.id`                                                 |
-| `banner(key)`                | When a banner shows, and after `shell.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet             |
+| `banner(key, ctx)`           | When a banner shows, and after `shell.redraw()`                  | Its tree (see [Banners](#banners)); `nil`: it doesn't show yet             |
 | `area(key)`                  | When an area opens, and after `shell.redraw()`                   | Its tree (see [Areas](#areas))                                             |
 | `on_banner_closed(key, why)` | A banner went by itself                                         | `why`: `'timeout'`, `'dismissed'` or `'replaced'` (an OSD: `'timeout'` or `'replaced'`) |
 | `on_area_closed(key, why)`   | An area went by itself                                          | `why`: `'dismissed'` or `'replaced'`                                       |
@@ -1543,7 +1558,7 @@ color`. A tree may have at most 5000 nodes and be at most 64 levels deep.
 | `ui.button{}`          | `label`, `icon`, `variant` (`plain` (default), `filled`, `ghost`), `enabled`, `selected`, `tooltip`, `on_click`. Children go after the icon and label                                                                                             |
 | `ui.slider{}`          | `value`, `min` (0), `max` (1), `enabled`, `live`, `on_change`, `on_commit`                                                                                                                                                                        |
 | `ui.toggle{}`          | `value` (boolean), `enabled`, `on_change`                                                                                                                                                                                                         |
-| `ui.progress{}`        | `value`, `max` (1), `live`                                                                                                                                                                                                                        |
+| `ui.progress{}`        | `value`, `max` (1), `live`, `transition` (ms), `indeterminate`, `orientation` (`'horizontal'` by default, or `'vertical'` to fill from the bottom) |
 | `ui.input{}`           | A one-line text field. `value`, `placeholder`, `secret` (bullets, never copied), `enabled`, `autofocus`, `on_change`, `on_submit`. See [Text input](#text-input)                                                                                   |
 
 Values for the layout props:

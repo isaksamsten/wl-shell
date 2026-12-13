@@ -192,7 +192,11 @@ fn interval(part: &ui::LivePart, scale: i32) -> Option<f64> {
     if live.rate == 0.0 || !live.rate.is_finite() {
         return None;
     }
-    let px = (part.rect.w as f64 * scale as f64).max(1.0);
+    let length = match part.node.kind {
+        Kind::Progress { vertical: true, .. } => part.rect.h,
+        _ => part.rect.w,
+    };
+    let px = (length as f64 * scale as f64).max(1.0);
     let per_px = (hi - lo).abs() / px;
     Some((per_px / live.rate.abs()).clamp(LIVE_FASTEST, LIVE_SLOWEST))
 }
@@ -1996,6 +2000,7 @@ mod tests {
         // Not live: not a layer that moves.
         let mut still = seek(200.0, 1.0);
         still.node.kind = Kind::Progress {
+            vertical: false,
             value: 0.0,
             max: 1.0,
             live: None,

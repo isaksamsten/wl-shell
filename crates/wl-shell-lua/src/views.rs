@@ -56,33 +56,40 @@ const OSD_TIMEOUT: Duration = Duration::from_millis(1500);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum View {
     Banner(String),
+    LeftBanner(String),
+    RightBanner(String),
     Area(String),
 }
 
 impl View {
     pub fn key(&self) -> &str {
         match self {
-            View::Banner(k) | View::Area(k) => k,
+            View::Banner(k) | View::LeftBanner(k) | View::RightBanner(k) | View::Area(k) => k,
         }
     }
 
     /// Its hook (`banner`, `area`), and its kind's name.
     pub fn kind(&self) -> &'static str {
         match self {
-            View::Banner(_) => "banner",
+            View::Banner(_) | View::LeftBanner(_) | View::RightBanner(_) => "banner",
             View::Area(_) => "area",
         }
     }
 
     /// Where its handlers are kept.
     pub(crate) fn handlers(&self) -> String {
-        format!("{}:{}", self.kind(), self.key())
+        let scope = match self {
+            View::LeftBanner(_) => "left-banner",
+            View::RightBanner(_) => "right-banner",
+            _ => self.kind(),
+        };
+        format!("{scope}:{}", self.key())
     }
 
     /// The hook that hears it closed.
     pub(crate) fn closed_hook(&self) -> &'static str {
         match self {
-            View::Banner(_) => "on_banner_closed",
+            View::Banner(_) | View::LeftBanner(_) | View::RightBanner(_) => "on_banner_closed",
             View::Area(_) => "on_area_closed",
         }
     }

@@ -764,6 +764,9 @@ impl<'a> Builder<'a> {
                 enabled: p.bool("enabled")?.unwrap_or(true),
             },
             "progress" => Kind::Progress {
+                vertical: p
+                    .pick("orientation", &[("horizontal", false), ("vertical", true)])?
+                    .unwrap_or(false),
                 value: p.num("value")?.unwrap_or(0.0),
                 max: p.num("max")?.unwrap_or(1.0),
                 live: live(p)?,

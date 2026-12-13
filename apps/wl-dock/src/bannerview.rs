@@ -23,12 +23,11 @@
 //! while it is paused.
 //!
 //! An OSD (`kind = 'osd'`) has a slot of its own: the first in the
-//! stack's column, nearest the dock (centered above a bottom dock's
-//! panel, at the bottom of the column beside a side dock), `[osd] width`
-//! wide. While it shows, the stack starts past it, and springs back when
+//! stack's column, centered above a bottom dock or aligned alongside
+//! a side dock. While it shows, the stack starts past it and springs back when
 //! it goes. One card is the slot: a new OSD takes it over (its tree
 //! changes, its height springs to the new one's), so it never moves while
-//! it is replaced or updated. It fades in rising 12 px, and fades out
+//! it is replaced or updated. It slides in 12 px from the dock and fades out
 //! where it is. It has no `×`, swipe, countdown or `+N`, and it is in the
 //! input region only if its tree takes the pointer (`has_hits`).
 
@@ -59,7 +58,7 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 
 use crate::app::WlDock;
 use crate::banners::{BannerId, Timer};
-use crate::config::Position;
+use crate::config::{OsdAlign, Position};
 use crate::view::DockPlace;
 use wl_shell_ui::tree::{self as treeview, TreeStyle};
 
@@ -68,8 +67,8 @@ type TreeView = treeview::TreeView<WlDock>;
 
 /// Between the cards, and between the stack and the dock (or the edge).
 const GAP: f64 = 10.0;
-/// How far an OSD rises as it comes.
-const RISE: f64 = 12.0;
+/// How far an OSD slides in from the dock.
+const SLIDE: f64 = 12.0;
 /// Around the tree on its card.
 const PAD: f64 = 12.0;
 /// The tallest a banner's tree is laid out.
@@ -91,6 +90,8 @@ pub struct BannerStyle {
     pub width: f64,
     /// An OSD's width (`[osd] width`).
     pub osd_width: f64,
+    pub osd_length: f64,
+    pub osd_align: OsdAlign,
     pub background: u32,
     pub radius: f64,
     pub shadow: Option<shadow::Settings>,
@@ -117,6 +118,7 @@ struct Card {
     id: BannerId,
     /// The OSD's slot, not a card in the stack.
     osd: bool,
+    vertical: bool,
     tree: TreeView,
     bg: [Sub; 9],
     /// The countdown, and its time (None: it shows none).
@@ -363,16 +365,27 @@ impl BannerView {
             }
         }
         if let Some((id, tree)) = &osd {
+            let mut tree = tree.clone();
+            let vertical = tree
+                .walk()
+                .iter()
+                .any(|n| matches!(n.kind, Kind::Progress { vertical: true, .. }));
+            if vertical {
+                Arc::make_mut(&mut tree).layout.height =
+                    Some(ui::Length::Px((self.style.osd_length - 2.0 * PAD) as f32));
+            }
             match self.cards.iter_mut().find(|c| c.osd && !c.leaving) {
                 Some(c) => {
                     if self.hovered.as_ref() == Some(&c.id) {
                         self.hovered = Some(id.clone());
                     }
                     c.id = id.clone();
-                    c.tree.set_tree(tree.clone());
+                    c.vertical = vertical;
+                    c.tree.set_tree(tree);
                 }
                 None => {
-                    if let Some(card) = self.card(id, tree, None, true) {
+                    if let Some(mut card) = self.card(id, &tree, None, true) {
+                        card.vertical = vertical;
                         self.cards.push(card);
                     }
                 }
@@ -421,7 +434,11 @@ impl BannerView {
         timer: Option<Timer>,
         osd: bool,
     ) -> Option<Card> {
-        let style = tree_style(&self.style, self.tree_max(self.width(osd)));
+        let mut max = self.tree_max(self.width(osd));
+        if osd {
+            max.1 = max.1.max((self.style.osd_length - 2.0 * PAD) as f32);
+        }
+        let style = tree_style(&self.style, max);
         let tree = TreeView::new(
             self.g.clone(),
             self.assets.clone(),
@@ -439,6 +456,7 @@ impl BannerView {
         let mut card = Card {
             id: id.clone(),
             osd,
+            vertical: false,
             tree,
             bg,
             bar,
@@ -627,31 +645,39 @@ impl BannerView {
     /// stack, which starts past the OSD.
     fn layout(&mut self) {
         let animations = self.style.animations;
+        let side = self
+            .anchor
+            .filter(|a| a.position != Position::Bottom)
+            .map(|a| a.on_output(a.panel, self.size));
+        let mut down = false;
         let mut at = 0.0;
         if let Some(c) = self.cards.iter_mut().find(|c| c.osd && !c.leaving) {
             let h = c.height();
             if h > 0.0 {
+                let slot = side.map_or(0.0, |panel| {
+                    down = self.style.osd_align == OsdAlign::Start;
+                    slot_offset(panel, h, self.size.1, self.style.osd_align)
+                });
                 if !c.placed {
-                    // Rising a little into its slot, or just there.
+                    // The entrance follows the dock edge, not the stack axis.
                     c.placed = true;
                     c.size.snap(h);
+                    c.pos.snap(slot);
                     match animations {
-                        true => {
-                            c.pos.snap(-RISE);
-                            c.presence.retarget(1.0);
-                        }
-                        false => {
-                            c.pos.snap(0.0);
-                            c.presence.snap(1.0);
-                        }
+                        true => c.presence.retarget(1.0),
+                        false => c.presence.snap(1.0),
                     }
                 }
-                c.pos.retarget(0.0);
+                if animations {
+                    c.pos.retarget(slot);
+                } else {
+                    c.pos.snap(slot);
+                }
                 match animations {
                     true => c.size.retarget(h),
                     false => c.size.snap(h),
                 }
-                at = h + GAP;
+                at = if down { slot - GAP } else { slot + h + GAP };
             }
         }
         for c in self.cards.iter_mut().filter(|c| !c.leaving && !c.osd) {
@@ -665,8 +691,16 @@ impl BannerView {
                 c.pos.snap(-(h + GAP));
                 c.presence.retarget(1.0);
             }
-            c.pos.retarget(at);
-            at += h + GAP;
+            if down {
+                at -= h;
+            }
+            if animations {
+                c.pos.retarget(at);
+            } else {
+                c.pos.snap(at);
+                c.presence.snap(1.0);
+            }
+            at += if down { -GAP } else { h + GAP };
         }
     }
 
@@ -915,7 +949,10 @@ impl BannerView {
         );
         let mut input = Vec::new();
         let mut close_at = None;
-        let mut far: f64 = 0.0;
+        let down = self.style.osd_align == OsdAlign::Start
+            && self.anchor.is_some_and(|a| a.position != Position::Bottom)
+            && self.cards.iter().any(|c| c.osd && !c.leaving && c.placed);
+        let mut far: Option<f64> = None;
         let now = Instant::now();
         for i in 0..self.cards.len() {
             let (pos, h, full, w, presence, offset, placed) = {
@@ -924,7 +961,13 @@ impl BannerView {
                     c.pos.value,
                     c.drawn_height(),
                     c.height(),
-                    self.width(c.osd),
+                    if c.vertical {
+                        c.tree
+                            .size()
+                            .map_or(self.style.osd_width, |(w, _)| w + 2.0 * PAD)
+                    } else {
+                        self.width(c.osd)
+                    },
                     c.presence.value,
                     c.offset(),
                     c.placed,
@@ -933,7 +976,13 @@ impl BannerView {
             if !placed || h <= 0.0 {
                 continue;
             }
-            let base = self.rect_at(pos, w, h);
+            let mut base = self.rect_at(pos, w, h);
+            if self.cards[i].osd && !self.cards[i].leaving {
+                let edge = self.anchor.map_or(Position::Bottom, |a| a.position);
+                let (dx, dy) = entrance_offset(edge, presence);
+                base.x += dx;
+                base.y += dy;
+            }
             let rect = Rect::new(base.x + offset.0, base.y + offset.1, base.w, base.h);
             // A swiped card fades as it goes.
             let away = (offset.0.abs() / w).max(offset.1.abs() / h.max(1.0));
@@ -958,7 +1007,11 @@ impl BannerView {
                 None => c.bar.clear(),
             }
             if !c.leaving {
-                far = far.max(pos + h + GAP);
+                far = Some(if down {
+                    far.unwrap_or(pos).min(pos - GAP)
+                } else {
+                    far.unwrap_or(pos).max(pos + h + GAP)
+                });
                 if c.takes_pointer() {
                     input.push(IRect::round(rect));
                 }
@@ -974,7 +1027,8 @@ impl BannerView {
         if let Some((_, more)) = &self.more
             && let Some((w, h)) = more.size()
         {
-            let r = self.rect_at(far, self.style.width, h);
+            let pos = far.unwrap_or_default() - if down { h } else { 0.0 };
+            let r = self.rect_at(pos, self.style.width, h);
             let at = (r.x + (r.w - w) / 2.0, r.y);
             let alpha = self.gate(1.0);
             if let Some((_, more)) = &mut self.more {
@@ -1014,6 +1068,25 @@ impl BannerView {
     }
 }
 
+fn entrance_offset(edge: Position, presence: f64) -> (f64, f64) {
+    let distance = SLIDE * (1.0 - presence);
+    match edge {
+        Position::Left => (-distance, 0.0),
+        Position::Right => (distance, 0.0),
+        Position::Bottom => (0.0, distance),
+    }
+}
+
+/// Distance up from the panel's bottom to the OSD's bottom edge.
+fn slot_offset(panel: Rect, height: f64, screen: f64, align: OsdAlign) -> f64 {
+    let top = match align {
+        OsdAlign::Start => panel.y,
+        OsdAlign::Center => panel.y + (panel.h - height) / 2.0,
+        OsdAlign::End => panel.bottom() - height,
+    };
+    panel.bottom() - top.clamp(GAP, (screen - height - GAP).max(GAP)) - height
+}
+
 impl Drop for BannerView {
     fn drop(&mut self) {
         // The cards' subsurfaces go before the surface.
@@ -1051,6 +1124,30 @@ pub fn badge(text: &str) -> ui::Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osd_enters_from_the_dock_edge() {
+        assert_eq!(entrance_offset(Position::Left, 0.0), (-SLIDE, 0.0));
+        assert_eq!(entrance_offset(Position::Right, 0.0), (SLIDE, 0.0));
+        assert_eq!(entrance_offset(Position::Bottom, 0.0), (0.0, SLIDE));
+        for edge in [Position::Left, Position::Right, Position::Bottom] {
+            assert_eq!(entrance_offset(edge, 1.0), (0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn side_slot_aligns_to_panel_and_stays_on_screen() {
+        let panel = Rect::new(0.0, 100.0, 60.0, 600.0);
+        let top = |align| panel.bottom() - slot_offset(panel, 260.0, 900.0, align) - 260.0;
+        assert_eq!(top(OsdAlign::Start), 100.0);
+        assert_eq!(top(OsdAlign::Center), 270.0);
+        assert_eq!(top(OsdAlign::End), 440.0);
+        let short = Rect::new(0.0, 0.0, 60.0, 100.0);
+        assert_eq!(
+            slot_offset(short, 260.0, 900.0, OsdAlign::Center),
+            -160.0 - GAP
+        );
+    }
 
     #[test]
     fn badges() {

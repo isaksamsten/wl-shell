@@ -861,6 +861,14 @@ fn banner_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     de::bounded(d, 160, 1200)
 }
 
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum OsdAlign {
+    Start,
+    Center,
+    End,
+}
+
 /// `[osd]`: plugins' on-screen displays (`kind = 'osd'` banners).
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -868,16 +876,27 @@ pub struct OsdConfig {
     /// An OSD's width, px.
     #[serde(deserialize_with = "osd_width")]
     pub width: u32,
+    #[serde(deserialize_with = "osd_length")]
+    pub length: u32,
+    pub align: OsdAlign,
 }
 
 impl Default for OsdConfig {
     fn default() -> Self {
-        Self { width: 260 }
+        Self {
+            width: 260,
+            length: 260,
+            align: OsdAlign::Center,
+        }
     }
 }
 
 fn osd_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     de::bounded(d, 120, 800)
+}
+
+fn osd_length<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de::bounded(d, 160, 800)
 }
 
 /// `[area]`.

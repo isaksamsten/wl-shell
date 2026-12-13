@@ -1596,28 +1596,35 @@ impl Painter<'_> {
                 crate::doc::fill(pm, dot.as_ref(), fade(0xffffffff, alpha));
             }
             Kind::Progress {
+                vertical,
                 value,
                 max,
                 live: lv,
                 indeterminate,
                 ..
             } => {
-                fill_rounded(pm, r, r.3 / 2.0, fade(theme.get(ThemeColor::Track), alpha));
+                let (length, thickness) = if *vertical { (r.3, r.2) } else { (r.2, r.3) };
+                let radius = thickness / 2.0;
+                fill_rounded(pm, r, radius, fade(theme.get(ThemeColor::Track), alpha));
                 let accent = fade(theme.get(ThemeColor::Accent), alpha);
-                if *indeterminate {
+                let (share, phase) = if *indeterminate {
                     // A third of the track, at its phase along it.
                     let phase = self.value_of(key).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-                    let w = (r.2 / 3.0).max(r.3);
-                    let x = r.0 + (r.2 - w).max(0.0) * phase;
-                    fill_rounded(pm, (x, r.1, w.min(r.2), r.3), r.3 / 2.0, accent);
+                    (1.0 / 3.0, phase)
                 } else {
                     let v = (self.value_of(key))
                         .unwrap_or_else(|| live_value(*value, *lv, self.state.now));
-                    let f = fraction(v, 0.0, *max);
-                    if f > 0.0 {
-                        let done = (r.0, r.1, (r.2 * f).max(r.3), r.3);
-                        fill_rounded(pm, done, r.3 / 2.0, accent);
-                    }
+                    (fraction(v, 0.0, *max), 0.0)
+                };
+                if share > 0.0 {
+                    let filled = (length * share).max(thickness).min(length);
+                    let offset = (length - filled) * phase;
+                    let done = if *vertical {
+                        (r.0, r.1 + length - offset - filled, thickness, filled)
+                    } else {
+                        (r.0 + offset, r.1, filled, thickness)
+                    };
+                    fill_rounded(pm, done, radius, accent);
                 }
             }
             Kind::Input { .. } => self.input(pm, n, rect, r, rad, fg, alpha),

@@ -439,6 +439,7 @@ pub struct Widgets {
     plugins: Vec<(String, String)>,
     /// The banners plugins show.
     banners: banners::Stack,
+    banner_edges: Vec<crate::config::Position>,
     /// The areas plugins opened, and when each was (`anim::now`).
     areas: areas::Queue,
     area_since: HashMap<AreaId, f64>,
@@ -1124,7 +1125,7 @@ impl Widgets {
                 self.ask_icon(&instance);
                 self.ask_popup(&instance);
                 for key in self.banners.keys_of(&instance) {
-                    self.ask_tree(&instance, View::Banner(key));
+                    self.ask_banner(&instance, key);
                 }
                 for key in self.areas.keys_of(&instance) {
                     self.ask_tree(&instance, View::Area(key));
@@ -1270,7 +1271,7 @@ impl Widgets {
                             let why = banners::Why::Replaced.name();
                             self.tell_closed(&i, View::Banner(k), why);
                         }
-                        self.ask_tree(&instance, View::Banner(key));
+                        self.ask_banner(&instance, key);
                     }
                     None => {
                         self.banners.close(&instance, &key, now);
@@ -1388,6 +1389,25 @@ impl Widgets {
 
     // -- banners and areas ---------------------------------------------------
 
+    pub fn set_banner_edges(&mut self, edges: Vec<crate::config::Position>) {
+        if self.banner_edges != edges {
+            self.banner_edges = edges;
+            for (instance, key) in self.banners.ids() {
+                self.ask_banner(&instance, key);
+            }
+        }
+    }
+
+    fn ask_banner(&mut self, instance: &str, key: String) {
+        if self.banner_edges.is_empty() {
+            self.ask_tree(instance, View::Banner(key));
+        } else {
+            for edge in self.banner_edges.clone() {
+                self.ask_tree(instance, edge.banner(key.clone()));
+            }
+        }
+    }
+
     /// Ask `instance` for the tree of `view`.
     fn ask_tree(&mut self, instance: &str, view: View) {
         if let Some(rt) = &self.runtime
@@ -1425,8 +1445,16 @@ impl Widgets {
             _ => return,
         };
         match view {
-            View::Banner(key) => {
-                let gone = (self.banners).set_tree(instance, &key, tree, Instant::now());
+            View::Banner(_) | View::LeftBanner(_) | View::RightBanner(_) => {
+                use crate::config::Position;
+                let edge = match view {
+                    View::LeftBanner(_) => Position::Left,
+                    View::RightBanner(_) => Position::Right,
+                    _ => Position::Bottom,
+                };
+                let gone =
+                    self.banners
+                        .set_tree_at(instance, view.key(), edge, tree, Instant::now());
                 for (i, k) in gone {
                     let why = banners::Why::Replaced.name();
                     self.tell_closed(&i, View::Banner(k), why);
@@ -1534,7 +1562,11 @@ mod tests {
     /// checkout's (`shared`), for the libraries they `require`.
     fn test_plugins() -> Dirs {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        Dirs::with(None, &[dir.join("tests/plugins")], &[dir.join("../../plugins")])
+        Dirs::with(
+            None,
+            &[dir.join("tests/plugins")],
+            &[dir.join("../../plugins")],
+        )
     }
 
     /// The checkout's plugins (`plugins/`: the clock, the player, ...) on
@@ -2166,7 +2198,7 @@ mod tests {
         };
         let texts = |w: &Widgets| -> Vec<String> {
             (w.banners().shown().into_iter())
-                .filter_map(|h| match &h.tree.as_ref()?.kind {
+                .filter_map(|h| match &h.tree(crate::config::Position::Bottom)?.kind {
                     wl_shell_lua::ui::Kind::Text { text, .. } => Some(text.clone()),
                     _ => None,
                 })
@@ -2251,12 +2283,15 @@ mod tests {
         }
         let cards = |w: &Widgets| -> Vec<String> {
             (w.banners().shown().into_iter())
-                .filter_map(|h| text(h.tree.as_ref()?))
+                .filter_map(|h| text(h.tree(crate::config::Position::Bottom)?))
                 .collect()
         };
         let osd = |w: &Widgets| -> Option<(String, String)> {
             let h = w.banners().osd()?;
-            Some((h.instance.clone(), text(h.tree.as_ref()?)?))
+            Some((
+                h.instance.clone(),
+                text(h.tree(crate::config::Position::Bottom)?)?,
+            ))
         };
         // Two cards and an OSD: the cards in the stack, the OSD in its
         // slot.

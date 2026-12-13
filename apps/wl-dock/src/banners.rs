@@ -22,6 +22,19 @@ use std::time::{Duration, Instant};
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{Banner, BannerKind, BannerPriority};
 
+use crate::config::Position;
+
+impl Position {
+    pub fn banner(self, key: String) -> wl_shell_lua::View {
+        use wl_shell_lua::View;
+        match self {
+            Self::Bottom => View::Banner(key),
+            Self::Left => View::LeftBanner(key),
+            Self::Right => View::RightBanner(key),
+        }
+    }
+}
+
 /// The most banners kept that don't show.
 pub const MAX_WAITING: usize = 64;
 
@@ -33,7 +46,7 @@ pub type BannerId = (String, String);
 pub struct Held {
     pub instance: String,
     pub banner: Banner,
-    pub tree: Option<Arc<Node>>,
+    trees: [Option<Arc<Node>>; 3],
     /// How long it has left to show; None: until it is closed.
     left: Option<Duration>,
     /// How long it showed for, from the start.
@@ -44,6 +57,14 @@ pub struct Held {
 }
 
 impl Held {
+    pub fn tree(&self, position: Position) -> Option<&Arc<Node>> {
+        self.trees[position as usize].as_ref()
+    }
+
+    fn ready(&self) -> bool {
+        self.trees.iter().any(Option::is_some)
+    }
+
     pub fn id(&self) -> BannerId {
         (self.instance.clone(), self.banner.key.clone())
     }
@@ -175,9 +196,10 @@ impl Stack {
     /// Show `banner` of `instance` (or update it, keeping its tree until
     /// a new one comes). The banners that go to make room for it.
     pub fn show(&mut self, instance: &str, banner: Banner, now: Instant) -> Vec<BannerId> {
-        let tree = (self.find(instance, &banner.key))
-            .map(|i| self.held.remove(i))
-            .and_then(|h| h.tree);
+        let trees = self
+            .find(instance, &banner.key)
+            .map(|i| self.held.remove(i).trees)
+            .unwrap_or_default();
         let critical = banner.priority == BannerPriority::Critical;
         let left = banner.timeout.filter(|_| !critical);
         self.held.push(Held {
@@ -185,7 +207,7 @@ impl Stack {
             left,
             total: left,
             banner,
-            tree,
+            trees,
             running: None,
             hovered: false,
         });
@@ -204,12 +226,28 @@ impl Stack {
         gone
     }
 
-    /// Its tree came (or went). An OSD's tree replaces the other OSDs:
-    /// those that go.
-    pub fn set_tree(
+    pub fn ids(&self) -> Vec<BannerId> {
+        self.held.iter().map(Held::id).collect()
+    }
+
+    #[cfg(test)]
+    fn set_tree(
         &mut self,
         instance: &str,
         key: &str,
+        tree: Option<Arc<Node>>,
+        now: Instant,
+    ) -> Vec<BannerId> {
+        self.set_tree_at(instance, key, Position::Bottom, tree, now)
+    }
+
+    /// Its tree came (or went). An OSD's tree replaces the other OSDs:
+    /// those that go.
+    pub fn set_tree_at(
+        &mut self,
+        instance: &str,
+        key: &str,
+        position: Position,
         tree: Option<Arc<Node>>,
         now: Instant,
     ) -> Vec<BannerId> {
@@ -217,7 +255,7 @@ impl Stack {
             return Vec::new();
         };
         let osd = self.held[i].is_osd() && tree.is_some();
-        self.held[i].tree = tree;
+        self.held[i].trees[position as usize] = tree;
         let mut gone = Vec::new();
         if osd {
             self.held.retain(|h| {
@@ -245,7 +283,7 @@ impl Stack {
     /// The banners that show in the stack, nearest the dock first.
     pub fn shown(&self) -> Vec<&Held> {
         let mut with: Vec<&Held> = (self.held.iter())
-            .filter(|h| h.tree.is_some() && !h.is_osd())
+            .filter(|h| h.ready() && !h.is_osd())
             .collect();
         with.sort_by_key(|h| h.rank());
         with.truncate(self.max);
@@ -255,7 +293,7 @@ impl Stack {
     /// How many wait to show in the stack.
     pub fn waiting(&self) -> usize {
         let trees = (self.held.iter())
-            .filter(|h| h.tree.is_some() && !h.is_osd())
+            .filter(|h| h.ready() && !h.is_osd())
             .count();
         trees.saturating_sub(self.max)
     }
@@ -263,7 +301,7 @@ impl Stack {
     /// The OSD that shows, if any: the newest with a tree.
     pub fn osd(&self) -> Option<&Held> {
         (self.held.iter())
-            .filter(|h| h.tree.is_some() && h.is_osd())
+            .filter(|h| h.ready() && h.is_osd())
             .max_by_key(|h| h.banner.serial)
     }
 

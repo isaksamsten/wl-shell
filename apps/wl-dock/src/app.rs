@@ -1278,6 +1278,8 @@ impl WlDock {
         Some(BannerStyle {
             width: self.config.banners.width as f64,
             osd_width: self.config.osd.width as f64,
+            osd_length: self.config.osd.length as f64,
+            osd_align: self.config.osd.align,
             background: style.menu.background,
             radius: style.menu.metrics.radius,
             shadow: style.menu.shadow,
@@ -1316,10 +1318,12 @@ impl WlDock {
     /// that show them; those no longer shown go back into their docks.
     fn show_banners(&mut self, core: &Core<Self>) {
         let stack = self.widgets.banners();
-        let shown: Vec<Shown> = (stack.shown().into_iter())
-            .filter_map(|h| Some((h.id(), h.tree.clone()?, self.banner_timer(h))))
-            .collect();
-        let osd = (stack.osd()).and_then(|h| Some((h.id(), h.tree.clone()?)));
+        let shown = stack
+            .shown()
+            .into_iter()
+            .map(|h| (h, self.banner_timer(h)))
+            .collect::<Vec<_>>();
+        let osd = stack.osd();
         let waiting = stack.waiting();
         let wanted = self.banner_outputs(core);
         if (!shown.is_empty() || osd.is_some())
@@ -1353,7 +1357,21 @@ impl WlDock {
                 (Some(_), None) => false,
             };
             match on {
-                true => view.sync(&shown, waiting, osd.clone()),
+                true => {
+                    let edge = self
+                        .docks
+                        .iter()
+                        .find(|d| Some(&d.output) == view.output.as_ref())
+                        .or(self.docks.first())
+                        .map(|d| d.style().layout.position)
+                        .unwrap_or_default();
+                    let cards: Vec<Shown> = shown
+                        .iter()
+                        .filter_map(|(h, timer)| Some((h.id(), h.tree(edge)?.clone(), *timer)))
+                        .collect();
+                    let level = osd.and_then(|h| Some((h.id(), h.tree(edge)?.clone())));
+                    view.sync(&cards, waiting, level);
+                }
                 false => view.sync(&[], 0, None),
             }
         }
@@ -1419,8 +1437,14 @@ impl WlDock {
         match input {
             BannerInput::Event((instance, key), node, ev) => {
                 let activation = crate::activation_token::for_event(core, &event.surface, &ev);
+                let edge = self
+                    .docks
+                    .iter()
+                    .find(|d| Some(&d.output) == self.banner_views[i].output.as_ref())
+                    .map(|d| d.style().layout.position)
+                    .unwrap_or_default();
                 self.widgets
-                    .view_event(&instance, View::Banner(key), node, ev, activation);
+                    .view_event(&instance, edge.banner(key), node, ev, activation);
             }
             BannerInput::Dismiss(id) => {
                 self.widgets.dismiss_banner(&id);
@@ -4424,6 +4448,14 @@ impl WlDock {
                 },
             }
         }
+        let mut edges = Vec::new();
+        for dock in &self.docks {
+            let edge = dock.style().layout.position;
+            if !edges.contains(&edge) {
+                edges.push(edge);
+            }
+        }
+        self.widgets.set_banner_edges(edges);
         self.sync_widget_tile();
         // A connector may have changed, or a dock come.
         self.push_windows(&core.windows, None);
@@ -6228,7 +6260,7 @@ impl Program for WlDock {
             view.output = Some(output.clone());
             let scale = (core.output_state.info(output)).map_or(1, |i| i.scale_factor.max(1));
             view.set_scale(scale);
-            self.place_banners();
+            self.show_banners(core);
         }
         if self.area.as_ref().is_some_and(|a| a.surface() == surface) {
             self.attach_area(core, output);

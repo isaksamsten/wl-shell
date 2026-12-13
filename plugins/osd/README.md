@@ -84,9 +84,17 @@ A kind that is off doesn't start its source either: with `volume_output`,
 give a command (a shell string or an argv list) that prints the layout's
 name each time it changes, one per line.
 
-The OSD is `[osd] width` wide (260 px by default); see
-[Banners](../../apps/wl-dock/PLUGINS.md#banners). It shows on the outputs
-that show banners (`[banners] output`).
+Beside a left or right dock, levels rise from the icon toward the
+percentage. Text-only messages and all OSDs above a bottom dock stay
+horizontal. The OSD follows `[banners] output`; see
+[Banners](../../apps/wl-dock/PLUGINS.md#banners).
+
+```toml
+[osd]
+length = 260      # Height of a vertical level, px
+width = 260       # Width of a horizontal card, px
+align = "center"  # Along a side panel: "start", "center" or "end"
+```
 
 ## Your own
 

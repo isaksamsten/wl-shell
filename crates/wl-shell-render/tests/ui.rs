@@ -858,6 +858,7 @@ fn controls() {
                 slider(70.0, false),
                 row(8.0, vec![toggle(true), toggle(false), hover_box]),
                 Node::new(Kind::Progress {
+                    vertical: false,
                     value: 0.25,
                     max: 1.0,
                     live: None,
@@ -966,6 +967,7 @@ fn live_parts_apart() {
     );
     let bar = sized(
         Node::new(Kind::Progress {
+            vertical: false,
             value: 0.5,
             max: 1.0,
             live,
@@ -1137,6 +1139,7 @@ fn spinner() -> Node {
 fn frame_sheets() {
     let bar = with(
         Node::new(Kind::Progress {
+            vertical: false,
             value: 0.0,
             max: 1.0,
             live: None,
@@ -1225,6 +1228,25 @@ fn frame_sheets() {
     assert_eq!(still.image, first.images[0]);
 }
 
+#[test]
+fn vertical_progress_fills_from_the_bottom() {
+    let bar = Node::new(Kind::Progress {
+        vertical: true,
+        value: 0.5,
+        max: 1.0,
+        live: None,
+        indeterminate: false,
+        transition: 0.0,
+    });
+    let image = paint(bar, ui::Bounds::Exact(8.0, 100.0), 1, State::default()).image;
+    let accent = |y: usize| {
+        let i = (y * 8 + 4) * 4;
+        image.data[i] > image.data[i + 2] + 40
+    };
+    assert!(!accent(25));
+    assert!(accent(75));
+}
+
 /// An indeterminate bar's segment is where its phase says; an eased
 /// value shows the host's value, not the node's.
 #[test]
@@ -1233,6 +1255,7 @@ fn values_from_the_host() {
         sized(
             with(
                 Node::new(Kind::Progress {
+                    vertical: false,
                     value: 1.0,
                     max: 1.0,
                     live: None,
