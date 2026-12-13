@@ -3345,10 +3345,10 @@ impl DockView {
         self.configured && self.width > 0 && self.height > 0
     }
 
-    /// Whether an area grows out of this dock's panel: it is at the
-    /// bottom and on screen (beside a side dock it is a bubble).
+    /// Whether an area grows out of this dock's panel: it is on screen
+    /// (up from a bottom dock, out beside a side dock).
     pub fn takes_area(&self) -> bool {
-        self.style.layout.position == Position::Bottom && self.takes_launcher()
+        self.takes_launcher()
     }
 
     /// What the launcher or an area takes over: where the panel is now,

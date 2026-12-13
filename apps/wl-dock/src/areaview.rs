@@ -4,17 +4,20 @@
 //! A layer surface over the whole output (layer `overlay`), made like the
 //! launcher's: created without an output, so the compositor puts it on
 //! the focused one, and mapped transparent. Once `wl_surface.enter` says
-//! which output that is, the bottom dock there hands over its panel
-//! (`attach` with a `Handover`): the panel (drawn here from then on, in
-//! its color, cross-fading to the area's) springs to the area's rect, as
-//! wide as the tree (at most `max-width` of the output) and as tall (at
-//! most `max-height`), growing up from the dock's rest place, while the
-//! dock's icons shrink into it. The tree fades in as it settles. Closing
-//! runs it backwards and the dock takes its panel back.
+//! which output that is, the dock there hands over its panel (`attach`
+//! with a `Handover`): the panel (drawn here from then on, in its color,
+//! cross-fading to the area's) springs to the area's rect, as wide as
+//! the tree (at most `max-width` of the output) and as tall (at most
+//! `max-height`), while the dock's icons shrink into it. From a bottom
+//! dock it grows up from the panel's rest place, centered on it; from a
+//! side dock it grows out from its edge, centered on it the other way.
+//! The tree fades in as it settles. Closing runs it backwards and the
+//! dock takes its panel back.
 //!
-//! A side dock (or none) hands nothing over: the area grows out of the
-//! plugin's item (or the bottom edge) as a bubble beside the dock, as a
-//! widget's popup does, and fades.
+//! A dock that can't hand over (it is taken over already), or none,
+//! hands nothing over: the area grows out of the plugin's item (or the
+//! bottom edge) as a bubble beside the dock, as a widget's popup does,
+//! and fades.
 //!
 //! The panel and the area are drawn in nine slices (`shapes::place_card`)
 //! so they can be any size; the tree is a `TreeView`.
@@ -104,8 +107,13 @@ pub enum AreaInput {
 /// Where it comes from.
 #[derive(Clone, Copy, Debug)]
 enum Origin {
-    /// The dock's panel (on this surface), handed over.
-    Panel { from: Rect, rest: Rect },
+    /// The dock's panel (on this surface), handed over, from the dock at
+    /// `position`.
+    Panel {
+        from: Rect,
+        rest: Rect,
+        position: Position,
+    },
     /// Beside a side dock, out of the plugin's item (on this surface).
     Side {
         position: Position,
@@ -281,15 +289,25 @@ impl AreaView {
     pub fn configure(&mut self, width: u32, height: u32) {
         let first = !self.configured;
         self.configured = true;
-        let dy = height as f64 - self.size.1;
+        let (dx, dy) = (width as f64 - self.size.0, height as f64 - self.size.1);
         self.size = (width as f64, height as f64);
-        // What came from the dock is anchored to the bottom edge (some
+        // What came from the dock is anchored to its edge (some
         // compositors send `enter` before the first configure).
-        if dy != 0.0
-            && let Some(Origin::Panel { from, rest }) = &mut self.origin
+        if let Some(Origin::Panel {
+            from,
+            rest,
+            position,
+        }) = &mut self.origin
         {
-            from.y += dy;
-            rest.y += dy;
+            let (dx, dy) = match position {
+                Position::Bottom => (0.0, dy),
+                Position::Left => (0.0, 0.0),
+                Position::Right => (dx, 0.0),
+            };
+            for r in [from, rest] {
+                r.x += dx;
+                r.y += dy;
+            }
         }
         if width > 0 && height > 0 {
             self.viewport.set_destination(width as i32, height as i32);
@@ -313,9 +331,9 @@ impl AreaView {
     }
 
     /// The dock on `output` takes it over: it grows out of the dock's
-    /// panel (`handover`, a bottom dock's), else out of the plugin's
-    /// `item` beside the dock at `anchor` (on the dock's surface), else
-    /// out of the bottom edge.
+    /// panel (`handover`), else out of the plugin's `item` beside the
+    /// dock at `anchor` (on the dock's surface), else out of the bottom
+    /// edge.
     pub fn attach(
         &mut self,
         output: WlOutput,
@@ -327,16 +345,13 @@ impl AreaView {
         self.output = Some(output);
         self.scale = scale.max(1);
         self.tree.set_scale(self.scale);
-        let dy = |h: f64| self.size.1 - h;
+        let size = self.size;
         self.origin = Some(match (handover, anchor) {
-            (Some(h), _) => {
-                let d = dy(h.height);
-                let at = |r: Rect| Rect::new(r.x, r.y + d, r.w, r.h);
-                Origin::Panel {
-                    from: at(h.panel),
-                    rest: at(h.rest),
-                }
-            }
+            (Some(h), _) => Origin::Panel {
+                from: h.on_output(h.panel, size),
+                rest: h.on_output(h.rest, size),
+                position: h.position,
+            },
             (None, Some(a)) if a.position != Position::Bottom => {
                 let dock = a.panel;
                 let item = item.unwrap_or(dock);
@@ -370,8 +385,8 @@ impl AreaView {
     }
 
     /// Run it back into where it came from: the dock's panel now at
-    /// `back` (on a dock surface `back.height` tall), if it was handed
-    /// over. It gives up the keyboard and input at once.
+    /// `back` (on the dock's surface), if it was handed over. It gives up
+    /// the keyboard and input at once.
     pub fn close(&mut self, back: Option<Handover>) {
         if self.closing {
             return;
@@ -383,8 +398,7 @@ impl AreaView {
         (self.layer.wl_surface()).set_input_region(Some(self.no_input.wl_region()));
         self.input = None;
         if let (Some(Origin::Panel { from, .. }), Some(back)) = (&mut self.origin, back) {
-            let d = self.size.1 - back.height;
-            *from = Rect::new(back.panel.x, back.panel.y + d, back.panel.w, back.panel.h);
+            *from = back.on_output(back.panel, self.size);
         }
         // From where it is now.
         self.target = self.target.map(|_| self.rect);
@@ -422,10 +436,20 @@ impl AreaView {
         let clamp_x = |x: f64| x.clamp(GAP, (sw - GAP - w).max(GAP));
         let clamp_y = |y: f64| y.clamp(GAP, (sh - GAP - h).max(GAP));
         Some(match origin {
-            // Up from the dock's rest place, its bottom on the panel's.
-            Origin::Panel { rest, .. } => {
-                let (cx, _) = rest.center();
-                Rect::new(clamp_x(cx - w / 2.0), clamp_y(rest.bottom() - h), w, h)
+            // Out of the dock's rest place, centered on it: up from a
+            // bottom dock (its bottom on the panel's), out from a side
+            // dock (its outer edge on the panel's).
+            Origin::Panel { rest, position, .. } => {
+                let (cx, cy) = rest.center();
+                match position {
+                    Position::Bottom => {
+                        Rect::new(clamp_x(cx - w / 2.0), clamp_y(rest.bottom() - h), w, h)
+                    }
+                    Position::Left => Rect::new(clamp_x(rest.x), clamp_y(cy - h / 2.0), w, h),
+                    Position::Right => {
+                        Rect::new(clamp_x(rest.right() - w), clamp_y(cy - h / 2.0), w, h)
+                    }
+                }
             }
             Origin::Side {
                 position,

@@ -157,11 +157,10 @@
 //! timeouts are one timer, set again as the stack changes (a hover
 //! pauses a banner). Plugins' areas (areaview.rs) show one at a time, as
 //! the queue says (areas.rs): the area's surface is placed like the
-//! launcher's, and the bottom dock on its output hands its panel over
+//! launcher's, and the dock on its output hands its panel over
 //! (`begin_takeover`, as for the launcher); the launcher goes first, and
-//! an area waits while it is open. A side dock holds itself shown
-//! instead. `wl-dock area --focus` gives the area the keyboard, and
-//! Escape on it (or `--dismiss`) closes it.
+//! an area waits while it is open. `wl-dock area --focus` gives the area
+//! the keyboard, and Escape on it (or `--dismiss`) closes it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1502,9 +1501,9 @@ impl WlDock {
         }
     }
 
-    /// The area's surface is on `output`: a bottom dock there hands over
-    /// its panel; a side dock holds itself shown while the area grows out
-    /// beside it.
+    /// The area's surface is on `output`: the dock there hands over its
+    /// panel; one that can't (taken over already) holds itself shown
+    /// while the area grows out beside it.
     fn attach_area(&mut self, core: &Core<Self>, output: &WlOutput) {
         let Some(area) = &mut self.area else { return };
         if area.output().is_some() || area.closing() {

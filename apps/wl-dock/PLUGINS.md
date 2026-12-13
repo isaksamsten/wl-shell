@@ -1076,10 +1076,10 @@ width = 260             # px; 120–800. An OSD's own width
 ### Areas
 
 An area is the dock's panel grown into a surface that shows a plugin's
-tree: a notification history, a permission prompt. It opens out of a
-bottom dock (the icons shrink into it, as for the launcher) and runs back
-into it when it closes; beside a side dock it grows out of the plugin's
-item as a bubble.
+tree: a notification history, a permission prompt. It opens out of the
+dock's panel (the icons shrink into it, as for the launcher) and runs back
+into it when it closes: up from a bottom dock, out sideways from a side
+dock.
 
 ```lua
 local a = shell.area.open{
