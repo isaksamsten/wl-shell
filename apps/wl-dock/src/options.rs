@@ -17,7 +17,7 @@ pub struct Options {
 
     /// Turn the running dock on the focused output into a search bar for
     /// apps (or close it if open). Exits 0 once an app was opened, 1 if
-    /// cancelled. Needs a bottom dock there.
+    /// cancelled. Needs a dock there; a side dock's goes to the bottom.
     #[arg(long, conflicts_with = "config")]
     pub launcher: bool,
 

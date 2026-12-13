@@ -60,8 +60,9 @@
 //!
 //! The launcher (launcher.rs, launcherview.rs): `wl-dock --launcher`
 //! asks over the dock's socket. The launcher surface lands on the focused
-//! output, and the bottom dock there hands over its panel; with none, the
-//! client gets an error. Typing ranks the installed apps (search.rs, with
+//! output, and the dock there hands over its panel (a side dock's goes
+//! round the corner to the bottom); with none, the client gets an
+//! error. Typing ranks the installed apps (search.rs, with
 //! the launch history in history.rs); Enter activates the selection's
 //! most recent window or launches it (`launcher-enter`), and the client
 //! is answered once the launcher gave up the keyboard. Escape, a click
@@ -1512,7 +1513,7 @@ impl WlDock {
         let scale = (core.output_state.info(output)).map_or(1, |i| i.scale_factor.max(1));
         let items = self.widgets.items_of(&area.id.0);
         match (self.docks.iter_mut()).find(|d| d.output == *output) {
-            Some(dock) if dock.takes_launcher() && !dock.taken_over() => {
+            Some(dock) if dock.takes_area() && !dock.taken_over() => {
                 area.attach(
                     output.clone(),
                     scale,
@@ -2272,7 +2273,7 @@ impl WlDock {
         // One closing still goes at once.
         self.drop_launcher();
         if !self.docks.iter().any(DockView::takes_launcher) {
-            let e = "the launcher needs a dock at the bottom of the screen";
+            let e = "the launcher needs a dock on the screen";
             return client.answer(Reply::Error(e.into()));
         }
         let Some(assets) = self.assets.clone() else {
@@ -2289,7 +2290,7 @@ impl WlDock {
                 self.launcher = Some(launcher);
                 self.launcher_client = Some(client);
                 // Should the compositor not say where it is, it takes the
-                // first bottom dock.
+                // first dock.
                 let timer = core.timer(PLACE_TIMEOUT, |app: &mut Self, core| {
                     let unplaced = app.launcher.as_ref().is_some_and(|l| l.output().is_none());
                     let first = app.docks.iter().find(|d| d.takes_launcher());
@@ -2306,7 +2307,8 @@ impl WlDock {
     }
 
     /// The launcher's surface is on `output`: the dock there takes it
-    /// over, if it is at the bottom; else the launcher closes.
+    /// over (from a side dock, the bar goes round the corner to the
+    /// bottom); with none, the launcher closes.
     fn attach_launcher(&mut self, core: &Core<Self>, output: &WlOutput) {
         let Some(launcher) = &mut self.launcher else {
             return;
@@ -2319,7 +2321,7 @@ impl WlDock {
         else {
             self.drop_launcher();
             if let Some(client) = self.launcher_client.take() {
-                let e = "the launcher needs a dock at the bottom of this screen";
+                let e = "the launcher needs a dock on this screen";
                 client.answer(Reply::Error(e.into()));
             }
             return;

@@ -7,8 +7,8 @@
 //!
 //! For the launcher, the dock answers `picked <app>` once the launcher
 //! opened an app, and `cancelled` when it closed without (or a second
-//! `--launcher` closed it), or an error, e.g. without a bottom dock on
-//! the focused output. `activate` is answered `done` as soon as the dock
+//! `--launcher` closed it), or an error, e.g. without a dock on the
+//! focused output. `activate` is answered `done` as soon as the dock
 //! has it: the mode goes on without the client.
 //!
 //! A message is `emit <topic>` or `ask <topic>`, then a `set <key>=<value>`

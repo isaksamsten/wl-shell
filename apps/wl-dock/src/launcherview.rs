@@ -4,10 +4,13 @@
 //!
 //! It is created without an output, so the compositor puts it on the
 //! focused one, and maps fully transparent. Once `wl_surface.enter` says
-//! which output that is, the bottom dock there hands over (`attach`): the
+//! which output that is, the dock there hands over (`attach`): the
 //! bar starts as the dock's panel (drawn here from then on, in the panel's
 //! color, cross-fading to the bar's) and its rect moves to the bar's on a
-//! spring, while the dock's icons shrink into it. The icon and the query
+//! spring, while the dock's icons shrink into it. A side dock's panel
+//! goes round the corner (`morph_rect`): it drains down its edge into the
+//! bottom corner, then runs out along the bottom into the bar, while the
+//! dock's icons shrink into its bottom end. The icon and the query
 //! fade in as it settles, and the matches slide up onto the drum in
 //! front of the bar. The keyboard is the launcher's from its first frame,
 //! so nothing typed early is lost.
@@ -139,7 +142,7 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 
 use crate::actions::Level;
 use crate::app::WlDock;
-use crate::config::{Config, DockLayout};
+use crate::config::{Config, DockLayout, Position};
 use crate::drum::{self, Drum};
 use crate::filesearch;
 use crate::launcher::{Completion, Nav, Query, Scope, Selection, completion};
@@ -175,6 +178,9 @@ const SCROLLED_MAX: i32 = 8192;
 const SCROLL_STEP: f64 = 50.0;
 /// The matches' names on the drum, of the query's font size.
 const LABEL_FONT: f64 = 0.75;
+/// Of a side dock's morph into the bar, the part spent draining down the
+/// edge into the bottom corner; the rest runs out along the bottom.
+pub const CORNER: f64 = 0.4;
 
 /// Tags of text requests, unique in the process.
 fn next_tag() -> u64 {
@@ -858,6 +864,8 @@ fn pill_layout(style: &LauncherStyle, bar: Rect, name_w: f64, crumbs: &[f64]) ->
 /// Where the dock is, on the launcher's surface.
 struct Attached {
     output: WlOutput,
+    /// The edge the dock is on.
+    edge: Position,
     style: LauncherStyle,
     drum: Drum,
     /// The dock's panel when the bar left it (or is headed back to).
@@ -889,8 +897,8 @@ pub struct LauncherView {
     /// The context pill's icons: the subject's, then the crumbs'.
     pinned_subs: Vec<Sub>,
     fly_sub: Sub,
-    panel: [Sub; 3],
-    bar: [Sub; 3],
+    panel: [Sub; 9],
+    bar: [Sub; 9],
     pill: [Sub; 3],
     /// The subject's name in the pill, and the line before the crumbs.
     pill_name: Line,
@@ -1000,8 +1008,8 @@ impl LauncherView {
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         let sub = || Sub::new(&g, layer.wl_surface(), &no_input, &qh);
-        let panel = [sub(), sub(), sub()];
-        let bar = [sub(), sub(), sub()];
+        let panel = std::array::from_fn(|_| sub());
+        let bar = std::array::from_fn(|_| sub());
         let pill = [sub(), sub(), sub()];
         let search = sub();
         let texts = Texts::new(&sub);
@@ -1092,16 +1100,21 @@ impl LauncherView {
     pub fn configure(&mut self, width: u32, height: u32) {
         let first = !self.configured;
         self.configured = true;
-        // What came from the dock is anchored to the bottom edge: it moves
-        // with it. Some compositors (niri) send `wl_surface.enter`, and so
-        // `attach`, before the first configure, while the height is still 0.
-        let dy = height as f64 - self.height;
+        // What came from the dock is anchored to its edge: it moves with
+        // it. Some compositors (niri) send `wl_surface.enter`, and so
+        // `attach`, before the first configure, while the size is still 0.
+        let (dx, dy) = (width as f64 - self.width, height as f64 - self.height);
         (self.width, self.height) = (width as f64, height as f64);
-        if dy != 0.0 {
-            if let Some(a) = &mut self.attached {
-                a.from.y += dy;
-            }
+        if let Some(a) = &mut self.attached {
+            let (dx, dy) = match a.edge {
+                Position::Bottom => (0.0, dy),
+                Position::Left => (0.0, 0.0),
+                Position::Right => (dx, 0.0),
+            };
+            a.from.x += dx;
+            a.from.y += dy;
             if let Some(f) = &mut self.fly {
+                f.to.x += dx;
                 f.to.y += dy;
             }
         }
@@ -1120,8 +1133,9 @@ impl LauncherView {
     }
 
     /// The dock on `output` hands over (`handover`, on its surface): the
-    /// bar grows out of its panel. `rest_length` is the resting dock's
-    /// length, which the bar is at least.
+    /// bar grows out of its panel (round the corner from a side dock).
+    /// `rest_length` is the resting dock's length, which the bar is at
+    /// least.
     pub fn attach(
         &mut self,
         output: WlOutput,
@@ -1130,25 +1144,26 @@ impl LauncherView {
         handover: Handover,
     ) {
         self.scale = scale.max(1);
-        let dy = self.height - handover.height;
-        let from = Rect::new(
-            handover.panel.x,
-            handover.panel.y + dy,
-            handover.panel.w,
-            handover.panel.h,
-        );
-        let bar = bar_rect(&style, handover.rest_length, self.width, self.height);
+        let from = handover.on_output(handover.panel, (self.width, self.height));
+        // The bar is at least as long as a bottom dock, so it only grows
+        // out of it; a side dock's length has nothing to do with it.
+        let rest_length = match handover.position {
+            Position::Bottom => handover.rest_length,
+            Position::Left | Position::Right => 0.0,
+        };
+        let bar = bar_rect(&style, rest_length, self.width, self.height);
         let drum = Drum::new(style.front(), style.matches, style.far_scale);
         self.roll = Spring::new(0.0, style.response);
         self.morph = Spring::new(0.0, style.response);
         self.morph.retarget(1.0);
         self.attached = Some(Attached {
             output,
+            edge: handover.position,
             style,
             drum,
             from,
             bar,
-            rest_length: handover.rest_length,
+            rest_length,
             panel_shape: None,
             bar_shape: None,
             rendered: (1.0, 1.0),
@@ -1185,13 +1200,14 @@ impl LauncherView {
     fn relayout(&mut self) {
         let scale = self.scale;
         let Some(a) = &mut self.attached else { return };
+        // A square, sliced nine ways: the panel stands along a side dock
+        // and lies along the bottom as the bar.
         let thickness = a.style.thickness();
         let radius = a.style.radius.min(thickness / 2.0).floor();
-        let length = (2.0 * radius + 4.0).max(8.0);
-        a.rendered = (length, thickness);
+        a.rendered = (thickness, thickness);
         let mut cache = self.cache.borrow_mut();
         let key = |color| ShapeKey::Panel {
-            w: length as i32,
+            w: thickness as i32,
             h: thickness as i32,
             radius: radius as i32,
             color,
@@ -2110,8 +2126,8 @@ impl LauncherView {
         self.closing
     }
 
-    /// Run it backwards to `panel` (the dock's, on a dock surface `height`
-    /// tall), sending the front icon to `fly_to` (on the dock's surface)
+    /// Run it backwards to `back.panel` (the dock's, on its surface),
+    /// sending the front icon to `fly_to` (on the dock's surface)
     /// if an app was opened. Gives up the keyboard and the input now.
     pub fn close(&mut self, back: Option<Handover>, fly_to: Option<Rect>) {
         if self.closing {
@@ -2124,15 +2140,13 @@ impl LauncherView {
             .set_keyboard_interactivity(KeyboardInteractivity::None);
         (self.layer.wl_surface()).set_input_region(Some(self.no_input.wl_region()));
         self.morph.retarget(0.0);
-        let dy = |h: f64| self.height - h;
+        let output = (self.width, self.height);
         if let (Some(a), Some(back)) = (&mut self.attached, back) {
-            let d = dy(back.height);
-            a.from = Rect::new(back.panel.x, back.panel.y + d, back.panel.w, back.panel.h);
+            a.from = back.on_output(back.panel, output);
         }
         let front = self.front_rect();
         let selected = self.selected().and_then(|i| self.ring.get(i));
         if let (Some(to), Some(front), Some(r), Some(back)) = (fly_to, front, selected, back) {
-            let d = dy(back.height);
             let response = self
                 .attached
                 .as_ref()
@@ -2142,7 +2156,7 @@ impl LauncherView {
             self.fly = Some(Fly {
                 key: r.key.clone(),
                 from: front,
-                to: Rect::new(to.x, to.y + d, to.w, to.h),
+                to: back.on_output(to, output),
                 t,
             });
         }
@@ -2381,7 +2395,7 @@ impl LauncherView {
     /// The front icon's rect, as drawn now.
     fn front_rect(&self) -> Option<Rect> {
         let a = self.attached.as_ref()?;
-        let bar = a.from.lerp(a.bar, self.morph.value);
+        let bar = morph_rect(a.edge, a.from, a.bar, self.morph.value);
         Some(front_rect(&a.style, bar))
     }
 
@@ -2413,37 +2427,32 @@ impl LauncherView {
         let drum = a.drum;
         let scale = self.scale as f64;
         let m = self.morph.value.clamp(0.0, 1.0);
-        let bar = a.from.lerp(a.bar, self.morph.value);
+        let bar = morph_rect(a.edge, a.from, a.bar, self.morph.value);
         self.bar_at = bar;
+        // How far it has opened: from a side dock, once it is round the
+        // corner, as it runs out along the bottom.
+        let open = match a.edge {
+            Position::Bottom => m,
+            Position::Left | Position::Right => ((m - CORNER) / (1.0 - CORNER)).clamp(0.0, 1.0),
+        };
 
         // The panel turns into the bar.
         let (panel_shape, bar_shape, rendered) =
             (a.panel_shape.clone(), a.bar_shape.clone(), a.rendered);
         let (pill_shape, pill_rendered) = (a.pill_shape.clone(), a.pill_rendered);
-        let pa = if self.parked { 0.0 } else { self.gate(1.0 - m) };
-        let ba = self.gate(m);
+        let pa = if self.parked { 0.0 } else { self.gate(1.0 - open) };
+        let ba = self.gate(open);
         for (subs, shape, alpha) in [
             (&mut self.panel, panel_shape, pa),
             (&mut self.bar, bar_shape, ba),
         ] {
-            let round = &IRect::round;
-            shapes::place_panel(
-                subs,
-                shape.as_ref(),
-                bar,
-                rendered,
-                Axis::Horizontal,
-                scale,
-                round,
-                alpha,
-            );
+            shapes::place_card(subs, shape.as_ref(), bar, rendered, scale, alpha);
         }
 
         // The drum.
         let front = front_rect(&style, bar);
         let (cx, cy) = front.center();
         // The matches slide up in front of the bar as it opens.
-        let open = m;
         let n = self.ring.len();
         self.grow_ring_subs(n.max(1));
         self.grow_pinned_subs(self.pinned.len());
@@ -2679,7 +2688,7 @@ impl LauncherView {
         // The query, the completion and the caret; for files, the path
         // under them. Entering or leaving a level slides the old texts
         // out and the new ones in after them.
-        let text_alpha = self.gate((m - 0.5) / 0.5);
+        let text_alpha = self.gate((open - 0.5) / 0.5);
         let g = self.slide.value.clamp(0.0, 1.0);
         let dist = (bar.w * SLIDE).min(SLIDE_MAX) * self.slide_dir;
         let alpha = self.gate(text_alpha * g);
@@ -2914,6 +2923,21 @@ fn front_rect(style: &LauncherStyle, bar: Rect) -> Rect {
     Rect::new(bar.x + 2.0 * style.padding, bottom - f, f, f)
 }
 
+/// The panel on its way to the bar, `from` (0) to `bar` (1) at `m`. From
+/// a bottom dock it moves and stretches along the bottom. From a side
+/// dock it goes round the corner: until `CORNER` it drains down its edge
+/// into a square in the bottom corner, then runs out along the bottom.
+fn morph_rect(edge: Position, from: Rect, bar: Rect, m: f64) -> Rect {
+    if edge == Position::Bottom {
+        return from.lerp(bar, m);
+    }
+    let corner = Rect::new(from.x, bar.y, from.w, bar.h);
+    match m < CORNER {
+        true => from.lerp(corner, m / CORNER),
+        false => corner.lerp(bar, (m - CORNER) / (1.0 - CORNER)),
+    }
+}
+
 /// The bar at rest on a `width` x `height` output: centered at the
 /// bottom where the panel is, `launcher-width` of the output wide, but at
 /// least `rest_length`, and inside the margins.
@@ -2928,6 +2952,32 @@ fn bar_rect(style: &LauncherStyle, rest_length: f64, width: f64, height: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_side_panel_goes_round_the_corner_into_the_bar() {
+        let bar = Rect::new(576.0, 1004.0, 768.0, 64.0);
+        let left = Rect::new(8.0, 240.0, 64.0, 600.0);
+        let right = Rect::new(1848.0, 240.0, 64.0, 600.0);
+        for from in [left, right] {
+            let edge = if from == left { Position::Left } else { Position::Right };
+            assert_eq!(morph_rect(edge, from, bar, 0.0), from);
+            assert_eq!(morph_rect(edge, from, bar, 1.0), bar);
+            // In the corner: as thick as the panel, on the bar's line.
+            let corner = morph_rect(edge, from, bar, CORNER);
+            assert_eq!(corner, Rect::new(from.x, bar.y, from.w, bar.h));
+            // Draining down: it stays on its edge, its bottom going down.
+            let half = morph_rect(edge, from, bar, CORNER / 2.0);
+            assert_eq!((half.x, half.w), (from.x, from.w));
+            assert!(half.bottom() > from.bottom() && half.h < from.h);
+            // Running out: on the bottom line.
+            let out = morph_rect(edge, from, bar, (1.0 + CORNER) / 2.0);
+            assert_eq!((out.y, out.h), (bar.y, bar.h));
+            assert!(out.w > from.w && out.w < bar.w);
+        }
+        // A bottom dock's panel moves and stretches straight there.
+        let panel = Rect::new(700.0, 1004.0, 520.0, 64.0);
+        assert_eq!(morph_rect(Position::Bottom, panel, bar, 0.5), panel.lerp(bar, 0.5));
+    }
 
     fn press(button: u32) -> Option<Press> {
         let icon = Rect::new(10.0, 20.0, 40.0, 40.0);

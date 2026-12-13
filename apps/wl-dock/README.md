@@ -27,14 +27,15 @@ instance. Right-click for its menu. Drag icons to reorder pins.
 
 https://github.com/user-attachments/assets/7cb773d0-a193-48e1-876c-1e897a82b2c6
 
-`wl-dock --launcher` turns a bottom dock into a search bar for apps. Bind it to
+`wl-dock --launcher` turns the dock into a search bar for apps. Bind it to
 a key, for example on niri:
 
 ```kdl
 Mod+Space { spawn "wl-dock" "--launcher"; }
 ```
 
-It opens on the focused output, whose dock must be at the bottom. Type to search
+It opens on the focused output, at the bottom: a left or right dock's panel goes
+round the corner into the bar, and back when it closes. Type to search
 the installed apps by name, generic name, keywords, desktop ID and command;
 acronyms work (`vsc` finds Visual Studio Code), and apps you open often rank
 higher. The best matches stand on a drum above the bar: Up or Ctrl+N rolls the

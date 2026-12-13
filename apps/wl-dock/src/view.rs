@@ -725,8 +725,23 @@ pub struct Handover {
     pub rest: Rect,
     /// The resting panel's length.
     pub rest_length: f64,
-    /// The surface's height.
+    /// The edge the dock is on.
+    pub position: Position,
+    /// The surface's width and height.
+    pub width: f64,
     pub height: f64,
+}
+
+impl Handover {
+    /// `r` on the dock's surface, on a surface covering its whole output
+    /// `output` big: the dock's surface lies along its edge.
+    pub fn on_output(&self, r: Rect, output: (f64, f64)) -> Rect {
+        match self.position {
+            Position::Bottom => Rect::new(r.x, r.y + output.1 - self.height, r.w, r.h),
+            Position::Left => r,
+            Position::Right => Rect::new(r.x + output.0 - self.width, r.y, r.w, r.h),
+        }
+    }
 }
 
 /// Where a dock is, for what rises out of it, on its own surface.
@@ -3001,7 +3016,6 @@ impl DockView {
 
         // The panel; the launcher draws it while it is open.
         let (panel, panel_u, length) = self.panel_at(row, slide);
-        let mid = panel_u + length / 2.0;
         let panel_alpha = match self.takeover {
             Some(_) => 0.0,
             None => self.gate(present.min(1.0)) * seen,
@@ -3032,8 +3046,17 @@ impl DockView {
                 None => present.min(1.0),
             },
         });
-        // Into the launcher's bar: the icons shrink into its center.
+        // Into the launcher's bar: the icons shrink into its center. From a
+        // side dock the bar goes round the corner to the bottom: they
+        // shrink into the panel's bottom end, as it drains down there.
         let morph = (self.takeover.as_ref()).map_or(0.0, |l| l.morph.value.clamp(0.0, 1.0));
+        let (morph, mid) = match frame.axis() {
+            shapes::Axis::Horizontal => (morph, panel_u + length / 2.0),
+            shapes::Axis::Vertical => (
+                (morph / crate::launcherview::CORNER).min(1.0),
+                panel_u + length - m.panel() / 2.0,
+            ),
+        };
         let landing_app = (self.takeover.as_ref()).and_then(|l| l.landing.clone());
         let into = |u: f64| lerp(u, mid, morph);
 
@@ -3316,10 +3339,16 @@ impl DockView {
 
     // -- the launcher and areas: taking over the panel ------------------------
 
-    /// Whether the launcher (or an area's morph) can open on this dock:
-    /// it is at the bottom and on screen.
+    /// Whether the launcher can open on this dock: it is on screen. From
+    /// a side dock, its bar goes round the corner to the bottom.
     pub fn takes_launcher(&self) -> bool {
-        self.style.layout.position == Position::Bottom && self.configured && self.height > 0
+        self.configured && self.width > 0 && self.height > 0
+    }
+
+    /// Whether an area grows out of this dock's panel: it is at the
+    /// bottom and on screen (beside a side dock it is a bubble).
+    pub fn takes_area(&self) -> bool {
+        self.style.layout.position == Position::Bottom && self.takes_launcher()
     }
 
     /// What the launcher or an area takes over: where the panel is now,
@@ -3334,6 +3363,8 @@ impl DockView {
             panel,
             rest,
             rest_length,
+            position: self.style.layout.position,
+            width: self.width as f64,
             height: self.height as f64,
         }
     }
