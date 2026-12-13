@@ -4,16 +4,19 @@
 //!
 //! For a file, its directory is watched rather than the file, so editors
 //! that save by writing a new file and renaming it over the old one, files
-//! that don't exist yet, and files that are removed all work.
+//! that don't exist yet, and files that are removed all work. Every watch
+//! shares the process's one inotify instance (`hub`).
 
 use std::ffi::OsString;
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken, generic::Generic};
-use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+use calloop::channel::Event;
+use calloop::{LoopHandle, RegistrationToken};
+use rustix::fs::inotify::{ReadFlags, WatchFlags};
+
+use crate::hub;
 
 /// Call `f` whenever the file at `path` may have changed: written,
 /// created, renamed over or removed. Its directory must exist. Remove the
@@ -50,38 +53,23 @@ fn watch<D: 'static>(
     name: Option<OsString>,
     mut f: impl FnMut(&mut D) + 'static,
 ) -> io::Result<RegistrationToken> {
-    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-    let flags = WatchFlags::CLOSE_WRITE
-        | WatchFlags::CREATE
-        | WatchFlags::DELETE
-        | WatchFlags::MOVED_FROM
-        | WatchFlags::MOVED_TO;
-    inotify::add_watch(&fd, dir, flags)?;
-    let source = Generic::new(fd, Interest::READ, Mode::Level);
+    let (sub, events) = hub::subscribe()?;
+    sub.add(dir, WatchFlags::empty())?;
     handle
-        .insert_source(source, move |_, fd, data| {
-            let mut buf = [MaybeUninit::uninit(); 4096];
-            let mut reader = inotify::Reader::new(&**fd, &mut buf);
-            let mut hit = false;
-            loop {
-                match reader.next() {
-                    Ok(event) => {
-                        // Events were lost: any of them may have been ours.
-                        hit |= event.events().contains(ReadFlags::QUEUE_OVERFLOW)
-                            || name.as_ref().is_none_or(|name| {
-                                (event.file_name()).is_some_and(|n| n.to_bytes() == name.as_bytes())
-                            });
-                    }
-                    Err(rustix::io::Errno::INTR) => continue,
-                    // WOULDBLOCK: all read. Anything else: try again on
-                    // the next wakeup.
-                    Err(_) => break,
-                }
-            }
+        .insert_source(events, move |event, _, data| {
+            // Owned here: removing the source releases the folder.
+            let _ = &sub;
+            let Event::Msg(batch) = event else {
+                return;
+            };
+            let hit = batch.iter().any(|e| {
+                // Events were lost: any of them may have been ours.
+                e.mask.contains(ReadFlags::QUEUE_OVERFLOW)
+                    || name.as_ref().is_none_or(|name| e.name.as_deref() == Some(name.as_bytes()))
+            });
             if hit {
                 f(data);
             }
-            Ok(PostAction::Continue)
         })
         .map_err(|e| io::Error::other(e.to_string()))
 }

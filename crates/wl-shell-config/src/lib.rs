@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod de;
 pub mod desktop;
 pub mod file;
+mod hub;
 pub mod output;
 pub mod reload;
 pub mod tree;

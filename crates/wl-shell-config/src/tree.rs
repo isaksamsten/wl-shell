@@ -12,17 +12,19 @@
 //! Directories starting with `.` (`.git`, editors' temporary
 //! directories) aren't watched, and symlinked directories aren't
 //! followed. Events about dot files in watched directories are reported.
+//! The tree shares the process's one inotify instance (`hub`).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken, generic::Generic};
-use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+use calloop::channel::Event;
+use calloop::{LoopHandle, RegistrationToken};
+use rustix::fs::inotify::{ReadFlags, WatchFlags};
+
+use crate::hub::{self, Raw, Sub};
 
 /// What happened in the tree; paths are relative to its root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,69 +53,32 @@ pub fn watch_tree<D: 'static>(
     dir: &Path,
     mut f: impl FnMut(&mut D, Vec<TreeEvent>) + 'static,
 ) -> io::Result<RegistrationToken> {
-    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+    let (sub, events) = hub::subscribe()?;
     let mut tree = Tree {
         root: dir.to_path_buf(),
         dirs: HashMap::new(),
     };
     // The root must be watched; what is under it, as far as it can be.
-    let root = inotify::add_watch(&fd, dir, flags())?;
+    let root = sub.add(dir, flags())?;
     tree.dirs.insert(root, PathBuf::new());
-    tree.add_below(&fd, Path::new(""), None);
-    let source = Generic::new(fd, Interest::READ, Mode::Level);
+    tree.add_below(&sub, Path::new(""), None);
     handle
-        .insert_source(source, move |_, fd, data| {
-            let raw = read(&**fd);
-            if raw.is_empty() {
-                return Ok(PostAction::Continue);
-            }
-            let events = tree.process(&**fd, raw);
+        .insert_source(events, move |event, _, data| {
+            // `sub` is owned here: removing the source releases the tree.
+            let Event::Msg(raw) = event else {
+                return;
+            };
+            let events = tree.process(&sub, raw);
             if !events.is_empty() {
                 f(data, events);
             }
-            Ok(PostAction::Continue)
         })
         .map_err(|e| io::Error::other(e.to_string()))
 }
 
+/// What a tree's directories are watched with, besides `hub::FLAGS`.
 fn flags() -> WatchFlags {
-    WatchFlags::CLOSE_WRITE
-        | WatchFlags::CREATE
-        | WatchFlags::DELETE
-        | WatchFlags::MOVED_FROM
-        | WatchFlags::MOVED_TO
-        | WatchFlags::ONLYDIR
-        | WatchFlags::DONT_FOLLOW
-}
-
-/// An event as read.
-struct Raw {
-    wd: i32,
-    mask: ReadFlags,
-    cookie: u32,
-    name: Option<Vec<u8>>,
-}
-
-/// Every event queued.
-fn read(fd: impl AsFd) -> Vec<Raw> {
-    let mut buf = [MaybeUninit::uninit(); 8192];
-    let mut reader = inotify::Reader::new(fd, &mut buf);
-    let mut out = Vec::new();
-    loop {
-        match reader.next() {
-            Ok(e) => out.push(Raw {
-                wd: e.wd(),
-                mask: e.events(),
-                cookie: e.cookie(),
-                name: e.file_name().map(|n| n.to_bytes().to_vec()),
-            }),
-            Err(rustix::io::Errno::INTR) => continue,
-            // WOULDBLOCK: all read. Anything else: try again on the next
-            // wakeup.
-            Err(_) => break,
-        }
-    }
-    out
+    WatchFlags::ONLYDIR | WatchFlags::DONT_FOLLOW
 }
 
 /// Whether a directory named so is left out.
@@ -138,27 +103,22 @@ impl Tree {
     }
 
     /// Watch `rel` and the directories under it.
-    fn add(&mut self, fd: impl AsFd + Copy, rel: &Path, found: Option<&mut Vec<TreeEvent>>) {
+    fn add(&mut self, sub: &Sub, rel: &Path, found: Option<&mut Vec<TreeEvent>>) {
         if hidden(rel) {
             return;
         }
-        match inotify::add_watch(fd, self.root.join(rel), flags()) {
+        match sub.add(&self.root.join(rel), flags()) {
             Ok(wd) => {
                 self.dirs.insert(wd, rel.to_path_buf());
             }
             Err(_) => return, // gone again, or not a directory
         }
-        self.add_below(fd, rel, found);
+        self.add_below(sub, rel, found);
     }
 
     /// Watch the directories under `rel`, reporting what is in them to
     /// `found` if given.
-    fn add_below(
-        &mut self,
-        fd: impl AsFd + Copy,
-        rel: &Path,
-        mut found: Option<&mut Vec<TreeEvent>>,
-    ) {
+    fn add_below(&mut self, sub: &Sub, rel: &Path, mut found: Option<&mut Vec<TreeEvent>>) {
         let Ok(entries) = std::fs::read_dir(self.root.join(rel)) else {
             return;
         };
@@ -175,29 +135,29 @@ impl Tree {
                 });
             }
             if kind.is_dir() && !skipped(&name) {
-                self.add(fd, &path, found.as_deref_mut());
+                self.add(sub, &path, found.as_deref_mut());
             }
         }
     }
 
     /// Stop watching `rel` and everything under it.
-    fn remove(&mut self, fd: impl AsFd + Copy, rel: &Path) {
+    fn remove(&mut self, sub: &Sub, rel: &Path) {
         self.dirs.retain(|wd, d| {
             let under = d.starts_with(rel);
             if under {
-                let _ = inotify::remove_watch(fd, *wd);
+                sub.release(*wd);
             }
             !under
         });
     }
 
     /// `from` (watched or not) is now `to`.
-    fn moved(&mut self, fd: impl AsFd + Copy, from: &Path, to: &Path, found: &mut Vec<TreeEvent>) {
+    fn moved(&mut self, sub: &Sub, from: &Path, to: &Path, found: &mut Vec<TreeEvent>) {
         if hidden(to) {
-            return self.remove(fd, from);
+            return self.remove(sub, from);
         }
         if !self.watched(from) {
-            return self.add(fd, to, Some(found));
+            return self.add(sub, to, Some(found));
         }
         for d in self.dirs.values_mut() {
             if let Ok(rest) = d.strip_prefix(from) {
@@ -207,7 +167,7 @@ impl Tree {
     }
 
     /// Make events of what was read, following the directories.
-    fn process(&mut self, fd: impl AsFd + Copy, raw: Vec<Raw>) -> Vec<TreeEvent> {
+    fn process(&mut self, sub: &Sub, raw: Vec<Raw>) -> Vec<TreeEvent> {
         let mut out = Vec::new();
         // Moves out not matched yet: the cookie, and where their
         // `Removed` is in `out`.
@@ -236,7 +196,7 @@ impl Tree {
                 });
                 if is_dir {
                     let mut found = Vec::new();
-                    self.add(fd, &path, Some(&mut found));
+                    self.add(sub, &path, Some(&mut found));
                     out.extend(found);
                 }
             } else if e.mask.contains(ReadFlags::DELETE) {
@@ -253,7 +213,7 @@ impl Tree {
                 match from {
                     Some((i, from)) => {
                         if is_dir {
-                            self.moved(fd, &from, &path, &mut found);
+                            self.moved(sub, &from, &path, &mut found);
                         }
                         out[i] = TreeEvent::Moved {
                             from,
@@ -267,7 +227,7 @@ impl Tree {
                             dir: is_dir,
                         });
                         if is_dir {
-                            self.add(fd, &path, Some(&mut found));
+                            self.add(sub, &path, Some(&mut found));
                         }
                     }
                 }
@@ -278,13 +238,13 @@ impl Tree {
         for i in froms.into_values() {
             if let TreeEvent::Removed { path, dir: true } = &out[i] {
                 let path = path.clone();
-                self.remove(fd, &path);
+                self.remove(sub, &path);
             }
         }
         if rescan {
             // Watch whatever directories were missed (watching one again
             // keeps its watch).
-            self.add_below(fd, Path::new(""), None);
+            self.add_below(sub, Path::new(""), None);
             out.push(TreeEvent::Rescan);
         }
         out

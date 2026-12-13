@@ -29,7 +29,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value};
@@ -98,25 +98,29 @@ impl Watch {
     }
 }
 
-static WATCHER: OnceLock<Result<&'static Watcher, String>> = OnceLock::new();
+/// Made when first needed. Not kept when making it fails (no inotify
+/// instances left, say), so the next watch tries again.
+static WATCHER: Mutex<Option<Arc<Watcher>>> = Mutex::new(None);
 
 /// The watcher, its thread started when first asked for.
-fn watcher() -> Result<&'static Watcher, String> {
-    WATCHER
-        .get_or_init(|| {
-            let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
-                .map_err(|e| format!("inotify: {e}"))?;
-            let w: &'static Watcher = Box::leak(Box::new(Watcher {
-                fd,
-                inner: Mutex::default(),
-            }));
-            std::thread::Builder::new()
-                .name("lua-watch".into())
-                .spawn(move || w.serve())
-                .map_err(|e| format!("watch thread: {e}"))?;
-            Ok(w)
-        })
-        .clone()
+fn watcher() -> Result<Arc<Watcher>, String> {
+    let mut watcher = lock(&WATCHER);
+    if let Some(w) = &*watcher {
+        return Ok(w.clone());
+    }
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
+        .map_err(|e| format!("inotify: {e}"))?;
+    let w = Arc::new(Watcher {
+        fd,
+        inner: Mutex::default(),
+    });
+    let t = w.clone();
+    std::thread::Builder::new()
+        .name("lua-watch".into())
+        .spawn(move || t.serve())
+        .map_err(|e| format!("watch thread: {e}"))?;
+    *watcher = Some(w.clone());
+    Ok(w)
 }
 
 /// Whether `name` is a dot folder, which recursive watches skip.
@@ -165,7 +169,8 @@ fn add(link: Link, epoch: u64, id: u64, path: PathBuf, recursive: bool) -> Resul
 
 /// Stop watch `id`.
 pub(crate) fn cancel(id: u64) {
-    if let Some(Ok(w)) = WATCHER.get() {
+    let w = lock(&WATCHER).clone();
+    if let Some(w) = w {
         w.remove(&mut lock(&w.inner), id);
     }
 }
