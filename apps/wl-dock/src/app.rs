@@ -1277,6 +1277,7 @@ impl WlDock {
         let style = self.docks.first()?.style();
         Some(BannerStyle {
             width: self.config.banners.width as f64,
+            align: self.config.banners.align,
             osd_width: self.config.osd.width as f64,
             osd_length: self.config.osd.length as f64,
             osd_align: self.config.osd.align,

@@ -840,6 +840,9 @@ pub struct BannersConfig {
     /// A bar on each banner that times out shrinks as its time runs
     /// (unless the plugin says otherwise).
     pub countdown: bool,
+    /// Beside a side dock: where the stack sits along the panel (its
+    /// top, middle or bottom).
+    pub align: SideAlign,
 }
 
 impl Default for BannersConfig {
@@ -849,6 +852,7 @@ impl Default for BannersConfig {
             width: 360,
             output: Mode::Focused,
             countdown: true,
+            align: SideAlign::Center,
         }
     }
 }
@@ -861,9 +865,10 @@ fn banner_width<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     de::bounded(d, 160, 1200)
 }
 
+/// Where a banner's stack or OSD sits along a side dock's panel.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub enum OsdAlign {
+pub enum SideAlign {
     Start,
     Center,
     End,
@@ -878,7 +883,7 @@ pub struct OsdConfig {
     pub width: u32,
     #[serde(deserialize_with = "osd_length")]
     pub length: u32,
-    pub align: OsdAlign,
+    pub align: SideAlign,
 }
 
 impl Default for OsdConfig {
@@ -886,7 +891,7 @@ impl Default for OsdConfig {
         Self {
             width: 260,
             length: 260,
-            align: OsdAlign::Center,
+            align: SideAlign::Center,
         }
     }
 }
@@ -1657,7 +1662,7 @@ mod tests {
         assert_eq!(c.area, AreaConfig::default());
         assert_eq!(c.osd.width, 260);
         let c = parse(
-            "[banners]\nmax = 5\nwidth = 400\noutput = \"all\"\ncountdown = false\n\
+            "[banners]\nmax = 5\nwidth = 400\noutput = \"all\"\ncountdown = false\nalign = \"start\"\n\
              [osd]\nwidth = 300\n\
              [area]\nmax-width = 0.8\nmax-height = 1\narm = 0",
         )
@@ -1666,6 +1671,8 @@ mod tests {
         assert_eq!(c.osd.width, 300);
         assert_eq!(c.banners.output, Mode::All);
         assert!(!c.banners.countdown);
+        assert_eq!(c.banners.align, SideAlign::Start);
+        assert_eq!(BannersConfig::default().align, SideAlign::Center);
         assert_eq!(
             (c.area.max_width, c.area.max_height, c.area.arm),
             (0.8, 1.0, 0)
@@ -1681,6 +1688,7 @@ mod tests {
             "[banners]\nmax = 0",
             "[banners]\nwidth = 50",
             "[banners]\ntimeout = 1",
+            "[banners]\nalign = \"middle\"",
             "[area]\nmax-width = 0",
             "[osd]\nwidth = 100",
             "[osd]\nwidth = 900",

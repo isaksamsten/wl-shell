@@ -16,6 +16,12 @@
 //! bottom dock) past a third of its width. A swipe that falls short
 //! springs back.
 //!
+//! Beside a side dock, `[banners] align` places the stack along the
+//! panel (its top, middle or bottom) as `[osd] align` does the OSD's
+//! slot. There a card comes and goes as the OSD does: in its place,
+//! sliding in from the dock's edge and back as it fades, while the
+//! others spring to keep the stack aligned.
+//!
 //! What the stack shows comes from banners.rs (`sync`); a timeout pauses
 //! while the pointer is on its card (the owner asks `hovered`). A card
 //! that times out may show a countdown: a thin bar along its bottom that
@@ -58,7 +64,7 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 
 use crate::app::WlDock;
 use crate::banners::{BannerId, Timer};
-use crate::config::{OsdAlign, Position};
+use crate::config::{SideAlign, Position};
 use crate::view::DockPlace;
 use wl_shell_ui::tree::{self as treeview, TreeStyle};
 
@@ -88,10 +94,12 @@ const BAR_INSET: f64 = 5.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct BannerStyle {
     pub width: f64,
+    /// Where the stack sits along a side dock's panel (`[banners] align`).
+    pub align: SideAlign,
     /// An OSD's width (`[osd] width`).
     pub osd_width: f64,
     pub osd_length: f64,
-    pub osd_align: OsdAlign,
+    pub osd_align: SideAlign,
     pub background: u32,
     pub radius: f64,
     pub shadow: Option<shadow::Settings>,
@@ -393,6 +401,7 @@ impl BannerView {
         }
         let now = Instant::now();
         let animations = self.style.animations;
+        let side_motion = self.side_motion();
         for c in self.cards.iter_mut().filter(|c| !c.leaving) {
             if c.osd {
                 if osd.as_ref().is_some_and(|(id, _)| *id == c.id) {
@@ -410,7 +419,9 @@ impl BannerView {
                 c.tree.freeze();
                 c.timer = c.timer.map(|t| t.stopped(now));
                 c.presence.retarget(0.0);
-                if !c.swiped {
+                // Back into the dock: down the column, or (beside a side
+                // dock, see `side_motion`) toward its edge as it fades.
+                if !c.swiped && !side_motion {
                     c.pos.retarget(-(c.height() + GAP));
                 }
             }
@@ -641,21 +652,39 @@ impl BannerView {
         }
     }
 
+    /// Beside a side dock, cards come and go as the OSD does: in their
+    /// place, sliding in from the dock's edge, rather than rising up the
+    /// column.
+    fn side_motion(&self) -> bool {
+        self.anchor.is_some_and(|a| a.position != Position::Bottom)
+    }
+
     /// Point the OSD at its slot and the cards at their places in the
-    /// stack, which starts past the OSD.
+    /// stack, which starts past the OSD. Without an OSD, beside a side
+    /// dock, the stack as a whole is aligned on the panel (`[banners]
+    /// align`).
     fn layout(&mut self) {
+        // Not on an output yet (the compositor puts it on the focused
+        // one): its dock, and so where the cards go, isn't known. Placed
+        // now, they would start as if from a bottom dock and spring over
+        // once it is; they wait, unseen, instead.
+        if self.output.is_none() {
+            return;
+        }
         let animations = self.style.animations;
+        let side_motion = self.side_motion();
         let side = self
             .anchor
             .filter(|a| a.position != Position::Bottom)
             .map(|a| a.on_output(a.panel, self.size));
         let mut down = false;
         let mut at = 0.0;
+        let mut slotted = false;
         if let Some(c) = self.cards.iter_mut().find(|c| c.osd && !c.leaving) {
             let h = c.height();
             if h > 0.0 {
                 let slot = side.map_or(0.0, |panel| {
-                    down = self.style.osd_align == OsdAlign::Start;
+                    down = self.style.osd_align == SideAlign::Start;
                     slot_offset(panel, h, self.size.1, self.style.osd_align)
                 });
                 if !c.placed {
@@ -678,6 +707,18 @@ impl BannerView {
                     false => c.size.snap(h),
                 }
                 at = if down { slot - GAP } else { slot + h + GAP };
+                slotted = true;
+            }
+        }
+        if !slotted && let Some(panel) = side {
+            let (n, sum) = (self.cards.iter())
+                .filter(|c| !c.leaving && !c.osd)
+                .map(Card::height)
+                .filter(|&h| h > 0.0)
+                .fold((0, 0.0), |(n, sum), h| (n + 1, sum + h));
+            if n > 0 {
+                let total = sum + GAP * (n - 1) as f64;
+                at = slot_offset(panel, total, self.size.1, self.style.align);
             }
         }
         for c in self.cards.iter_mut().filter(|c| !c.leaving && !c.osd) {
@@ -685,14 +726,18 @@ impl BannerView {
             if h <= 0.0 {
                 continue;
             }
-            if !c.placed {
-                // Out of the dock.
-                c.placed = true;
-                c.pos.snap(-(h + GAP));
-                c.presence.retarget(1.0);
-            }
             if down {
                 at -= h;
+            }
+            if !c.placed {
+                c.placed = true;
+                match side_motion {
+                    // In its place, sliding in from the dock's edge.
+                    true => c.pos.snap(at),
+                    // Out of the dock.
+                    false => c.pos.snap(-(h + GAP)),
+                }
+                c.presence.retarget(1.0);
             }
             if animations {
                 c.pos.retarget(at);
@@ -949,11 +994,12 @@ impl BannerView {
         );
         let mut input = Vec::new();
         let mut close_at = None;
-        let down = self.style.osd_align == OsdAlign::Start
+        let down = self.style.osd_align == SideAlign::Start
             && self.anchor.is_some_and(|a| a.position != Position::Bottom)
             && self.cards.iter().any(|c| c.osd && !c.leaving && c.placed);
         let mut far: Option<f64> = None;
         let now = Instant::now();
+        let side_motion = self.side_motion();
         for i in 0..self.cards.len() {
             let (pos, h, full, w, presence, offset, placed) = {
                 let c = &self.cards[i];
@@ -977,7 +1023,14 @@ impl BannerView {
                 continue;
             }
             let mut base = self.rect_at(pos, w, h);
-            if self.cards[i].osd && !self.cards[i].leaving {
+            // An OSD slides in from the dock's edge, and fades where it is.
+            // Beside a side dock, cards slide in and back out that way.
+            let c = &self.cards[i];
+            let slides = match c.osd {
+                true => !c.leaving,
+                false => side_motion && !c.swiped,
+            };
+            if slides {
                 let edge = self.anchor.map_or(Position::Bottom, |a| a.position);
                 let (dx, dy) = entrance_offset(edge, presence);
                 base.x += dx;
@@ -1078,11 +1131,11 @@ fn entrance_offset(edge: Position, presence: f64) -> (f64, f64) {
 }
 
 /// Distance up from the panel's bottom to the OSD's bottom edge.
-fn slot_offset(panel: Rect, height: f64, screen: f64, align: OsdAlign) -> f64 {
+fn slot_offset(panel: Rect, height: f64, screen: f64, align: SideAlign) -> f64 {
     let top = match align {
-        OsdAlign::Start => panel.y,
-        OsdAlign::Center => panel.y + (panel.h - height) / 2.0,
-        OsdAlign::End => panel.bottom() - height,
+        SideAlign::Start => panel.y,
+        SideAlign::Center => panel.y + (panel.h - height) / 2.0,
+        SideAlign::End => panel.bottom() - height,
     };
     panel.bottom() - top.clamp(GAP, (screen - height - GAP).max(GAP)) - height
 }
@@ -1139,12 +1192,12 @@ mod tests {
     fn side_slot_aligns_to_panel_and_stays_on_screen() {
         let panel = Rect::new(0.0, 100.0, 60.0, 600.0);
         let top = |align| panel.bottom() - slot_offset(panel, 260.0, 900.0, align) - 260.0;
-        assert_eq!(top(OsdAlign::Start), 100.0);
-        assert_eq!(top(OsdAlign::Center), 270.0);
-        assert_eq!(top(OsdAlign::End), 440.0);
+        assert_eq!(top(SideAlign::Start), 100.0);
+        assert_eq!(top(SideAlign::Center), 270.0);
+        assert_eq!(top(SideAlign::End), 440.0);
         let short = Rect::new(0.0, 0.0, 60.0, 100.0);
         assert_eq!(
-            slot_offset(short, 260.0, 900.0, OsdAlign::Center),
+            slot_offset(short, 260.0, 900.0, SideAlign::Center),
             -160.0 - GAP
         );
     }

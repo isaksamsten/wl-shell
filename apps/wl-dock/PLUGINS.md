@@ -1021,11 +1021,15 @@ end
 
 - **Where.** Above the dock's panel, the newest nearest it; at most
   `max` show, the others wait (a `+3` badge says how many) and show as
-  the stack shrinks. Critical ones go first, low ones last. A hidden dock
+  the stack shrinks. Critical ones go first, low ones last. Beside a
+  side dock, `[banners] align` places the stack along the panel: at its
+  top, centered on it (the default), or at its bottom. A hidden dock
   stays hidden: they rise from the screen edge. While an area is open,
   they move out of its way.
 - **Motion.** A banner slides out of the dock and fades in; the others
-  move up. Closing slides it back into the dock.
+  move up. Closing slides it back into the dock. Beside a side dock, a
+  banner slides in from the dock's edge in its place, as an OSD does,
+  and the stack springs to stay aligned.
 - **Countdown.** A banner that times out shows a thin bar along its
   bottom that shrinks from both ends toward the middle as its time runs,
   and stops while it is paused. `countdown = false` (or `[banners]
@@ -1081,6 +1085,7 @@ max = 3                 # Shown at once; 1–10
 width = 360             # px; 160–1200
 output = "focused"      # "focused" (the focused output's dock), "all", or an output pattern
 countdown = true        # A bar shows a banner's time left (unless it says otherwise)
+align = "center"        # Side docks: the stack at the panel's "start", "center" or "end"
 
 [osd]
 width = 260             # Horizontal card width, px; 120–800
