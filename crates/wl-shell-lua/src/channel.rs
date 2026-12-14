@@ -74,7 +74,7 @@ pub struct Tile {
 /// logical pixels (the bound of a size that is the tree's own), the
 /// output's scale, which output it is for a plugin drawn per output
 /// (`per_output = true`), and the contrast of the wallpaper under it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub w: f64,
     pub h: f64,
@@ -90,6 +90,22 @@ pub struct Frame {
     pub scheme: String,
     /// The wallpaper under the widget, if it is known.
     pub backdrop: Option<Backdrop>,
+    /// The outputs the placement shows on, in the order of the outputs
+    /// (`frame.outputs`).
+    pub outputs: Vec<String>,
+    /// The items shown now, by key, each measured under itself
+    /// (`frame.items`).
+    pub items: BTreeMap<String, ItemFrame>,
+}
+
+/// What the host measured under an item it shows (`frame.items[key]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ItemFrame {
+    /// The output it is on.
+    pub output: String,
+    /// `"dark"` or `"light"`: the wallpaper under it.
+    pub scheme: String,
+    pub backdrop: Option<Backdrop>,
 }
 
 /// The wallpaper under a desktop widget (`frame.backdrop`).
@@ -100,6 +116,25 @@ pub struct Backdrop {
     /// Its average color, 0xRRGGBB.
     pub color: u32,
 }
+
+/// One of the items `desktop(frame)` returned with `ui.items{ ... }`: a
+/// tree with a key and a place of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopItem {
+    /// Unique in its list.
+    pub key: String,
+    /// The output it is on (a plugin with one list for every output).
+    pub output: Option<String>,
+    /// Where it is, as fractions (0-1) of the room it can move in; None:
+    /// placed by the host.
+    pub at: Option<(f64, f64)>,
+    /// The user may move it with the pointer.
+    pub movable: bool,
+    pub tree: Arc<Node>,
+}
+
+/// The most items one list has; more are left out.
+pub const MAX_DESKTOP_ITEMS: usize = 64;
 
 /// What is asked. Widgets ask for their label, icon and popup and tell
 /// of interaction; the launcher asks for an action's choices, runs
@@ -193,18 +228,39 @@ pub enum RequestKind {
     Desktop(Frame),
     /// Something happened to node `key` of a desktop widget's tree: the
     /// one drawn for `output` (its `frame.output`: None for a plugin
-    /// with one tree for every output).
+    /// with one tree for every output), or, with `item`, that item's
+    /// tree in the list drawn for it.
     DesktopInteraction {
         output: Option<String>,
+        item: Option<String>,
         key: String,
         event: PopupEvent,
     },
     /// A desktop widget was clicked outside any of its nodes' handlers,
     /// with `button` (`"left"`, `"middle"` or `"right"`), on `output`
-    /// (its connector name): its `on_click(button, output)`.
+    /// (its connector name), on its item `item` if it has items: its
+    /// `on_click(button, output, item)`.
     DesktopClick {
         button: String,
         output: Option<String>,
+        item: Option<String>,
+    },
+    /// The wheel turned a step over a desktop widget outside its nodes'
+    /// (in `dir`), on `output`, on its item `item` if it has items: its
+    /// `on_scroll(dir, output, item)`.
+    DesktopScroll {
+        dir: String,
+        output: Option<String>,
+        item: Option<String>,
+    },
+    /// The user moved the desktop item `key` (to `x`, `y`: fractions of
+    /// the room it can move in, on `output`): its `on_move(key, x, y,
+    /// output)`.
+    DesktopMove {
+        key: String,
+        x: f64,
+        y: f64,
+        output: String,
     },
     /// A desktop widget became visible (`on`) or hidden: its frame
     /// callbacks came again, or stopped. For the tree drawn for `output`
@@ -304,6 +360,8 @@ impl RequestKind {
             | RequestKind::Scroll { .. }
             | RequestKind::DesktopInteraction { .. }
             | RequestKind::DesktopClick { .. }
+            | RequestKind::DesktopScroll { .. }
+            | RequestKind::DesktopMove { .. }
             | RequestKind::DesktopVisible { .. } => Topic::Interaction,
             RequestKind::Choices { .. } => Topic::Choices,
             RequestKind::Run { .. } | RequestKind::Open { .. } => Topic::Run,
@@ -363,6 +421,9 @@ pub enum Reply {
     Items(Vec<Item>),
     /// A desktop widget's tree; None: nothing shows.
     Desktop(Option<Arc<Node>>),
+    /// A desktop widget's items (`ui.items{ ... }`), in order: later
+    /// ones above earlier ones.
+    DesktopItems(Arc<[DesktopItem]>),
     Done,
 }
 

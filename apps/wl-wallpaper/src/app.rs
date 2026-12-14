@@ -49,6 +49,23 @@
 //! not seen. Its veil is the wallpaper's glass picture, so the wallpaper
 //! has one while there is a dashboard. Escape, or a click beside its
 //! widgets, sends it away.
+//!
+//! Items: a placement whose plugin returns `ui.items{ ... }` is an area
+//! (its box, laid out by desktop.rs but taking no room where widgets
+//! stack), with no tree of its own; each of its items is a `Desk` of its
+//! own (`Desk::item`), with its own subsurface, view, contrast, glass,
+//! frame callbacks and input rect, placed in the area by items.rs (from
+//! its fractions, or by the host's flow around the widgets). Items are
+//! below every widget (`restack`), in config order, then list order,
+//! then the order they were moved in. A left press on a movable item,
+//! where none of its nodes keeps presses, moves it once the pointer goes
+//! `pointer::MOVE_START`: its click is off, and each step only puts its
+//! subsurface somewhere else, kept in its area, paced by its frame
+//! callbacks (no Lua, no painting). On release it stays where it was
+//! dropped until the next list says otherwise, is measured there, and
+//! its plugin hears `on_move`. The pointer leaving without a release,
+//! the plugin reloading, or the item going from the list end the move
+//! where it is, without `on_move`.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -83,6 +100,7 @@ use crate::contrast::{self, Backdrop, Dim};
 use crate::dashboard::{self, Dashboard, Veil};
 use crate::desktop::{self, Align, Anchor, Laid, Show};
 use crate::ipc::WallpaperRequest;
+use crate::items;
 use crate::loader::{Blur, Key, Loaded, Loader};
 use crate::pointer::{self, DeskId, Pointer};
 use crate::resolve::{Source, Wallpaper, resolve};
@@ -99,7 +117,7 @@ const DIM_GRID: f64 = 16.0;
 /// How far outside its box a dim fades out, logical pixels.
 const DIM_FEATHER: f64 = 48.0;
 
-/// A desktop widget on an output.
+/// A desktop widget on an output, an area for items, or an item.
 struct Desk {
     /// Its placement's name, and its plugin instance.
     name: String,
@@ -108,6 +126,10 @@ struct Desk {
     dim: f64,
     /// On the desktop, the dashboard, or both.
     show: Show,
+    /// Its plugin returns items: it is their area, with no tree.
+    area: bool,
+    /// One of its placement's items.
+    item: Option<Item>,
     /// The root its tree is on: the wallpaper's, the dashboard's, or
     /// none (only on the dashboard, and that is closed).
     parent: Option<WlSurface>,
@@ -135,6 +157,27 @@ struct Desk {
     id: u64,
 }
 
+/// An item in its placement's area.
+struct Item {
+    key: String,
+    tree: Arc<ui::Node>,
+    movable: bool,
+    /// The area it is in (logical pixels on its output).
+    area: desktop::Rect,
+    /// Its place in the list (fractions); None: the host's.
+    at: Option<(f64, f64)>,
+    /// The generation of the list it is from.
+    generation: u64,
+    /// Where the user dropped it (fractions), until a newer list.
+    dropped: Option<(f64, f64)>,
+    /// While it is moved: its top left corner when the move started,
+    /// and now.
+    moving: Option<((f64, f64), (f64, f64))>,
+    /// Raised over its placement's other items by a move (the later the
+    /// higher), until a newer list.
+    lift: u64,
+}
+
 /// An output with a wallpaper: its surface, and its backdrop's.
 struct Out {
     output: WlOutput,
@@ -146,12 +189,16 @@ struct Out {
     wallpaper: Wallpaper,
     /// With `preload`, what the other scheme shows.
     other: Option<Wallpaper>,
-    /// Before the surfaces, so their subsurfaces go first.
+    /// Before the surfaces, so their subsurfaces go first: the areas,
+    /// their items, then the widgets.
     desks: Vec<Desk>,
     /// The dashboard, while it is there; before the surfaces, after the
     /// widgets that may be on it.
     dash: Option<Dashboard>,
     surfaces: Vec<OutputSurface>,
+    /// A view went on a root, or an item was raised: its subsurfaces
+    /// are to be stacked again (`restack`).
+    restack: bool,
 }
 
 pub struct WlWallpaper {
@@ -187,10 +234,12 @@ pub struct WlWallpaper {
     /// Their event sources in the loop, and the plugin files' watches.
     widget_sources: Vec<RegistrationToken>,
     plugin_watches: Vec<RegistrationToken>,
-    /// The size each placement's tree was last painted on each output,
-    /// by (placement, output key): kept while it is hidden, so its box
-    /// (and dim) doesn't move.
-    sizes: HashMap<(String, String), (f64, f64)>,
+    /// The size each tree was last painted on each output, by desk
+    /// (output key, placement, item): kept while it is hidden, so its
+    /// box (and dim) doesn't move.
+    sizes: HashMap<DeskId, (f64, f64)>,
+    /// The areas warned about their `dim`, which items don't have.
+    dim_warned: HashSet<String>,
     /// The config's placements changed (or their files): run them again.
     reconfigure: bool,
     /// The pointer over the widgets.
@@ -225,6 +274,7 @@ impl WlWallpaper {
             widget_sources: Vec::new(),
             plugin_watches: Vec::new(),
             sizes: HashMap::new(),
+            dim_warned: HashSet::new(),
             reconfigure: true,
             pointer: Pointer::default(),
             redraw: false,
@@ -438,6 +488,7 @@ impl WlWallpaper {
                         desks: Vec::new(),
                         dash: None,
                         surfaces: Vec::new(),
+                        restack: false,
                     });
                     self.outs.len() - 1
                 }
@@ -593,13 +644,14 @@ impl WlWallpaper {
 
     /// The dims of the widgets on output `i`'s desktop, in `surface`'s
     /// buffer pixels: their boxes (once they are known), rounded out to
-    /// `DIM_GRID`.
+    /// `DIM_GRID`. Not of areas and items, which move.
     fn dims(&self, i: usize, surface: &OutputSurface) -> Vec<Dim> {
         let Some(f) = factor(surface) else {
             return Vec::new();
         };
         (self.outs[i].desks.iter())
             .filter(|d| d.dim > 0.0 && d.laid.known && d.show.on_desktop())
+            .filter(|d| !d.area && d.item.is_none())
             .map(|d| {
                 let r = d.laid.rect;
                 let out = |v: f64| (v / DIM_GRID).ceil() * DIM_GRID;
@@ -973,6 +1025,18 @@ impl WlWallpaper {
 
     /// Something from the plugin runtime.
     fn plugin_event(&mut self, event: wl_shell_lua::Event) {
+        // A plugin that (re)loads, or fails, ends a move of its items.
+        if let wl_shell_lua::Event::Loaded { instance, .. }
+        | wl_shell_lua::Event::Failed { instance, .. } = &event
+        {
+            let moving = self.pointer.moving().cloned();
+            if let Some(desk) = moving
+                && widgets::instance(&desk.1) == *instance
+            {
+                self.pointer.stop_move();
+                self.end_move(&desk, false);
+            }
+        }
         // Answers may let a staged wallpaper go, too.
         self.widgets.event(event);
         self.dirty = true;
@@ -1005,7 +1069,8 @@ impl WlWallpaper {
                     match whole {
                         true => {
                             if let Some(size) = view.size() {
-                                self.sizes.insert((d.name.clone(), key), size);
+                                let item = d.item.as_ref().map(|i| i.key.clone());
+                                self.sizes.insert((key, d.name.clone(), item), size);
                             }
                             self.dirty = true;
                         }
@@ -1039,7 +1104,9 @@ impl WlWallpaper {
     /// and the contrast are of): the placements on it, with their trees'
     /// sizes. Those only on the dashboard stack after the desktop's at
     /// their anchor, so the desktop's are where they would be without
-    /// them, and a widget on both is in the same place on both.
+    /// them, and a widget on both is in the same place on both. The
+    /// placements with items are areas: their items go in them (`items`),
+    /// and before the widgets in `Out::desks`, so they are below them.
     fn lay_out_desks(&mut self) {
         let gap = self.config.widgets.gap as f64;
         let running = self.widgets.running();
@@ -1054,50 +1121,140 @@ impl WlWallpaper {
             let mut placements = self.config.placements_on(&out.ident);
             placements.sort_by_key(|(_, _, p)| !p.show.on_desktop());
             let ps: Vec<_> = placements.iter().map(|(_, _, p)| *p).collect();
+            let areas: Vec<bool> = (placements.iter())
+                .map(|(_, name, _)| self.widgets.has_items(&widgets::instance(name)))
+                .collect();
             let sizes = &self.sizes;
             let key = &out.key;
-            let laid = desktop::layout(&ps, (w as f64, h as f64), gap, |k| {
-                sizes
-                    .get(&(placements[k].1.to_string(), key.clone()))
-                    .copied()
-            });
+            let laid = desktop::layout(
+                &ps,
+                (w as f64, h as f64),
+                gap,
+                |k| {
+                    let id = (key.clone(), placements[k].1.to_string(), None);
+                    sizes.get(&id).copied()
+                },
+                |k| areas[k],
+            );
             let mut old = std::mem::take(&mut out.desks);
-            for ((_, name, p), laid) in placements.iter().zip(laid) {
-                let desk = match old.iter().position(|d| d.name == *name) {
-                    Some(k) => {
-                        let mut d = old.remove(k);
-                        d.anchor = p.anchor;
-                        d.dim = p.dim;
-                        d.show = p.show;
-                        d.laid = laid;
-                        d
-                    }
-                    None => Desk {
-                        name: name.to_string(),
-                        instance: widgets::instance(name),
-                        anchor: p.anchor,
-                        dim: p.dim,
-                        show: p.show,
-                        parent: None,
-                        laid,
-                        scheme: None,
-                        backdrop: None,
-                        glass: false,
-                        glass_wait: false,
-                        view: None,
-                        view_id: 0,
-                        dirty: false,
-                        at: None,
-                        seen: Seen::default(),
-                        id: next_tag(),
-                    },
+            let (mut on_top, mut below) = (Vec::new(), Vec::new());
+            for (((_, name, p), laid), &area) in placements.iter().zip(laid).zip(&areas) {
+                if area && p.dim > 0.0 && self.dim_warned.insert(name.to_string()) {
+                    warn!("[desktop.{name}]: dim is ignored for items, which move");
+                }
+                let mut d = match old.iter().position(|d| d.name == *name && d.item.is_none()) {
+                    Some(k) => old.remove(k),
+                    None => new_desk(name, laid),
                 };
-                out.desks.push(desk);
+                d.anchor = p.anchor;
+                d.dim = p.dim;
+                d.show = p.show;
+                d.laid = laid;
+                d.area = area;
+                match area {
+                    true => below.push(d),
+                    false => on_top.push(d),
+                }
             }
+            // The items, in their areas, around the widgets they show
+            // with.
+            let widgets: Vec<(Show, desktop::Rect)> = (on_top.iter())
+                .filter(|d| d.laid.known)
+                .map(|d| (d.show, d.laid.rect))
+                .collect();
+            let mut placed_items = Vec::new();
+            for a in &below {
+                let Some((generation, list)) = self.widgets.items(&a.instance, &out.key) else {
+                    continue;
+                };
+                let area = a.laid.rect;
+                let mut mine = Vec::new();
+                for placed in list {
+                    let same = |d: &Desk| {
+                        d.name == a.name && d.item.as_ref().is_some_and(|i| i.key == placed.key)
+                    };
+                    let mut d = match old.iter().position(same) {
+                        Some(k) => old.remove(k),
+                        None => new_desk(&a.name, a.laid),
+                    };
+                    d.anchor = a.anchor;
+                    d.show = a.show;
+                    let item = d.item.get_or_insert_with(|| Item {
+                        key: placed.key.clone(),
+                        tree: placed.tree.clone(),
+                        movable: placed.movable,
+                        area,
+                        at: placed.at,
+                        generation,
+                        dropped: None,
+                        moving: None,
+                        lift: 0,
+                    });
+                    // A newer list says where it is now.
+                    if item.generation != generation {
+                        item.generation = generation;
+                        item.dropped = None;
+                        item.lift = 0;
+                    }
+                    item.tree = placed.tree;
+                    item.movable = placed.movable;
+                    item.area = area;
+                    item.at = placed.at;
+                    mine.push(d);
+                }
+                // Raised by a move: over the others, the latest on top.
+                mine.sort_by_key(|d| d.item.as_ref().map_or(0, |i| i.lift));
+                let wants: Vec<items::Want> = (mine.iter())
+                    .map(|d| {
+                        let i = d.item.as_ref().expect("an item");
+                        let id = (out.key.clone(), d.name.clone(), Some(i.key.clone()));
+                        let size = self.sizes.get(&id).copied();
+                        let at = match (i.moving, size) {
+                            (Some((_, now)), Some((w, h))) => Some(items::fractions(
+                                area,
+                                desktop::Rect::new(now.0, now.1, w, h),
+                            )),
+                            _ => i.dropped.or(i.at),
+                        };
+                        items::Want { size, at }
+                    })
+                    .collect();
+                let around: Vec<desktop::Rect> = (widgets.iter())
+                    .filter(|(s, _)| {
+                        (s.on_desktop() && a.show.on_desktop())
+                            || (s.on_dashboard() && a.show.on_dashboard())
+                    })
+                    .map(|(_, r)| *r)
+                    .collect();
+                let rects = items::place(area, a.anchor, gap, &wants, &around);
+                for (mut d, rect) in mine.into_iter().zip(rects) {
+                    // While it moves, exactly where the pointer has it.
+                    let moving = d.item.as_ref().and_then(|i| i.moving);
+                    let rect = match (moving, rect) {
+                        (Some((_, (x, y))), Some(r)) => Some(desktop::Rect { x, y, ..r }),
+                        (_, r) => r,
+                    };
+                    d.laid = Laid {
+                        bound: (area.w, area.h),
+                        rect: rect.unwrap_or(desktop::Rect::new(area.x, area.y, 0.0, 0.0)),
+                        known: rect.is_some(),
+                    };
+                    placed_items.push(d);
+                }
+            }
+            out.desks = below
+                .into_iter()
+                .chain(placed_items)
+                .chain(on_top)
+                .collect();
             // Whether they have glass: as their trees say, or said last
             // (a widget that hides keeps its wallpaper's glass).
             for d in &mut out.desks {
-                if let Some(tree) = self.widgets.tree(&d.instance, &out.key) {
+                let tree = match &d.item {
+                    Some(i) => Some(i.tree.clone()),
+                    None => self.widgets.tree(&d.instance, &out.key),
+                };
+                if let Some(tree) = tree {
                     d.glass = has_glass(&tree);
                 }
             }
@@ -1112,6 +1269,22 @@ impl WlWallpaper {
                 }
             }
         }
+        // The sizes of items gone go with them.
+        let live: HashSet<DeskId> = (self.outs.iter())
+            .flat_map(|o| o.desks.iter().map(|d| desk_id(&o.key, d)))
+            .collect();
+        (self.sizes).retain(|id, _| id.2.is_none() || live.contains(id));
+        // An item moved that went from its list: the move ends.
+        if let Some(desk) = self.pointer.moving().cloned()
+            && self.desk(&desk).is_none()
+        {
+            self.pointer.stop_move();
+        }
+    }
+
+    /// The desk `id` is.
+    fn desk(&mut self, id: &DeskId) -> Option<&mut Desk> {
+        find_desk(&mut self.outs, id)
     }
 
     /// The wallpaper under `rect` (logical pixels) on output `i`: the one
@@ -1150,16 +1323,49 @@ impl WlWallpaper {
             }
             return;
         }
-        // The contrast, and the frames to draw for.
+        // The contrast, and the frames to draw for: an area's with what
+        // is under each of its items shown.
         let mut frames: HashMap<String, Vec<(String, Frame)>> = HashMap::new();
+        let mut measured: Vec<(String, String, String, wl_shell_lua::ItemFrame)> = Vec::new();
         for i in 0..self.outs.len() {
             for k in 0..self.outs[i].desks.len() {
-                let b = self.backdrop_under(i, self.outs[i].desks[k].laid.rect);
+                let d = &self.outs[i].desks[k];
+                // Moving, it keeps what it was measured under.
+                let moving = d.item.as_ref().is_some_and(|i| i.moving.is_some());
+                let b = match (moving, d.backdrop) {
+                    (true, Some(b)) => b,
+                    _ => self.backdrop_under(i, d.laid.rect),
+                };
                 let out = &mut self.outs[i];
                 let d = &mut out.desks[k];
-                let scheme = contrast::scheme(b.luminance, d.scheme);
+                let scheme = match (moving, d.scheme) {
+                    (true, Some(s)) => s,
+                    _ => contrast::scheme(b.luminance, d.scheme),
+                };
                 d.scheme = Some(scheme);
                 d.backdrop = Some(b);
+                // Rounded, so a box that moves a little isn't drawn
+                // again.
+                let backdrop = Some(wl_shell_lua::Backdrop {
+                    luminance: (b.luminance * 100.0).round() / 100.0,
+                    color: b.color,
+                });
+                if let Some(item) = &d.item {
+                    if d.laid.known && d.view.as_ref().is_some_and(|v| v.size().is_some()) {
+                        let frame = wl_shell_lua::ItemFrame {
+                            output: out.key.clone(),
+                            scheme: scheme_name(scheme).into(),
+                            backdrop,
+                        };
+                        measured.push((
+                            d.instance.clone(),
+                            out.key.clone(),
+                            item.key.clone(),
+                            frame,
+                        ));
+                    }
+                    continue;
+                }
                 frames.entry(d.instance.clone()).or_default().push((
                     out.key.clone(),
                     Frame {
@@ -1169,19 +1375,26 @@ impl WlWallpaper {
                         output: None,
                         anchor: d.anchor.name().into(),
                         scheme: scheme_name(scheme).into(),
-                        // Rounded, so a box that moves a little isn't
-                        // drawn again.
-                        backdrop: Some(wl_shell_lua::Backdrop {
-                            luminance: (b.luminance * 100.0).round() / 100.0,
-                            color: b.color,
-                        }),
+                        backdrop,
+                        outputs: Vec::new(),
+                        items: Default::default(),
                     },
                 ));
             }
         }
+        for (instance, key, item, frame) in measured {
+            let mine = (frames.get_mut(&instance).into_iter().flatten()).find(|(k, _)| *k == key);
+            if let Some((_, f)) = mine {
+                f.items.insert(item, frame);
+            }
+        }
         for (name, _) in &self.config.desktop.0 {
             let instance = widgets::instance(name);
-            let f = frames.remove(&instance).unwrap_or_default();
+            let mut f = frames.remove(&instance).unwrap_or_default();
+            let outputs: Vec<String> = f.iter().map(|(k, _)| k.clone()).collect();
+            for (_, frame) in &mut f {
+                frame.outputs = outputs.clone();
+            }
             self.widgets.want(&instance, f);
         }
         // Their trees.
@@ -1216,9 +1429,14 @@ impl WlWallpaper {
                     _ => themes[0].clone(),
                 };
                 let max = (d.laid.bound.0 as f32, d.laid.bound.1 as f32);
+                // An item's box is its tree's: from its top left corner.
+                let anchor = match d.item {
+                    Some(_) => Anchor::TopLeft,
+                    None => d.anchor,
+                };
                 let glass = match (d.glass, &picture, size) {
                     (true, Some(image), Some(size)) => {
-                        let (at, align) = glass_place(d.laid.rect, d.anchor);
+                        let (at, align) = glass_place(d.laid.rect, anchor);
                         Some(ui::Glass {
                             image: image.clone(),
                             size,
@@ -1231,7 +1449,16 @@ impl WlWallpaper {
                 // Without a picture, glass is a card: shown only if none
                 // is coming.
                 d.glass_wait = d.glass && glass.is_none() && loading;
-                match (self.widgets.tree(&d.instance, &out.key), &mut d.view) {
+                // While it moves, nothing is painted: its glass stays as
+                // it was until it is dropped.
+                let moving = d.item.as_ref().is_some_and(|i| i.moving.is_some());
+                let tree = match &d.item {
+                    Some(i) => Some(i.tree.clone()),
+                    None if d.area => None,
+                    None => self.widgets.tree(&d.instance, &out.key),
+                };
+                match (tree, &mut d.view) {
+                    (Some(_), Some(_)) if moving => {}
                     (Some(tree), Some(view)) => {
                         view.set_theme(theme);
                         view.set_max(max);
@@ -1274,12 +1501,18 @@ impl WlWallpaper {
                     }
                     (None, None) => {}
                 }
+                let before = d.parent.is_some();
                 if route(d, &root, dash_root.as_ref()) {
-                    hidden.push((d.instance.clone(), out.key.clone()));
+                    hidden.push(d.instance.clone());
+                }
+                if d.parent.is_some() && (!before || d.at.is_none()) {
+                    out.restack = true;
                 }
             }
-            for (instance, key) in hidden.drain(..) {
-                self.widgets.set_seen(&instance, &key, false);
+            let key = out.key.clone();
+            hidden.dedup();
+            for instance in hidden.drain(..) {
+                self.tell_seen(&key, &instance);
             }
             self.present_out(core, i, gone);
         }
@@ -1311,6 +1544,14 @@ impl WlWallpaper {
             Some(shows)
         });
         let color = out.wallpaper.color;
+        // Views that went on a root, or an item raised: every view in
+        // its place, items below widgets.
+        let restacked = std::mem::take(&mut out.restack);
+        if restacked {
+            let bottom = surface.top_slot().clone();
+            restack(&out.desks, &root, &bottom, out.dash.as_ref());
+        }
+        let gone = gone || restacked;
         let staged_ready = surface.staged.as_ref().map(|staged| {
             let widgets = &self.widgets;
             let key = &out.key;
@@ -1431,14 +1672,28 @@ impl WlWallpaper {
         }
         let key = out.key.clone();
         drop(dash);
+        hidden.dedup();
         for instance in hidden {
-            self.widgets.set_seen(&instance, &key, false);
+            self.tell_seen(&key, &instance);
         }
         // It had the pointer, if anything did: no Leave comes now.
-        if let Some((desk, grabbed)) = self.pointer.left() {
-            self.leave_desk(&desk, grabbed);
-        }
+        self.pointer_left();
         self.dirty = true;
+    }
+
+    /// Tell the plugin of `instance` on output `key` whether it is seen
+    /// there: a widget while it is, an area while any of its items is.
+    fn tell_seen(&mut self, key: &str, instance: &str) {
+        let mut desks = (self.outs.iter())
+            .filter(|o| o.key == key)
+            .flat_map(|o| &o.desks)
+            .filter(|d| d.instance == instance && !d.area && (d.view.is_some() || d.item.is_none()))
+            .peekable();
+        if desks.peek().is_none() {
+            return;
+        }
+        let seen = desks.any(|d| !d.seen.hidden());
+        self.widgets.set_seen(instance, key, seen);
     }
 
     /// The widgets on output `i` that wait for a frame callback: check
@@ -1451,26 +1706,26 @@ impl WlWallpaper {
                 continue;
             }
             if let Some(after) = d.seen.asked(now) {
-                let id = (out.key.clone(), d.name.clone(), d.id);
+                let id = (out.key.clone(), d.id);
                 let _ = core.timer(after, move |s: &mut Self, core| s.check_seen(core, id));
             }
         }
     }
 
     /// The check of whether widget `id` is seen (`watch_seen`).
-    fn check_seen(&mut self, core: &mut Core<Self>, id: (String, String, u64)) {
-        let (key, name, desk) = &id;
+    fn check_seen(&mut self, core: &mut Core<Self>, id: (String, u64)) {
+        let (key, desk) = &id;
         let Some(d) = (self.outs.iter_mut())
             .filter(|o| o.key == *key)
             .flat_map(|o| &mut o.desks)
-            .find(|d| d.name == *name && d.id == *desk)
+            .find(|d| d.id == *desk)
         else {
             return;
         };
         let (hidden, again) = d.seen.check(Instant::now());
         if hidden {
             let instance = d.instance.clone();
-            self.widgets.set_seen(&instance, key, false);
+            self.tell_seen(key, &instance);
         }
         if let Some(after) = again {
             let _ = core.timer(after, move |s: &mut Self, core| s.check_seen(core, id));
@@ -1486,7 +1741,7 @@ impl WlWallpaper {
                 let Some(due) = d.view.as_mut().and_then(|v| v.tick_due()) else {
                     continue;
                 };
-                let id = (out.key.clone(), d.name.clone(), d.view_id);
+                let id = (out.key.clone(), d.view_id);
                 let _ = core.timer(due, move |s: &mut Self, _| s.desk_tick(id));
             }
         }
@@ -1495,11 +1750,11 @@ impl WlWallpaper {
     /// Widget `id`'s timer: its moving layers are painted for now, its
     /// canvases show their frames of now; what its inputs tell the
     /// plugin goes.
-    fn desk_tick(&mut self, (key, name, view): (String, String, u64)) {
+    fn desk_tick(&mut self, (key, view): (String, u64)) {
         let Some(d) = (self.outs.iter_mut())
             .filter(|o| o.key == key)
             .flat_map(|o| &mut o.desks)
-            .find(|d| d.name == name && d.view_id == view)
+            .find(|d| d.view.is_some() && d.view_id == view)
         else {
             return;
         };
@@ -1508,8 +1763,9 @@ impl WlWallpaper {
         let events = v.take_events();
         d.dirty = true;
         let instance = d.instance.clone();
+        let item = d.item.as_ref().map(|i| i.key.clone());
         for (node, ev) in events {
-            (self.widgets).interact(&instance, &key, node, ev, None);
+            (self.widgets).interact(&instance, &key, item.clone(), node, ev, None);
         }
         self.redraw = true;
     }
@@ -1517,8 +1773,9 @@ impl WlWallpaper {
     // -- the pointer -------------------------------------------------------
 
     /// A pointer event on a wallpaper's root or a dashboard's: to the
-    /// widget it is for (see `pointer.rs`), in its tree's coordinates. A
-    /// press on a dashboard beside its widgets sends the dashboards away.
+    /// widget or item it is for (see `pointer.rs`), in its tree's
+    /// coordinates. A press on a dashboard beside its widgets sends the
+    /// dashboards away.
     fn pointer_event(&mut self, core: &Core<Self>, event: &PointerEvent) {
         let on = |o: &Out| {
             (o.surfaces.iter()).any(|s| s.kind == Kind::Wallpaper && *s.surface() == event.surface)
@@ -1529,15 +1786,13 @@ impl WlWallpaper {
         };
         let on_dash = (self.outs[i].dash.as_ref()).is_some_and(|d| *d.surface() == event.surface);
         if let PointerEventKind::Leave { .. } = event.kind {
-            if let Some((desk, grabbed)) = self.pointer.left() {
-                self.leave_desk(&desk, grabbed);
-            }
+            self.pointer_left();
             return;
         }
         let (x, y) = event.position;
         let out = &self.outs[i];
         let under: Option<DeskId> = (desk_at(&out.desks, &self.widgets, &event.surface, x, y))
-            .map(|k| (out.key.clone(), out.desks[k].name.clone()));
+            .map(|k| desk_id(&out.key, &out.desks[k]));
         let (target, left) = self.pointer.moved(under.clone());
         if let Some(desk) = left {
             self.leave_desk(&desk, false);
@@ -1561,9 +1816,21 @@ impl WlWallpaper {
         }
     }
 
+    /// The pointer left the wallpaper (or the dashboard it was on went):
+    /// the hover of what it was over ends, and a press on it; a move
+    /// ends where it is, without `on_move`.
+    fn pointer_left(&mut self) {
+        if let Some((desk, grabbed, moving)) = self.pointer.left() {
+            if moving {
+                self.end_move(&desk, false);
+            }
+            self.leave_desk(&desk, grabbed);
+        }
+    }
+
     /// `event` on output `i`, for the widget `target` (with `under` the
     /// one under the pointer): to its tree, and what that makes of it to
-    /// its plugin.
+    /// its plugin; or a move of the item it is.
     fn pointer_on(
         &mut self,
         core: &Core<Self>,
@@ -1576,28 +1843,41 @@ impl WlWallpaper {
             return;
         };
         let output = self.outs[i].key.clone();
-        let Some(d) = (self.outs[i].desks.iter_mut()).find(|d| d.name == target.1) else {
+        let (x, y) = event.position;
+        if let PointerEventKind::Motion { .. } = event.kind
+            && let Some(drag) = self.pointer.drag((x, y))
+        {
+            self.drag(target, drag);
+            return;
+        }
+        let moving = self.pointer.moving().is_some();
+        let Some(d) = find_desk(&mut self.outs, target) else {
             return;
         };
         let instance = d.instance.clone();
+        let item = d.item.as_ref().map(|i| i.key.clone());
+        let movable = d.item.as_ref().is_some_and(|i| i.movable);
         let hooks = self.widgets.hooks(&instance).unwrap_or_default();
         let (Some(view), Some((ax, ay))) = (d.view.as_mut(), d.at) else {
             return;
         };
-        let (x, y) = event.position;
         let (lx, ly) = ((x - ax) as f32, (y - ay) as f32);
         let mut told = None;
         let mut click = None;
+        let mut moved = false;
         let mut steps = Vec::new();
         match &event.kind {
             PointerEventKind::Press { button, .. } => {
                 let node = *button == pointer::BTN_LEFT && view.takes_press(lx, ly);
-                self.pointer.press(target.clone(), *button, !node);
+                let moves = movable && view.lets_move(lx, ly);
+                (self.pointer).press(target.clone(), *button, !node, (x, y), moves);
                 told = view.pointer(&event.kind, lx, ly);
             }
             PointerEventKind::Release { button, .. } => {
                 told = view.pointer(&event.kind, lx, ly);
-                click = (self.pointer.release(*button, under)).filter(|_| hooks.on_click);
+                let released = self.pointer.release(*button, under);
+                click = released.click.filter(|_| hooks.on_click);
+                moved = released.moved;
             }
             PointerEventKind::Axis {
                 horizontal,
@@ -1608,6 +1888,8 @@ impl WlWallpaper {
                     steps = self.pointer.wheel(target, horizontal, vertical);
                 }
             }
+            // While it moves, hover stays as it was.
+            PointerEventKind::Motion { .. } if moving => {}
             _ => told = view.pointer(&event.kind, lx, ly),
         }
         if let Some((key, ev)) = told {
@@ -1617,26 +1899,95 @@ impl WlWallpaper {
                 }
                 _ => None,
             };
-            (self.widgets).interact(&instance, &output, key, ev, activation);
+            (self.widgets).interact(&instance, &output, item.clone(), key, ev, activation);
         }
         if let Some(button) = click {
             let activation = activation(core, &event.surface);
-            self.widgets.click(&instance, &output, button, activation);
+            (self.widgets).click(&instance, &output, item.clone(), button, activation);
         }
         for dir in steps {
-            self.widgets.scroll(&instance, &output, dir);
+            self.widgets.scroll(&instance, &output, item.clone(), dir);
         }
+        if moved {
+            self.end_move(target, true);
+        }
+    }
+
+    /// The item `id` is moved by the pointer (`drag`): it starts (its
+    /// press is off, and it goes over its placement's other items), or
+    /// goes on, kept in its area. Only presented, paced by its frame
+    /// callbacks (`present_desks`).
+    fn drag(&mut self, id: &DeskId, drag: pointer::Drag) {
+        let Some(d) = self.desk(id) else {
+            self.pointer.stop_move();
+            return;
+        };
+        let rect = d.laid.rect;
+        let Some(item) = &mut d.item else {
+            return;
+        };
+        let (dx, dy) = match drag {
+            pointer::Drag::Start(dx, dy) => {
+                item.moving = Some(((rect.x, rect.y), (rect.x, rect.y)));
+                item.lift = next_tag();
+                if let Some(view) = &mut d.view {
+                    view.cancel_press();
+                }
+                (dx, dy)
+            }
+            pointer::Drag::Step(dx, dy) => (dx, dy),
+        };
+        let Some(item) = &mut d.item else {
+            return;
+        };
+        let Some((from, _)) = item.moving else {
+            return;
+        };
+        let to = items::clamp(item.area, (rect.w, rect.h), (from.0 + dx, from.1 + dy));
+        let to = (to.0.round(), to.1.round());
+        item.moving = Some((from, to));
+        d.laid.rect.x = to.0;
+        d.laid.rect.y = to.1;
+        if let pointer::Drag::Start(..) = drag {
+            // Raised: the order of the desks, and of their subsurfaces.
+            self.dirty = true;
+            if let Some(out) = self.outs.iter_mut().find(|o| o.key == id.0) {
+                out.restack = true;
+            }
+        }
+        self.redraw = true;
+    }
+
+    /// The move of item `id` ends: it stays where it is (until the next
+    /// list says otherwise), measured there; with `tell`, its plugin
+    /// hears `on_move`.
+    fn end_move(&mut self, id: &DeskId, tell: bool) {
+        let Some(d) = self.desk(id) else {
+            return;
+        };
+        let rect = d.laid.rect;
+        let instance = d.instance.clone();
+        let Some(item) = &mut d.item else {
+            return;
+        };
+        if item.moving.take().is_none() {
+            return;
+        }
+        let at = items::fractions(item.area, rect);
+        item.dropped = Some(at);
+        let key = item.key.clone();
+        if tell {
+            self.widgets.moved(&instance, &id.0, &key, at);
+        }
+        self.dirty = true;
     }
 
     /// The pointer left widget `desk`: its hover ends, and with
     /// `grabbed`, the press on it.
-    fn leave_desk(&mut self, (key, name): &DeskId, grabbed: bool) {
-        let view = (self.outs.iter_mut())
-            .filter(|o| o.key == *key)
-            .flat_map(|o| &mut o.desks)
-            .find(|d| d.name == *name)
-            .and_then(|d| d.view.as_mut());
-        let Some(view) = view else { return };
+    fn leave_desk(&mut self, desk: &DeskId, grabbed: bool) {
+        let Some(view) = self.desk(desk).and_then(|d| d.view.as_mut()) else {
+            return;
+        };
         if grabbed {
             view.cancel_press();
         }
@@ -1964,7 +2315,8 @@ impl Program for WlWallpaper {
             }
             return;
         }
-        for out in &mut self.outs {
+        let mut seen = None;
+        'outs: for out in &mut self.outs {
             if let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) {
                 surface.frame(time, &qh);
                 return;
@@ -1974,11 +2326,18 @@ impl Program for WlWallpaper {
                     continue;
                 };
                 view.frame_done();
-                if d.seen.shown() {
-                    self.widgets.set_seen(&d.instance, &out.key, true);
+                // A move waits for this to show its next step.
+                if d.item.as_ref().is_some_and(|i| i.moving.is_some()) {
+                    self.redraw = true;
                 }
-                return;
+                if d.seen.shown() {
+                    seen = Some((out.key.clone(), d.instance.clone()));
+                }
+                break 'outs;
             }
+        }
+        if let Some((key, instance)) = seen {
+            self.tell_seen(&key, &instance);
         }
     }
 
@@ -2009,12 +2368,53 @@ impl Desk {
         Some(desktop::Rect::new(x, y, w, h))
     }
 
-    /// Whether it takes the pointer: a node of its tree does (or
-    /// hovers), or its plugin hears clicks or the wheel.
+    /// Whether it takes the pointer: an item does, as does a widget a
+    /// node of whose tree does (or hovers), or whose plugin hears clicks
+    /// or the wheel.
     fn takes_pointer(&self, widgets: &Widgets) -> bool {
-        self.view.as_ref().is_some_and(|v| v.has_hits())
+        self.item.is_some()
+            || self.view.as_ref().is_some_and(|v| v.has_hits())
             || (widgets.hooks(&self.instance)).is_some_and(|h| h.on_click || h.on_scroll)
     }
+}
+
+/// A new desk for placement `name`, laid out at `laid`.
+fn new_desk(name: &str, laid: Laid) -> Desk {
+    Desk {
+        name: name.to_string(),
+        instance: widgets::instance(name),
+        anchor: Anchor::default(),
+        dim: 0.0,
+        show: Show::default(),
+        area: false,
+        item: None,
+        parent: None,
+        laid,
+        scheme: None,
+        backdrop: None,
+        glass: false,
+        glass_wait: false,
+        view: None,
+        view_id: 0,
+        dirty: false,
+        at: None,
+        seen: Seen::default(),
+        id: next_tag(),
+    }
+}
+
+/// The desk `id` is, among `outs`'.
+fn find_desk<'a>(outs: &'a mut [Out], (key, name, item): &DeskId) -> Option<&'a mut Desk> {
+    (outs.iter_mut())
+        .filter(|o| o.key == *key)
+        .flat_map(|o| &mut o.desks)
+        .find(|d| d.name == *name && d.item.as_ref().map(|i| &i.key) == item.as_ref())
+}
+
+/// What the pointer knows `d` on output `key` by.
+fn desk_id(key: &str, d: &Desk) -> DeskId {
+    let item = d.item.as_ref().map(|i| i.key.clone());
+    (key.to_string(), d.name.clone(), item)
 }
 
 /// The rects where the widgets shown on `root` take the pointer: its
@@ -2035,16 +2435,34 @@ fn input_rects(desks: &[Desk], widgets: &Widgets, root: &WlSurface) -> Vec<IRect
         .collect()
 }
 
-/// The widget on `root` at (`x`, `y`) that takes the pointer: the one on
-/// top (the last), if they overlap.
+/// The widget or item on `root` at (`x`, `y`) that takes the pointer:
+/// widgets over items, the one on top (the last) if they overlap.
 fn desk_at(desks: &[Desk], widgets: &Widgets, root: &WlSurface, x: f64, y: f64) -> Option<usize> {
-    (0..desks.len()).rev().find(|&k| {
-        let d = &desks[k];
-        d.parent.as_ref() == Some(root)
-            && d.takes_pointer(widgets)
-            && d.shown()
-                .is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
-    })
+    let on: Vec<(usize, (bool, desktop::Rect))> = (desks.iter().enumerate())
+        .filter(|(_, d)| d.parent.as_ref() == Some(root) && d.takes_pointer(widgets))
+        .filter_map(|(k, d)| Some((k, (d.item.is_none(), d.shown()?))))
+        .collect();
+    let targets: Vec<(bool, desktop::Rect)> = on.iter().map(|(_, t)| *t).collect();
+    pointer::pick(&targets, x, y).map(|n| on[n].0)
+}
+
+/// Stack the views on the wallpaper's root (`wall`) above `bottom` (its
+/// top slot), and those on the dashboard's above its veil, in the order
+/// of `desks`: items below widgets.
+fn restack(desks: &[Desk], wall: &WlSurface, bottom: &WlSurface, dash: Option<&Dashboard>) {
+    let mut roots = vec![(wall.clone(), bottom.clone())];
+    if let Some(d) = dash
+        && let Some(root) = d.root()
+    {
+        roots.push((root.clone(), d.veil_surface().clone()));
+    }
+    for (root, mut below) in roots {
+        for d in desks.iter().filter(|d| d.parent.as_ref() == Some(&root)) {
+            if let Some(top) = d.view.as_ref().and_then(|v| v.stack_above(&below)) {
+                below = top;
+            }
+        }
+    }
 }
 
 /// How the dashboard's widgets show now: on its `root`, at `alpha`,
@@ -2081,7 +2499,18 @@ fn present_desks(
             continue;
         }
         let dashed = dash.filter(|s| s.root == *parent);
-        let at = desktop::tree_origin(d.laid.rect, d.anchor, size);
+        // An item is where its box is; a widget at its box's anchored
+        // side.
+        let at = match &d.item {
+            Some(_) if !d.laid.known => continue,
+            Some(_) => (d.laid.rect.x, d.laid.rect.y),
+            None => desktop::tree_origin(d.laid.rect, d.anchor, size),
+        };
+        // A move steps once its last step is on screen.
+        let pacing = d.item.as_ref().is_some_and(|i| i.moving.is_some()) && view.frame_pending();
+        if pacing && !all {
+            continue;
+        }
         let moving = dashed.is_some_and(|s| s.moving);
         if all || moving || d.dirty || d.at != Some(at) {
             view.want_frame();

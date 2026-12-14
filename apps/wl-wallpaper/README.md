@@ -290,10 +290,11 @@ anchor = "top-left"
 month = true                   # The month above them
 # agenda_days = 7  max_events = 8  calendars = ["Work"]  glass = true
 
-[desktop.notes]                # wl-note's notes, as sheets of paper
-anchor = "top-left"
-width = "50%"
-# sheet_width = 220  sheet_height = 200  columns = 4  tilt = 1.5  tape = true
+[desktop.notes]                # wl-note's notes, as sheets of paper, anywhere
+width = "100%"
+height = "100%"
+margin = 0
+# sheet_width = 220  sheet_height = 200  tilt = 1.5  tape = true
 ```
 
 The clock redraws once a minute (once a second with seconds in its
@@ -305,9 +306,15 @@ plugin's file starts with all of its options.
 
 `notes` shows the [wl-note](../wl-note/README.md) notes that are archived
 and say `desktop = true`: `wl-note desktop NOTE` puts one there, and the
-small `+` under them picks one from the archive (or takes one off). The
-sheets can't be edited: a click brings the note back to wl-note's column
-and opens it, and archiving it there puts it back on the desktop. They
+small `+` in the anchor's corner picks one from the archive (or takes
+one off). The sheets can't be edited: a click brings the note back to
+wl-note's column and opens it, and archiving it there puts it back on
+the desktop. Each sheet is an item (see **Items** below): drag it
+anywhere in the placement's box and it stays there, across wallpaper
+changes, restarts and edits; those never moved flow from the anchor
+around the other widgets. Where they are is kept in
+`$XDG_STATE_HOME/wl-shell/notes.json` (a note keeps its place while it
+is off the desktop, and loses it once wl-note no longer lists it). They
 change as the notes do, and draw nothing while nothing changes.
 
 **Contrast.** Each widget's colors follow the wallpaper under it, not the
@@ -382,6 +389,58 @@ still.
 local seen = true
 function C.on_visible(on) seen = on; if on then shell.redraw() end end
 ```
+
+**Items.** Instead of one tree, `desktop(frame)` may return
+`ui.items{ ... }`: trees with a key and a place of their own, each shown,
+hit, measured and painted on its own. The placement's box is then the
+area they live in (`"auto"` sizes: all the margins leave); it takes no
+room where widgets stack, takes no clicks itself (a click between items
+is the compositor's), and has no `dim`. Items are below every widget.
+
+```lua
+function N.desktop(frame)
+  local list = {}
+  for _, n in ipairs(notes) do
+    local at = places[n.id]                 -- the plugin's own state
+    local i = frame.items[n.id]             -- what is under it, once shown
+    list[#list + 1] = {
+      key = n.id,                           -- required, unique in the list
+      output = at and at.output,            -- optional
+      x = at and at.x, y = at and at.y,     -- 0-1, or nil: placed by the host
+      movable = true,
+      tree = card(n, i and i.scheme or frame.scheme),
+    }
+  end
+  return ui.items(list)
+end
+function N.on_move(key, x, y, output) places[key] = { output = output, x = x, y = y } end
+```
+
+- `x`, `y` are fractions of the room the item can move in: 0 puts its
+  left (top) edge on the area's, 1 its right (bottom) edge on the
+  area's, so an item in a corner stays there whatever the sizes, and no
+  place is outside the area. Items without one are placed by the host,
+  flowing from the anchor (rows away from its edge; columns at `left`
+  and `right`), `[widgets] gap` apart, around the items placed already
+  and the widgets.
+- `output`: with `per_output = true` the list is that output's; else an
+  item goes to its `output` if the placement shows there, else to the
+  first output it does (placed by the host).
+- Later items are above earlier ones; at most 64 per list.
+- `frame.outputs` lists the outputs the placement shows on, and
+  `frame.items[key]` the `output`, `scheme` and `backdrop` under each
+  item shown; the plugin is asked again when they change.
+- A left press on a `movable` item, where none of its nodes keeps
+  presses (buttons, sliders, toggles, links, inputs, `swipe` nodes,
+  scroll areas), moves it once the pointer goes 6 px: its click is off,
+  it goes on top, and it follows the pointer, kept in its area, without
+  Lua or painting. On release it stays there, and the plugin hears
+  `on_move(key, x, y, output)` once, until its next list says otherwise
+  (a plugin that doesn't keep the place sends it back). The pointer
+  leaving without a release, the plugin reloading or the item going from
+  the list end the move where it is, without `on_move`.
+- `on_click(button, output, key)` and `on_scroll(dir, output, key)` say
+  which item they were on.
 
 ```toml
 [widgets]

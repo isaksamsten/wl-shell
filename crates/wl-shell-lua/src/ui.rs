@@ -118,6 +118,13 @@ pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
             return setmetatable(t, mt)
           end
         end
+        -- A desktop widget's items: a marked list.
+        local items = { __ui_items = true }
+        ui.items = function(t)
+          if t == nil then t = {}
+          elseif type(t) ~= 'table' then error('ui.items: expected a list of items', 2) end
+          return setmetatable(t, items)
+        end
         "#,
     )
     .set_name("=ui")
@@ -447,6 +454,11 @@ impl<'a> Builder<'a> {
             Value::Nil | Value::Boolean(false) => Ok(None),
             v => self.node(v, "root", "1", 0).map(Some),
         }
+    }
+
+    /// The tree `v`, its errors under `name` (`items[3].tree`).
+    pub fn named(&mut self, v: Value, name: &str) -> R<Node> {
+        self.node(v, name, "1", 0)
     }
 
     fn node(&mut self, v: Value, name: &str, at: &str, depth: usize) -> R<Node> {

@@ -211,6 +211,20 @@ struct Layers {
     parent: WlSurface,
 }
 
+/// `layers`' subsurfaces bottom to top: the content, then the live
+/// layers and the canvases' (at `sheets`, their indices in the tree) in
+/// tree order.
+fn stacked<'a>(layers: &'a Layers, sheets: &[usize]) -> Vec<&'a Sub> {
+    let mut order: Vec<(usize, &Sub)> = (layers.lives.iter())
+        .map(|l| (l.part.index, &l.sub))
+        .chain(sheets.iter().copied().zip(&layers.sheet_subs))
+        .collect();
+    order.sort_by_key(|(i, _)| *i);
+    std::iter::once(&layers.content)
+        .chain(order.into_iter().map(|(_, s)| s))
+        .collect()
+}
+
 /// One layer of what a tree shows, for a picture of it
 /// (`TreeView::shots`).
 pub struct Shot<'a> {
@@ -1104,23 +1118,30 @@ impl<P: Program> TreeView<P> {
         }
         // Every layer over the content and the ones before it in the tree,
         // so a still leaf left out over an animated canvas stays on top.
-        let mut order: Vec<(usize, &Sub)> = (layers.lives.iter())
-            .map(|l| (l.part.index, &l.sub))
-            .chain(
-                (self.sheets.layers.iter())
-                    .map(|l| l.part.index)
-                    .zip(&layers.sheet_subs),
-            )
-            .collect();
-        order.sort_by_key(|(i, _)| *i);
-        let mut below = &layers.content;
-        for (_, sub) in order {
-            sub.place_above(below.surface());
-            below = sub;
+        let sheets: Vec<usize> = (self.sheets.layers.iter()).map(|l| l.part.index).collect();
+        let order = stacked(layers, &sheets);
+        for pair in order.windows(2) {
+            pair[1].place_above(pair[0].surface());
         }
         for i in 0..layers.lives.len() {
             self.paint_live(i);
         }
+    }
+
+    /// Stack its subsurfaces right above `sibling` (a sibling's surface,
+    /// or the parent), in their order, from the parent's next commit on;
+    /// its topmost surface, for the next to go above. None if it isn't
+    /// attached.
+    pub fn stack_above(&self, sibling: &WlSurface) -> Option<WlSurface> {
+        let layers = self.layers.as_ref()?;
+        let sheets: Vec<usize> = (self.sheets.layers.iter()).map(|l| l.part.index).collect();
+        let order = stacked(layers, &sheets);
+        let mut below = sibling.clone();
+        for sub in order {
+            sub.place_above(&below);
+            below = sub.surface().clone();
+        }
+        Some(below)
     }
 
     /// A frame sheet arrived; true if it is this view's.
@@ -1312,6 +1333,24 @@ impl<P: Program> TreeView<P> {
         (self.content.as_ref()).is_some_and(|c| {
             (c.hits.iter()).any(|h| {
                 h.rect.contains(x, y) && (h.wheel || (h.kind == "scroll" && h.content > h.rect.h))
+            })
+        })
+    }
+
+    /// Whether a press at (`x`, `y`) may move what the tree is on (a
+    /// desktop item): nothing there keeps presses of its own (a button,
+    /// a slider, a toggle, an input, a link, a node with `swipe`, a
+    /// scroll area). An empty spot or one with only `on_click` may.
+    pub fn lets_move(&self, x: f32, y: f32) -> bool {
+        (self.content.as_ref()).is_some_and(|c| {
+            !(c.hits.iter()).any(|h| {
+                h.rect.contains(x, y)
+                    && (h.swipe
+                        || h.link.is_some()
+                        || matches!(
+                            h.kind,
+                            "button" | "slider" | "toggle" | "input" | "link" | "scroll"
+                        ))
             })
         })
     }

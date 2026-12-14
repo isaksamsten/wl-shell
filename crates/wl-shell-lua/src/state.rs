@@ -11,7 +11,9 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
 use crate::caps::{self, Capabilities};
-use crate::channel::{Frame, InstanceId, Message, MessageReply, RequestId, Tile};
+use crate::channel::{
+    DesktopItem, Frame, InstanceId, MAX_DESKTOP_ITEMS, Message, MessageReply, RequestId, Tile,
+};
 use crate::host;
 use crate::runtime::{Event, Job, Link, Settings, lock};
 use crate::spec::{AppInfo, InstanceSpec, Role};
@@ -112,6 +114,17 @@ fn desktop_handlers(output: Option<&str>) -> String {
         Some(output) => format!("desktop:{output}"),
         None => "desktop".into(),
     }
+}
+
+/// What `desktop(frame)` drew: a tree (None: nothing), or items.
+pub(crate) enum Drawn {
+    Tree(Option<Box<Node>>),
+    Items(Vec<DesktopItem>),
+}
+
+/// Whether `t` is a list `ui.items{ ... }` made.
+fn is_items(t: &Table) -> bool {
+    (t.metatable()).is_some_and(|m| m.raw_get::<bool>("__ui_items").unwrap_or(false))
 }
 
 /// What the host functions of a state reach, kept in its app data.
@@ -471,38 +484,160 @@ impl State {
         })
     }
 
-    /// `desktop(frame)`: a desktop widget's tree, or None for nothing.
-    /// Its handlers replace the last tree's for the same output (see
-    /// `desktop_handlers`).
-    pub fn desktop(&self, frame: &Frame) -> Outcome<Option<Node>> {
+    /// `desktop(frame)`: a desktop widget's tree, or None for nothing,
+    /// or its items (`ui.items{ ... }`). Its handlers replace the last
+    /// tree's or list's for the same output (see `desktop_handlers`);
+    /// an item's are kept by its key.
+    pub fn desktop(&self, frame: &Frame) -> Outcome<Drawn> {
         let Some(desktop) = self.hook("desktop") else {
-            return Outcome::Ok(None);
+            return Outcome::Ok(Drawn::Tree(None));
         };
         self.enter("desktop", || {
-            let t = self.lua.create_table()?;
-            t.set("w", frame.w)?;
-            t.set("h", frame.h)?;
-            t.set("scale", frame.scale)?;
-            t.set("output", frame.output.as_deref())?;
-            t.set("anchor", frame.anchor.as_str())?;
-            t.set("scheme", frame.scheme.as_str())?;
-            if let Some(b) = &frame.backdrop {
-                let backdrop = self.lua.create_table()?;
-                backdrop.set("luminance", b.luminance)?;
-                backdrop.set("color", format!("#{:06x}", b.color & 0xffffff))?;
-                t.set("backdrop", backdrop)?;
+            let t = self.frame_table(frame)?;
+            let v = desktop.call::<Value>(t)?;
+            let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
+            let at = desktop_handlers(frame.output.as_deref());
+            let listed = format!("{at}#items");
+            if let Value::Table(list) = &v
+                && is_items(list)
+            {
+                let (items, kept) = self.desktop_items(list)?;
+                handlers.set(at, Value::Nil)?;
+                handlers.set(listed, kept)?;
+                return Ok(Drawn::Items(items));
             }
             let mut builder = Builder::new(&self.lua)?;
-            let tree = builder
-                .root(desktop.call::<Value>(t)?)
-                .map_err(mlua::Error::runtime)?;
-            let handlers: Table = self.lua.named_registry_value(HANDLERS)?;
-            handlers.set(
-                desktop_handlers(frame.output.as_deref()),
-                builder.handlers(),
-            )?;
-            Ok(tree)
+            let tree = builder.root(v).map_err(mlua::Error::runtime)?;
+            handlers.set(at, builder.handlers())?;
+            handlers.set(listed, Value::Nil)?;
+            Ok(Drawn::Tree(tree.map(Box::new)))
         })
+    }
+
+    /// `frame` as the table `desktop(frame)` gets.
+    fn frame_table(&self, frame: &Frame) -> mlua::Result<Table> {
+        let lua = &self.lua;
+        let backdrop = |b: &Option<crate::channel::Backdrop>| -> mlua::Result<Value> {
+            let Some(b) = b else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("luminance", b.luminance)?;
+            t.set("color", format!("#{:06x}", b.color & 0xffffff))?;
+            Ok(Value::Table(t))
+        };
+        let t = lua.create_table()?;
+        t.set("w", frame.w)?;
+        t.set("h", frame.h)?;
+        t.set("scale", frame.scale)?;
+        t.set("output", frame.output.as_deref())?;
+        t.set("anchor", frame.anchor.as_str())?;
+        t.set("scheme", frame.scheme.as_str())?;
+        t.set("backdrop", backdrop(&frame.backdrop)?)?;
+        t.set(
+            "outputs",
+            lua.create_sequence_from(frame.outputs.iter().map(String::as_str))?,
+        )?;
+        let items = lua.create_table()?;
+        for (key, item) in &frame.items {
+            let i = lua.create_table()?;
+            i.set("output", item.output.as_str())?;
+            i.set("scheme", item.scheme.as_str())?;
+            i.set("backdrop", backdrop(&item.backdrop)?)?;
+            items.set(key.as_str(), i)?;
+        }
+        t.set("items", items)?;
+        Ok(t)
+    }
+
+    /// The items of a `ui.items{ ... }` list, and their handlers by key.
+    /// Errors name the item (`items[3].tree.col[2]...`); past
+    /// `MAX_DESKTOP_ITEMS`, the rest are left out with a warning.
+    fn desktop_items(&self, list: &Table) -> mlua::Result<(Vec<DesktopItem>, Table)> {
+        let e = |s: String| mlua::Error::runtime(s);
+        let kept = self.lua.create_table()?;
+        let mut items: Vec<DesktopItem> = Vec::new();
+        for (i, v) in list.sequence_values::<Value>().enumerate() {
+            let n = i + 1;
+            let Value::Table(t) = v? else {
+                return Err(e(format!("items[{n}]: expected a table")));
+            };
+            if items.len() == MAX_DESKTOP_ITEMS {
+                wl_shell_log::warn!(
+                    "plugin {}: more than {MAX_DESKTOP_ITEMS} items; the rest are left out",
+                    self.host.plugin
+                );
+                break;
+            }
+            let key = match t.raw_get::<Value>("key")? {
+                Value::String(s) if !s.as_bytes().is_empty() => s.to_string_lossy(),
+                Value::Integer(k) => k.to_string(),
+                Value::Nil => return Err(e(format!("items[{n}].key: required"))),
+                v => {
+                    return Err(e(format!(
+                        "items[{n}].key: expected a string, got {}",
+                        v.type_name()
+                    )));
+                }
+            };
+            if items.iter().any(|o| o.key == key) {
+                return Err(e(format!("items[{n}].key: {key:?} is in the list twice")));
+            }
+            let output = match t.raw_get::<Value>("output")? {
+                Value::Nil => None,
+                Value::String(s) => Some(s.to_string_lossy()),
+                v => {
+                    return Err(e(format!(
+                        "items[{n}].output: expected a string, got {}",
+                        v.type_name()
+                    )));
+                }
+            };
+            let fraction = |name: &str| -> mlua::Result<Option<f64>> {
+                match t.raw_get::<Value>(name)? {
+                    Value::Nil => Ok(None),
+                    Value::Integer(v) => Ok(Some((v as f64).clamp(0.0, 1.0))),
+                    Value::Number(v) if v.is_finite() => Ok(Some(v.clamp(0.0, 1.0))),
+                    v => Err(e(format!(
+                        "items[{n}].{name}: expected a number from 0 to 1, got {}",
+                        v.type_name()
+                    ))),
+                }
+            };
+            let at = match (fraction("x")?, fraction("y")?) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            };
+            let movable = match t.raw_get::<Value>("movable")? {
+                Value::Nil => false,
+                Value::Boolean(b) => b,
+                v => {
+                    return Err(e(format!(
+                        "items[{n}].movable: expected a boolean, got {}",
+                        v.type_name()
+                    )));
+                }
+            };
+            let tree = match t.raw_get::<Value>("tree")? {
+                Value::Nil | Value::Boolean(false) => {
+                    return Err(e(format!("items[{n}].tree: required")));
+                }
+                v => {
+                    let mut builder = Builder::new(&self.lua)?;
+                    let tree = (builder.named(v, &format!("items[{n}].tree"))).map_err(e)?;
+                    kept.set(key.as_str(), builder.handlers())?;
+                    tree
+                }
+            };
+            items.push(DesktopItem {
+                key,
+                output,
+                at,
+                movable,
+                tree: Arc::new(tree),
+            });
+        }
+        Ok((items, kept))
     }
 
     /// The popup opened on the dock on `output` (`on_open(output)`), or
@@ -519,22 +654,33 @@ impl State {
     }
 
     /// A standalone widget's item was clicked, or a desktop widget on
-    /// `output` outside its nodes' handlers: `on_click(button, output)`.
-    pub fn click(&self, button: &str, output: Option<&str>) -> Outcome<()> {
+    /// `output` outside its nodes' handlers (on its item `item`, if it
+    /// has items): `on_click(button, output, item)`.
+    pub fn click(&self, button: &str, output: Option<&str>, item: Option<&str>) -> Outcome<()> {
         let Some(f) = self.hook("on_click") else {
             return Outcome::Ok(());
         };
-        self.enter("on_click", || f.call::<()>((button, output)))
+        self.enter("on_click", || f.call::<()>((button, output, item)))
     }
 
     /// The wheel turned (or a touchpad scrolled) one step over a
-    /// standalone widget's item on the dock on `output`:
-    /// `on_scroll(dir, output)`.
-    pub fn scroll(&self, dir: &str, output: Option<&str>) -> Outcome<()> {
+    /// standalone widget's item on the dock on `output`, or over a
+    /// desktop widget outside its nodes' (on its item `item`):
+    /// `on_scroll(dir, output, item)`.
+    pub fn scroll(&self, dir: &str, output: Option<&str>, item: Option<&str>) -> Outcome<()> {
         let Some(f) = self.hook("on_scroll") else {
             return Outcome::Ok(());
         };
-        self.enter("on_scroll", || f.call::<()>((dir, output)))
+        self.enter("on_scroll", || f.call::<()>((dir, output, item)))
+    }
+
+    /// The user moved the desktop item `key` to (`x`, `y`) on `output`:
+    /// `on_move(key, x, y, output)`.
+    pub fn moved(&self, key: &str, x: f64, y: f64, output: &str) -> Outcome<()> {
+        let Some(f) = self.hook("on_move") else {
+            return Outcome::Ok(());
+        };
+        self.enter("on_move", || f.call::<()>((key, x, y, output)))
     }
 
     /// A desktop widget became visible or hidden (for the tree drawn for
@@ -669,26 +815,35 @@ impl State {
         event: crate::channel::PopupEvent,
         activation: Option<crate::channel::Activation>,
     ) -> Outcome<()> {
-        self.handle("popup", key, event, activation)
+        self.handle("popup", None, key, event, activation)
     }
 
     /// Node `key` of the desktop tree drawn for `output` (None: the one
-    /// for every output) heard `event`.
+    /// for every output), or of its item `item`'s tree, heard `event`.
     pub fn desktop_interaction(
         &self,
         output: Option<&str>,
+        item: Option<&str>,
         key: &str,
         event: crate::channel::PopupEvent,
         activation: Option<crate::channel::Activation>,
     ) -> Outcome<()> {
-        self.handle(&desktop_handlers(output), key, event, activation)
+        match item {
+            Some(item) => {
+                let listed = format!("{}#items", desktop_handlers(output));
+                self.handle(&listed, Some(item), key, event, activation)
+            }
+            None => self.handle(&desktop_handlers(output), None, key, event, activation),
+        }
     }
 
     /// Node `key` of the tree last shown at `handlers` (`popup`, or a
-    /// banner's or an area's) heard `event`: its handler.
+    /// banner's or an area's; with `item`, that item's in the list
+    /// there) heard `event`: its handler.
     fn handle(
         &self,
         handlers: &str,
+        item: Option<&str>,
         key: &str,
         event: crate::channel::PopupEvent,
         activation: Option<crate::channel::Activation>,
@@ -705,9 +860,15 @@ impl State {
         };
         self.enter(name, || {
             let all: Table = self.lua.named_registry_value(HANDLERS)?;
-            let Some(tree) = all.get::<Option<Table>>(handlers)? else {
+            let Some(mut tree) = all.get::<Option<Table>>(handlers)? else {
                 return Ok(());
             };
+            if let Some(item) = item {
+                let Some(own) = tree.get::<Option<Table>>(item)? else {
+                    return Ok(());
+                };
+                tree = own;
+            }
             let Some(node) = tree.get::<Option<Table>>(key)? else {
                 return Ok(());
             };
@@ -779,7 +940,7 @@ impl State {
         event: crate::channel::PopupEvent,
         activation: Option<crate::channel::Activation>,
     ) -> Outcome<()> {
-        self.handle(&view.handlers(), key, event, activation)
+        self.handle(&view.handlers(), None, key, event, activation)
     }
 
     /// A banner or an area closed by itself: it is no longer open, and

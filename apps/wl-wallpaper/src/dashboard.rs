@@ -239,6 +239,11 @@ impl Dashboard {
         self.layer.wl_surface()
     }
 
+    /// The veil's surface: its widgets go above it.
+    pub fn veil_surface(&self) -> &WlSurface {
+        self.veil.surface()
+    }
+
     pub fn is(&self, layer: &LayerSurface) -> bool {
         self.layer.wl_surface() == layer.wl_surface()
     }

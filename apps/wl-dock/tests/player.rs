@@ -467,6 +467,7 @@ fn desktop_card(log: &Log) {
         anchor: "bottom-left".into(),
         scheme: "dark".into(),
         backdrop: None,
+        ..Default::default()
     };
     let end = Instant::now() + WAIT;
     let tree = loop {
@@ -487,6 +488,7 @@ fn desktop_card(log: &Log) {
     });
     assert_eq!(live.flatten().map(|l| l.rate), Some(1.0), "it moves");
     let kind = RequestKind::DesktopInteraction {
+        item: None,
         output: None,
         key: "previous".into(),
         event: PopupEvent::Click,

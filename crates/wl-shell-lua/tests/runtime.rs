@@ -176,6 +176,7 @@ fn desktop_frames() {
             luminance: 0.75,
             color: 0x102030,
         }),
+        ..Default::default()
     };
     let ticket = rt.request("d", RequestKind::Desktop(frame), WAIT).unwrap();
     let tree = next(&recv, |e| match e {
@@ -229,6 +230,7 @@ fn desktop_interaction() {
             anchor: "top-right".into(),
             scheme: "dark".into(),
             backdrop: None,
+            ..Default::default()
         };
         assert!(matches!(
             ask(RequestKind::Desktop(frame)),
@@ -237,6 +239,7 @@ fn desktop_interaction() {
     }
     let click = |output: &str| RequestKind::DesktopInteraction {
         output: Some(output.into()),
+        item: None,
         key: "b".into(),
         event: PopupEvent::Click,
     };
@@ -245,6 +248,7 @@ fn desktop_interaction() {
     // No tree was drawn for every output: nothing hears it.
     let shared = RequestKind::DesktopInteraction {
         output: None,
+        item: None,
         key: "b".into(),
         event: PopupEvent::Click,
     };
@@ -252,12 +256,143 @@ fn desktop_interaction() {
     let outside = RequestKind::DesktopClick {
         button: "right".into(),
         output: Some("DP-1".into()),
+        item: None,
     };
     assert_eq!(ask(outside), Reply::Done);
     assert_eq!(
         label(&rt, &recv, "d"),
         Ok(Some("b@DP-1,b@eDP-1,right@DP-1".into()))
     );
+}
+
+/// A desktop hook may return items: each a tree with a key and a
+/// place, read with errors naming the item; each item's nodes hear
+/// their own events, and clicks, the wheel and moves name the item.
+#[test]
+fn desktop_items() {
+    use wl_shell_lua::channel::PopupEvent;
+    let (rt, recv) = runtime();
+    rt.configure(vec![code(
+        "d",
+        "local log, bad, many = {}, false, false
+         local ui = shell.ui
+         local function note(k)
+           return ui.button { key = 'b', label = k, on_click = function() log[#log + 1] = 'b:' .. k end }
+         end
+         return {
+           desktop = function(f)
+             if bad then
+               return ui.items { { key = 'a', tree = note('a') }, { key = 'c', tree = ui.col { ui.col { 3 } } } }
+             end
+             if many then
+               local l = {}
+               for i = 1, 70 do l[i] = { key = 'n' .. i, tree = ui.text { 'x' } } end
+               return ui.items(l)
+             end
+             local seen = {}
+             for k, i in pairs(f.items) do seen[#seen + 1] = k .. '=' .. i.scheme .. '@' .. i.output end
+             table.sort(seen)
+             return ui.items {
+               { key = 'a', x = 0.25, y = 2, movable = true, output = 'DP-1', tree = note('a') },
+               { key = 'c', tree = ui.text { table.concat(f.outputs, ',') .. ';' .. table.concat(seen, ',') } },
+             }
+           end,
+           on_click = function(btn, output, key) log[#log + 1] = btn .. '@' .. tostring(output) .. ':' .. tostring(key) end,
+           on_scroll = function(dir, output, key) log[#log + 1] = dir .. ':' .. tostring(key) end,
+           on_move = function(key, x, y, output) log[#log + 1] = string.format('%s>%.1f,%.1f@%s', key, x, y, output) end,
+           on_message = function(msg) bad = msg.payload == 'bad'; many = msg.payload == 'many' end,
+           topics = { 'set' },
+           label = function() return table.concat(log, ' ') end,
+         }",
+    )]);
+    loaded(&recv, "d");
+    let ask = |kind| {
+        let ticket = rt.request("d", kind, WAIT).unwrap();
+        next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result),
+            _ => None,
+        })
+    };
+    let mut frame = wl_shell_lua::Frame {
+        w: 1000.0,
+        h: 800.0,
+        scale: 1,
+        anchor: "top-left".into(),
+        scheme: "dark".into(),
+        outputs: vec!["DP-1".into(), "eDP-1".into()],
+        ..Default::default()
+    };
+    frame.items.insert(
+        "a".into(),
+        wl_shell_lua::ItemFrame {
+            output: "DP-1".into(),
+            scheme: "light".into(),
+            backdrop: None,
+        },
+    );
+    let Ok(Reply::DesktopItems(items)) = ask(RequestKind::Desktop(frame.clone())) else {
+        panic!("no items");
+    };
+    let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(keys, ["a", "c"]);
+    let a = &items[0];
+    assert_eq!(
+        (a.at, a.movable, a.output.as_deref()),
+        (Some((0.25, 1.0)), true, Some("DP-1"))
+    );
+    let c = &items[1];
+    assert_eq!((c.at, c.movable, c.output.as_deref()), (None, false, None));
+    let text = format!("{:?}", c.tree);
+    assert!(text.contains("DP-1,eDP-1;a=light@DP-1"), "{text}");
+    // Each item's nodes, by the item's key.
+    let tell = |kind| assert_eq!(ask(kind), Ok(Reply::Done));
+    tell(RequestKind::DesktopInteraction {
+        output: None,
+        item: Some("a".into()),
+        key: "b".into(),
+        event: PopupEvent::Click,
+    });
+    // Not the tree's: nothing hears it.
+    tell(RequestKind::DesktopInteraction {
+        output: None,
+        item: None,
+        key: "b".into(),
+        event: PopupEvent::Click,
+    });
+    tell(RequestKind::DesktopClick {
+        button: "left".into(),
+        output: Some("DP-1".into()),
+        item: Some("c".into()),
+    });
+    tell(RequestKind::DesktopScroll {
+        dir: "up".into(),
+        output: Some("DP-1".into()),
+        item: Some("a".into()),
+    });
+    tell(RequestKind::DesktopMove {
+        key: "a".into(),
+        x: 0.5,
+        y: 0.0,
+        output: "eDP-1".into(),
+    });
+    assert_eq!(
+        label(&rt, &recv, "d"),
+        Ok(Some("b:a left@DP-1:c up:a a>0.5,0.0@eDP-1".into()))
+    );
+    // A bad item is named in the error.
+    let set = |what: &str| {
+        let msg = wl_shell_lua::Message::new("set", serde_json::json!(what), "test");
+        tell(RequestKind::Message(msg));
+    };
+    set("bad");
+    let err = ask(RequestKind::Desktop(frame.clone())).unwrap_err();
+    assert!(err.contains("items[2].tree.col[1].col[1]"), "{err}");
+    // More than 64: the rest are left out.
+    set("many");
+    let Ok(Reply::DesktopItems(items)) = ask(RequestKind::Desktop(frame)) else {
+        panic!("no items");
+    };
+    assert_eq!(items.len(), wl_shell_lua::MAX_DESKTOP_ITEMS);
 }
 
 #[test]

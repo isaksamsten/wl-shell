@@ -27,13 +27,23 @@
 //!
 //! The app tells a plugin what the pointer did (`interact`: a node's
 //! event, to the handlers of the tree it happened on; `click` and
-//! `scroll`: outside them, to `on_click(button, output)` and
-//! `on_scroll(dir, output)`), and whether its widgets are seen
+//! `scroll`: outside them, to `on_click(button, output, item)` and
+//! `on_scroll(dir, output, item)`), and whether its widgets are seen
 //! (`set_seen`, from their frame callbacks: seen.rs): a tree drawn per
 //! output hears `on_visible(on, output)` for its output, another
 //! `on_visible(on, nil)`, seen while it is seen on any output. A plugin
 //! that (re)loads takes its widgets to be seen, and hears it if not.
 //! Nothing waits for those answers.
+//!
+//! A hook may return items (`ui.items{ ... }`) instead of a tree: the
+//! placement is then an area they are shown in, each on its own
+//! (`items`). A list drawn per output is that output's; another's items
+//! go to their `output` if the placement shows there, else to the first
+//! output it shows on (placed by the host there, if they named another
+//! output). Each answer is a new generation of the list, so the app
+//! knows when to let go of where the user dropped an item: the plugin
+//! hears where with `on_move(key, x, y, output)` (`moved`), and the next
+//! list says where it is from then on.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,7 +54,8 @@ use wl_shell_log::warn;
 use wl_shell_lua::channel::{Activation, PopupEvent};
 use wl_shell_lua::ui::Node;
 use wl_shell_lua::{
-    Event, Frame, InstanceSpec, Reply, RequestId, RequestKind, Role, Runtime, Settings, Ticket,
+    DesktopItem, Event, Frame, InstanceSpec, Reply, RequestId, RequestKind, Role, Runtime,
+    Settings, Ticket,
 };
 use wl_shell_plugins::{Dirs, Plugins};
 
@@ -112,6 +123,24 @@ pub fn watched(config: &Config, dirs: &Dirs) -> Vec<PathBuf> {
 /// every output (None).
 type Slot = (String, Option<String>);
 
+/// What a slot shows: a tree, or items (with the generation of the
+/// list: one per answer).
+#[derive(Clone, Debug, PartialEq)]
+enum Drawn {
+    Tree(Arc<Node>),
+    Items(u64, Arc<[DesktopItem]>),
+}
+
+/// An item for one output: from the list, and where it is (fractions)
+/// if it has a place there (None: placed by the host).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub key: String,
+    pub at: Option<(f64, f64)>,
+    pub movable: bool,
+    pub tree: Arc<Node>,
+}
+
 /// What a loaded plugin has besides `desktop`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hooks {
@@ -138,7 +167,9 @@ pub struct Widgets {
     tickets: HashMap<Slot, Ticket>,
     asks: HashMap<RequestId, Slot>,
     /// What shows.
-    trees: HashMap<Slot, Arc<Node>>,
+    trees: HashMap<Slot, Drawn>,
+    /// The generation of the last list of items.
+    generation: u64,
     /// Placements whose plugin has no `desktop` hook.
     hookless: HashSet<String>,
     /// The widgets not seen, by (instance, output key).
@@ -297,9 +328,14 @@ impl Widgets {
         let Some((_, first)) = frames.first() else {
             return Vec::new();
         };
+        // Every output's items, each measured on its own output.
+        let items = (frames.iter())
+            .flat_map(|(_, f)| f.items.iter().map(|(k, v)| (k.clone(), v.clone())))
+            .collect();
         let frame = Frame {
             output: None,
             scale: frames.iter().map(|(_, f)| f.scale).max().unwrap_or(1),
+            items,
             ..first.clone()
         };
         vec![((instance.to_string(), None), frame)]
@@ -348,9 +384,51 @@ impl Widgets {
         (instance.to_string(), per_output.then(|| output.to_string()))
     }
 
-    /// The tree `instance` shows on the output `output` (its key).
+    /// The tree `instance` shows on the output `output` (its key); None
+    /// if it shows items.
     pub fn tree(&self, instance: &str, output: &str) -> Option<Arc<Node>> {
-        self.trees.get(&self.slot(instance, output)).cloned()
+        match self.trees.get(&self.slot(instance, output))? {
+            Drawn::Tree(tree) => Some(tree.clone()),
+            Drawn::Items(..) => None,
+        }
+    }
+
+    /// Whether `instance` shows items (on any output).
+    pub fn has_items(&self, instance: &str) -> bool {
+        (self.trees.iter()).any(|((i, _), d)| i == instance && matches!(d, Drawn::Items(..)))
+    }
+
+    /// The items `instance` shows on the output `output` (its key), in
+    /// order, with the generation of their list; None if it shows a
+    /// tree, or nothing.
+    pub fn items(&self, instance: &str, output: &str) -> Option<(u64, Vec<Placed>)> {
+        let slot = self.slot(instance, output);
+        let Some(Drawn::Items(generation, items)) = self.trees.get(&slot) else {
+            return None;
+        };
+        let placed = |i: &DesktopItem, at| Placed {
+            key: i.key.clone(),
+            at,
+            movable: i.movable,
+            tree: i.tree.clone(),
+        };
+        if slot.1.is_some() {
+            return Some((*generation, items.iter().map(|i| placed(i, i.at)).collect()));
+        }
+        // One list for every output: each item on its own output, if the
+        // placement is there, else on the first, placed by the host if
+        // it named another.
+        let outputs: Vec<&str> = (self.wanted.get(instance).into_iter())
+            .flatten()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let first = outputs.first().copied();
+        let mine = (items.iter()).filter_map(|i| match i.output.as_deref() {
+            Some(o) if outputs.contains(&o) => (o == output).then(|| placed(i, i.at)),
+            None => (first == Some(output)).then(|| placed(i, i.at)),
+            Some(_) => (first == Some(output)).then(|| placed(i, None)),
+        });
+        Some((*generation, mine.collect()))
     }
 
     /// Whether a tree for `instance` on `output` is on its way, in time.
@@ -364,43 +442,63 @@ impl Widgets {
         self.loaded.get(instance).copied()
     }
 
-    /// Node `key` of the tree `instance` shows on `output` (its key)
-    /// heard `event`.
+    /// Node `key` of the tree `instance` shows on `output` (its key), or
+    /// of its item `item`'s, heard `event`.
     pub fn interact(
         &self,
         instance: &str,
         output: &str,
+        item: Option<String>,
         key: String,
         event: PopupEvent,
         activation: Option<Activation>,
     ) {
         let (_, output) = self.slot(instance, output);
-        let kind = RequestKind::DesktopInteraction { output, key, event };
+        let kind = RequestKind::DesktopInteraction {
+            output,
+            item,
+            key,
+            event,
+        };
         self.tell(instance, kind, activation);
     }
 
-    /// `instance` was clicked on `output` outside its nodes' handlers,
-    /// with `button` (`"left"`, `"middle"`, `"right"`).
+    /// `instance` (its item `item`) was clicked on `output` outside its
+    /// nodes' handlers, with `button` (`"left"`, `"middle"`, `"right"`).
     pub fn click(
         &self,
         instance: &str,
         output: &str,
+        item: Option<String>,
         button: &str,
         activation: Option<Activation>,
     ) {
         let kind = RequestKind::DesktopClick {
             button: button.into(),
             output: Some(output.into()),
+            item,
         };
         self.tell(instance, kind, activation);
     }
 
-    /// The wheel turned a step in `dir` over `instance` on `output`,
-    /// outside its nodes'.
-    pub fn scroll(&self, instance: &str, output: &str, dir: &str) {
-        let kind = RequestKind::Scroll {
+    /// The wheel turned a step in `dir` over `instance` (its item
+    /// `item`) on `output`, outside its nodes'.
+    pub fn scroll(&self, instance: &str, output: &str, item: Option<String>, dir: &str) {
+        let kind = RequestKind::DesktopScroll {
             dir: dir.into(),
             output: Some(output.into()),
+            item,
+        };
+        self.tell(instance, kind, None);
+    }
+
+    /// The user moved `instance`'s item `key` to (`x`, `y`) on `output`.
+    pub fn moved(&self, instance: &str, output: &str, key: &str, (x, y): (f64, f64)) {
+        let kind = RequestKind::DesktopMove {
+            key: key.into(),
+            x,
+            y,
+            output: output.into(),
         };
         self.tell(instance, kind, None);
     }
@@ -460,9 +558,18 @@ impl Widgets {
                 self.tickets.remove(&slot);
                 match answer.result {
                     Ok(Reply::Desktop(Some(tree))) => {
+                        let tree = Drawn::Tree(tree);
                         let changed = self.trees.get(&slot) != Some(&tree);
                         self.trees.insert(slot, tree);
                         changed
+                    }
+                    Ok(Reply::DesktopItems(items)) => {
+                        // Always a new generation: the same list again
+                        // still says where the items are.
+                        self.generation += 1;
+                        self.trees
+                            .insert(slot, Drawn::Items(self.generation, items));
+                        true
                     }
                     Ok(Reply::Desktop(None)) => self.trees.remove(&slot).is_some(),
                     // The last tree stays while the hook fails.
@@ -598,6 +705,7 @@ mod tests {
             anchor: "top-right".into(),
             scheme: scheme.into(),
             backdrop: None,
+            ..Default::default()
         }
     }
 
@@ -804,12 +912,12 @@ mod tests {
                 on_scroll: true
             })
         );
-        w.interact(&id, "eDP-1", "play".into(), PopupEvent::Click, None);
+        w.interact(&id, "eDP-1", None, "play".into(), PopupEvent::Click, None);
         until(&mut w, &recv, |w| {
             text(w.tree(&id, "DP-1")).contains("play@eDP-1")
         });
-        w.click(&id, "DP-1", "right", None);
-        w.scroll(&id, "DP-1", "up");
+        w.click(&id, "DP-1", None, "right", None);
+        w.scroll(&id, "DP-1", None, "up");
         until(&mut w, &recv, |w| {
             text(w.tree(&id, "eDP-1")).contains("play@eDP-1,right@DP-1,up@DP-1")
         });
@@ -894,6 +1002,121 @@ mod tests {
         assert!(!w.asks.contains_key(&first));
         until(&mut w, &recv, |w| !w.waiting(&id, "DP-1"));
         assert!(text(w.tree(&id, "DP-1")).contains("dark nil 3"));
+    }
+
+    fn keys(items: Option<(u64, Vec<Placed>)>) -> Vec<(String, Option<(f64, f64)>)> {
+        (items.map(|(_, l)| l).unwrap_or_default().into_iter())
+            .map(|p| (p.key, p.at))
+            .collect()
+    }
+
+    /// A hook returning items: one list for every output, each item on
+    /// its own output, or on the first, placed by the host if its own
+    /// isn't shown.
+    #[test]
+    fn a_hook_returning_items() {
+        let (mut w, recv) = start();
+        let code = "
+            local ui = shell.ui
+            return { desktop = function()
+              return ui.items {
+                { key = 'a', output = 'DP-1', x = 0.5, y = 1, tree = ui.text { 'a' } },
+                { key = 'b', output = 'eDP-1', x = 0, y = 0, movable = true, tree = ui.text { 'b' } },
+                { key = 'c', x = 1, y = 1, tree = ui.text { 'c' } },
+                { key = 'd', output = 'HDMI-9', x = 0, y = 0, tree = ui.text { 'd' } },
+                { key = 'e', tree = ui.text { 'e' } },
+              }
+            end }";
+        w.configure(vec![spec("n", code)]);
+        let id = instance("n");
+        let two = vec![
+            ("DP-1".into(), frame("dark", 1)),
+            ("eDP-1".into(), frame("dark", 1)),
+        ];
+        w.want(&id, two);
+        until(&mut w, &recv, |w| w.items(&id, "DP-1").is_some());
+        assert!(w.tree(&id, "DP-1").is_none() && w.has_items(&id));
+        let on_dp = keys(w.items(&id, "DP-1"));
+        let s = |k: &str| k.to_string();
+        assert_eq!(
+            on_dp,
+            [
+                (s("a"), Some((0.5, 1.0))),
+                (s("c"), Some((1.0, 1.0))),
+                (s("d"), None),
+                (s("e"), None)
+            ]
+        );
+        assert_eq!(keys(w.items(&id, "eDP-1")), [(s("b"), Some((0.0, 0.0)))]);
+        assert!(w.items(&id, "eDP-1").unwrap().1[0].movable);
+        // eDP-1 alone: a goes there, placed by the host; b keeps its place.
+        w.want(&id, vec![("eDP-1".into(), frame("dark", 1))]);
+        let on_edp = keys(w.items(&id, "eDP-1"));
+        assert_eq!(on_edp[0], (s("a"), None));
+        assert_eq!(on_edp[1], (s("b"), Some((0.0, 0.0))));
+    }
+
+    /// `on_move` reaches the plugin, which keeps the place; the frame
+    /// says what is under each item shown, and a scheme that changes
+    /// under one asks again. An item the plugin drops is gone.
+    #[test]
+    fn moved_items_and_their_frames() {
+        let (mut w, recv) = start();
+        let code = "
+            local ui = shell.ui
+            local at, gone = {}, false
+            return {
+              per_output = true,
+              desktop = function(f)
+                if gone then return ui.items {} end
+                local i = f.items.a
+                local p = at.a or {}
+                return ui.items {
+                  { key = 'a', x = p[1], y = p[2], movable = true,
+                    tree = ui.text { (i and i.scheme or 'none') .. '@' .. tostring(p[3]) } },
+                }
+              end,
+              on_move = function(key, x, y, output)
+                at[key] = { x, y, output }
+                if x == 1 then gone = true end
+              end,
+            }";
+        w.configure(vec![spec("m", code)]);
+        let id = instance("m");
+        let tree_text = |w: &Widgets| {
+            (w.items(&id, "DP-1"))
+                .and_then(|(_, l)| l.first().map(|p| (format!("{:?}", p.tree), p.at)))
+        };
+        w.want(&id, vec![("DP-1".into(), frame("dark", 1))]);
+        until(&mut w, &recv, |w| {
+            tree_text(w).is_some_and(|(t, _)| t.contains("none@nil"))
+        });
+        let (generation, _) = w.items(&id, "DP-1").unwrap();
+        // Moved, then measured where it was dropped: asked again.
+        w.moved(&id, "DP-1", "a", (0.5, 0.25));
+        let mut f = frame("dark", 1);
+        let item = |scheme: &str| wl_shell_lua::ItemFrame {
+            output: "DP-1".into(),
+            scheme: scheme.into(),
+            backdrop: None,
+        };
+        f.items.insert("a".into(), item("light"));
+        w.want(&id, vec![("DP-1".into(), f.clone())]);
+        until(&mut w, &recv, |w| {
+            tree_text(w).is_some_and(|(t, _)| t.contains("light@DP-1"))
+        });
+        assert_eq!(tree_text(&w).unwrap().1, Some((0.5, 0.25)));
+        assert!(w.items(&id, "DP-1").unwrap().0 > generation);
+        // The scheme under it flips: asked again.
+        f.items.insert("a".into(), item("dark"));
+        w.want(&id, vec![("DP-1".into(), f)]);
+        until(&mut w, &recv, |w| {
+            tree_text(w).is_some_and(|(t, _)| t.contains("dark@DP-1"))
+        });
+        // Gone from the list.
+        w.moved(&id, "DP-1", "a", (1.0, 1.0));
+        w.event(Event::Redraw(id.clone()));
+        until(&mut w, &recv, |w| keys(w.items(&id, "DP-1")).is_empty());
     }
 
     #[test]

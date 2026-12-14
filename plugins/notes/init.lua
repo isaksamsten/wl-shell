@@ -8,25 +8,34 @@
 -- a click there rips it off, and the note goes back to the archive
 -- without opening.
 --
+-- Each sheet is an item of its own (`ui.items`): drag one anywhere in the
+-- placement's box and it stays there, across wallpaper changes, restarts
+-- and edits. Sheets never moved are placed by wl-wallpaper, flowing from
+-- the anchor around the other widgets. Where they are is kept in
+-- `$XDG_STATE_HOME/wl-shell/notes.json`; a note keeps its place while it
+-- is off the desktop, and loses it once wl-note no longer lists it (a
+-- renamed note is placed anew).
+--
 -- [desktop.notes]
--- anchor = "top-left"
--- width = "50%"
+-- width = "100%"
+-- height = "100%"
+-- margin = 0
 --
 -- Options:
 --   sheet_width   A sheet's width in pixels (default 220)
 --   sheet_height  A sheet's height in pixels (default 200)
---   columns       The most sheets in a row (default 4); fewer when the
---                 widget's box is narrower
---   gap           Between sheets (default 28)
 --   tilt          The most a sheet turns, in degrees (default 1.5; 0: straight)
 --   tape          A strip of tape at the top of each sheet (default true)
---   plus          Show the `+` that picks notes from the archive (default true)
+--   plus          Show the `+` that picks notes from the archive, in the
+--                 anchor's corner (default true)
 --   font_size     The text's size (default 14; the title is 1.25 times it)
 --   default_color The paper of notes without a `color` (default "yellow",
 --                 as wl-note's `sheet.default-color`)
 --   colors        Paper and text per preset, as wl-note's [appearance]:
 --                 { blue = { "#cfe5ff", "#1f3349" }, ... }
 --   command       wl-note's argv (default { "wl-note" })
+--   state         Where the sheets' places are kept (default
+--                 "$XDG_STATE_HOME/wl-shell/notes.json")
 --
 -- The text is the note's Markdown, lightly styled: the heading on its
 -- first line as the title, checklists, bullets, **bold**, *italic*, links
@@ -42,12 +51,12 @@ local N = { api = 1 }
 -- Options --------------------------------------------------------------------
 
 local SW, SH = 220, 200
-local columns, gap = 4, 28
 local tilt = 1.5
 local tape, plus = true, true
 local font = 14
 local default_color = "yellow"
 local wlnote = { "wl-note" }
+local state_file
 
 -- wl-note's paper presets: paper, then text.
 local PAPER = {
@@ -63,6 +72,8 @@ local PAPER = {
 local OVERDUE = "#d64541"
 -- Paper is a little dimmer over a dark wallpaper, as wl-note's `dark-dim`.
 local DARK_DIM = 0.9
+-- The `+` (and the card it opens) among the items.
+local PLUS = "+"
 
 -- State ----------------------------------------------------------------------
 
@@ -71,6 +82,90 @@ local desk = {} -- the notes on the desktop: { path, title, color, overdue, bloc
 local archive = {} -- the other archived notes: { path, title, color }
 local picking = false -- the `+` card is open
 local listing, again = nil, false
+-- Where the user left each sheet, by path: { output, x, y }; and the
+-- paths in the order they were moved, the last on top.
+local places, order = {}, {}
+
+-- Places ---------------------------------------------------------------------
+
+local function save()
+	if not state_file then
+		return
+	end
+	local ok, err = shell.write(state_file, shell.json.encode({ version = 1, notes = places, order = order }))
+	if not ok then
+		print("notes: " .. tostring(err))
+	end
+end
+
+local function load_places()
+	local text = state_file and shell.read(state_file)
+	if not text then
+		return
+	end
+	local ok, t = pcall(shell.json.decode, text)
+	if not ok or type(t) ~= "table" or t.version ~= 1 then
+		print("notes: " .. state_file .. " isn't a notes state file; starting over")
+		return
+	end
+	for path, p in pairs(type(t.notes) == "table" and t.notes or {}) do
+		if type(path) == "string" and type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
+			places[path] = { output = type(p.output) == "string" and p.output or nil, x = p.x, y = p.y }
+		end
+	end
+	for _, path in ipairs(type(t.order) == "table" and t.order or {}) do
+		if type(path) == "string" and places[path] then
+			order[#order + 1] = path
+		end
+	end
+end
+
+-- Forget the places of the notes wl-note no longer lists (`known`: every
+-- path it lists, archived or not).
+local function prune(known)
+	local changed = false
+	for path in pairs(places) do
+		if not known[path] then
+			places[path] = nil
+			changed = true
+		end
+	end
+	local kept = {}
+	for _, path in ipairs(order) do
+		if places[path] then
+			kept[#kept + 1] = path
+		end
+	end
+	changed = changed or #kept ~= #order
+	order = kept
+	if changed then
+		save()
+	end
+end
+
+-- The sheets bottom to top: those never moved, in wl-note's order, then
+-- the others in the order they were moved.
+local function ordered()
+	local rank = {}
+	for i, path in ipairs(order) do
+		rank[path] = i
+	end
+	local never, moved = {}, {}
+	for _, n in ipairs(desk) do
+		if rank[n.path] then
+			moved[#moved + 1] = n
+		else
+			never[#never + 1] = n
+		end
+	end
+	table.sort(moved, function(a, b)
+		return rank[a.path] < rank[b.path]
+	end)
+	for _, n in ipairs(moved) do
+		never[#never + 1] = n
+	end
+	return never
+end
 
 -- Colors ---------------------------------------------------------------------
 
@@ -210,7 +305,8 @@ local function run(args)
 	return argv
 end
 
--- The notes, again: which are on the desktop, which archived.
+-- The notes, again: which are on the desktop, which archived, and which
+-- are gone (their places with them).
 local function refresh()
 	if not dir then
 		return
@@ -220,7 +316,7 @@ local function refresh()
 		return
 	end
 	local out = {}
-	listing = shell.spawn(run({ "list", "--archived", "--json" }), {
+	listing = shell.spawn(run({ "list", "--all", "--json" }), {
 		on_line = function(line)
 			out[#out + 1] = line
 		end,
@@ -229,17 +325,19 @@ local function refresh()
 			if code == 0 then
 				local ok, notes = pcall(shell.json.decode, table.concat(out, "\n"))
 				if ok and type(notes) == "table" then
-					local d, a = {}, {}
+					local d, a, known = {}, {}, {}
 					for _, n in ipairs(notes) do
-						if n.desktop then
+						known[n.path] = true
+						if n.archived and n.desktop then
 							local text = shell.read(dir .. "/" .. n.path) or ""
 							n.blocks = parse(text, n.path)
 							d[#d + 1] = n
-						else
+						elseif n.archived then
 							a[#a + 1] = n
 						end
 					end
 					desk, archive = d, a
+					prune(known)
 					shell.redraw()
 				end
 			else
@@ -603,40 +701,58 @@ local function plus_button()
 	})
 end
 
--- How a row lines up at `anchor`'s side of the screen.
-local function side(anchor)
-	if anchor and anchor:find("left$") then
-		return "start"
-	elseif anchor and anchor:find("right$") then
-		return "end"
-	end
-	return "center"
+-- The anchor's corner (or side, or middle) as an item's place.
+local function corner(anchor)
+	anchor = anchor or "top-left"
+	local x = anchor:find("left$") and 0 or anchor:find("right$") and 1 or 0.5
+	local y = anchor:find("^top") and 0 or anchor:find("^bottom") and 1 or 0.5
+	return x, y
+end
+
+-- Whether the item `key` is over a dark wallpaper: as measured under it
+-- once it is shown, under the whole box till then.
+local function dark_under(frame, key)
+	local i = frame.items and frame.items[key]
+	return (i and i.scheme or frame.scheme) == "dark"
 end
 
 function N.desktop(frame)
-	local dark = frame.scheme == "dark"
-	local align = side(frame.anchor)
-	local per_row = math.max(1, math.min(columns, (frame.w + gap) // (SW + gap)))
-	local col = { gap = gap - 8, align = align }
-	local row
-	for i, n in ipairs(desk) do
-		if (i - 1) % per_row == 0 then
-			row = { gap = gap - 16, align = "start" }
-			col[#col + 1] = row
-		end
-		-- A little up or down, so they don't line up like tiles.
-		row[#row + 1] = ui.col({ padding = { top = 6 + math.floor(wobble(n.path .. "y") * 6) }, sheet(n, dark) })
-	end
-	for i, r in ipairs(col) do
-		col[i] = ui.row(r)
+	local list = {}
+	for _, n in ipairs(ordered()) do
+		local at = places[n.path]
+		list[#list + 1] = {
+			key = n.path,
+			output = at and at.output,
+			x = at and at.x,
+			y = at and at.y,
+			movable = true,
+			tree = sheet(n, dark_under(frame, n.path)),
+		}
 	end
 	if plus then
-		col[#col + 1] = picking and picker(dark) or plus_button()
+		-- In the anchor's corner, where the card opens too.
+		local x, y = corner(frame.anchor)
+		local dark = dark_under(frame, PLUS)
+		list[#list + 1] = { key = PLUS, x = x, y = y, tree = picking and picker(dark) or plus_button() }
 	end
-	if #col == 0 then
-		return nil
+	return ui.items(list)
+end
+
+-- Where the user left the sheet `key`: kept, and it is on top from now on.
+function N.on_move(key, x, y, output)
+	if key == PLUS then
+		return
 	end
-	return ui.col(col)
+	places[key] = { output = output, x = x, y = y }
+	for i, path in ipairs(order) do
+		if path == key then
+			table.remove(order, i)
+			break
+		end
+	end
+	order[#order + 1] = key
+	save()
+	shell.redraw()
 end
 
 -- Setup ----------------------------------------------------------------------
@@ -694,8 +810,6 @@ function N.setup(o)
 	end
 	SW = math.floor(num(o.sheet_width, 120, 600, SW))
 	SH = math.floor(num(o.sheet_height, 100, 800, SH))
-	columns = math.floor(num(o.columns, 1, 12, columns))
-	gap = num(o.gap, 0, 200, gap)
 	tilt = num(o.tilt, 0, 10, tilt)
 	font = num(o.font_size, 8, 32, font)
 	if type(o.tape) == "boolean" then
@@ -719,6 +833,16 @@ function N.setup(o)
 	elseif type(o.command) == "table" and #o.command > 0 then
 		wlnote = o.command
 	end
+	if type(o.state) == "string" then
+		state_file = o.state
+	else
+		local home = os.getenv("XDG_STATE_HOME")
+		if not home or home == "" then
+			home = os.getenv("HOME") and (os.getenv("HOME") .. "/.local/state")
+		end
+		state_file = home and (home .. "/wl-shell/notes.json")
+	end
+	load_places()
 	start()
 end
 

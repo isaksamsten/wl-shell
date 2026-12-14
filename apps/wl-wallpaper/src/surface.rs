@@ -326,6 +326,11 @@ impl OutputSurface {
         self.layer.wl_surface() == layer.wl_surface()
     }
 
+    /// The slot on top of the other: widgets go above it.
+    pub fn top_slot(&self) -> &WlSurface {
+        self.subs[self.raised].surface()
+    }
+
     /// The buffer size: see `buffer_size`.
     pub fn buffer_size(&self) -> Option<(u32, u32)> {
         Some(buffer_size(self.size?, self.scale, self.mode_size))

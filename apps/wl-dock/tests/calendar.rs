@@ -533,6 +533,7 @@ fn desktop_agenda(eds: &zbus::Connection, planning: &str) {
         anchor: "top-left".into(),
         scheme: "dark".into(),
         backdrop: None,
+        ..Default::default()
     };
     let desktop = || -> Arc<Node> {
         let ticket = rt

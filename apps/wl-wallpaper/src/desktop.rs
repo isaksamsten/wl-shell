@@ -7,9 +7,10 @@
 //! the tree's own size, up to the output's. The box is kept on the
 //! output, so a large margin shrinks the widget instead of pushing it off
 //! screen. Placements with the same anchor on one output stack away from
-//! the edge in config order, `gap` apart. `show` puts a widget on the
-//! desktop (the default), on the dashboard, or on both. Every other key
-//! of the table is an option for the plugin.
+//! the edge in config order, `gap` apart; a placement whose plugin shows
+//! items is an area (its whole box, taking no room in the stack). `show`
+//! puts a widget on the desktop (the default), on the dashboard, or on
+//! both. Every other key of the table is an option for the plugin.
 
 use std::collections::HashMap;
 
@@ -299,12 +300,15 @@ pub struct Laid {
 /// Lay out `placements` (those on this output, in config order) on an
 /// output `out` big (logical pixels), `gap` apart where they stack; the
 /// painted size of each one's tree, by its index in `placements`, comes
-/// from `tree`.
+/// from `tree`. Those `area` says yes to are areas for items: their
+/// box is all they may take (`"auto"`: what the margins leave), and
+/// they take no room where widgets stack.
 pub fn layout(
     placements: &[&Placement],
     out: (f64, f64),
     gap: f64,
     tree: impl Fn(usize) -> Option<(f64, f64)>,
+    area: impl Fn(usize) -> bool,
 ) -> Vec<Laid> {
     let (ow, oh) = (out.0.max(1.0), out.1.max(1.0));
     let mut stacked: HashMap<Anchor, f64> = HashMap::new();
@@ -313,7 +317,8 @@ pub fn layout(
         let [mt, mr, mb, ml] = p.margin.map(|m| m as f64);
         let avail = ((ow - ml - mr).max(1.0), (oh - mt - mb).max(1.0));
         let bound = (p.width.bound(ow, avail.0), p.height.bound(oh, avail.1));
-        let own = tree(i);
+        let is_area = area(i);
+        let own = if is_area { Some(bound) } else { tree(i) };
         let pick = |size: Size, bound: f64, own: Option<f64>, guess: f64| match size {
             Size::Auto => own.map_or((bound.min(guess), false), |o| (o.min(bound), true)),
             _ => (bound, true),
@@ -329,13 +334,16 @@ pub fn layout(
         };
         let mut x = place(ha, w, ow, ml, mr);
         let mut y = place(va, h, oh, mt, mb);
-        let (dx, dy) = p.anchor.stacks();
-        let offset = stacked.entry(p.anchor).or_default();
-        x += dx * *offset;
-        y += dy * *offset;
-        // Only what shows takes room.
-        if known {
-            *offset += if dx != 0.0 { w } else { h } + gap;
+        // Only what shows takes room; an area neither takes any nor
+        // moves for what does.
+        if !is_area {
+            let (dx, dy) = p.anchor.stacks();
+            let offset = stacked.entry(p.anchor).or_default();
+            x += dx * *offset;
+            y += dy * *offset;
+            if known {
+                *offset += if dx != 0.0 { w } else { h } + gap;
+            }
         }
         let x = x.clamp(0.0, (ow - w).max(0.0));
         let y = y.clamp(0.0, (oh - h).max(0.0));
@@ -474,7 +482,7 @@ mod tests {
     }
 
     fn rect(p: &Placement) -> Rect {
-        layout(&[p], (1000.0, 500.0), 16.0, |_| None)[0].rect
+        layout(&[p], (1000.0, 500.0), 16.0, |_| None, |_| false)[0].rect
     }
 
     #[test]
@@ -505,17 +513,29 @@ mod tests {
         let mut p = at(Anchor::TopLeft);
         p.width = Size::Percent(50.0);
         p.height = Size::Auto;
-        let l = layout(&[&p], (1000.0, 500.0), 0.0, |_| Some((300.0, 80.0)))[0];
+        let l = layout(
+            &[&p],
+            (1000.0, 500.0),
+            0.0,
+            |_| Some((300.0, 80.0)),
+            |_| false,
+        )[0];
         assert_eq!(l.rect, Rect::new(40.0, 10.0, 500.0, 80.0));
         // The bound of "auto" is what the margins leave.
         assert_eq!(l.bound, (500.0, 460.0));
         assert!(l.known);
         // Before the tree is painted: a guess, and not known.
-        let l = layout(&[&p], (1000.0, 500.0), 0.0, |_| None)[0];
+        let l = layout(&[&p], (1000.0, 500.0), 0.0, |_| None, |_| false)[0];
         assert!(!l.known);
         assert_eq!(l.rect.h, 125.0);
         // A tree larger than the bound is cut to it.
-        let l = layout(&[&p], (1000.0, 500.0), 0.0, |_| Some((300.0, 900.0)))[0];
+        let l = layout(
+            &[&p],
+            (1000.0, 500.0),
+            0.0,
+            |_| Some((300.0, 900.0)),
+            |_| false,
+        )[0];
         assert_eq!(l.rect.h, 460.0);
     }
 
@@ -530,6 +550,7 @@ mod tests {
             (1000.0, 500.0),
             16.0,
             |_| None,
+            |_| false,
         );
         assert_eq!(l[0].rect.y, 10.0);
         assert_eq!(l[1].rect.y, 10.0 + 50.0 + 16.0);
@@ -539,12 +560,41 @@ mod tests {
         assert_eq!(l[4].rect.x, 880.0 - 116.0);
         assert_eq!(l[3].rect.y, l[4].rect.y);
         // Bottom ones stack upwards.
-        let l = layout(&[&c, &c], (1000.0, 500.0), 16.0, |_| None);
+        let l = layout(&[&c, &c], (1000.0, 500.0), 16.0, |_| None, |_| false);
         assert_eq!(l[1].rect.y, 420.0 - 66.0);
         // An auto widget not painted yet takes no room.
         let mut e = at(Anchor::TopRight);
         e.height = Size::Auto;
-        let l = layout(&[&e, &a], (1000.0, 500.0), 16.0, |_| None);
+        let l = layout(&[&e, &a], (1000.0, 500.0), 16.0, |_| None, |_| false);
+        assert_eq!(l[1].rect.y, 10.0);
+    }
+
+    #[test]
+    fn an_area_takes_no_room_where_widgets_stack() {
+        let mut area = at(Anchor::TopRight);
+        area.width = Size::Auto;
+        area.height = Size::Percent(100.0);
+        let clock = at(Anchor::TopRight);
+        let l = layout(
+            &[&area, &clock],
+            (1000.0, 500.0),
+            16.0,
+            |_| None,
+            |i| i == 0,
+        );
+        // All the margins leave, known before anything is painted.
+        assert_eq!(l[0].rect, Rect::new(40.0, 10.0, 940.0, 460.0));
+        assert!(l[0].known);
+        // The clock after it, as if it weren't there.
+        assert_eq!(l[1].rect, Rect::new(880.0, 10.0, 100.0, 50.0));
+        // Nor does an area move for a widget before it.
+        let l = layout(
+            &[&clock, &area],
+            (1000.0, 500.0),
+            16.0,
+            |_| None,
+            |i| i == 1,
+        );
         assert_eq!(l[1].rect.y, 10.0);
     }
 
@@ -553,14 +603,14 @@ mod tests {
         let mut p = at(Anchor::TopRight);
         p.margin = [300, 300, 300, 300];
         p.width = Size::Px(400);
-        let l = layout(&[&p], (500.0, 400.0), 0.0, |_| None)[0];
+        let l = layout(&[&p], (500.0, 400.0), 0.0, |_| None, |_| false)[0];
         // The margins leave nothing: it shrinks, and stays on the output.
         assert!(l.rect.w <= 1.0);
         assert!(l.rect.x >= 0.0 && l.rect.x + l.rect.w <= 500.0);
         assert!(l.rect.y >= 0.0 && l.rect.y + l.rect.h <= 400.0);
         // A stack that runs off the bottom stays on it.
         let q = at(Anchor::TopLeft);
-        let l = layout(&[&q; 12], (1000.0, 500.0), 16.0, |_| None);
+        let l = layout(&[&q; 12], (1000.0, 500.0), 16.0, |_| None, |_| false);
         assert!(l.iter().all(|l| l.rect.y + l.rect.h <= 500.0));
     }
 

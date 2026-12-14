@@ -8,6 +8,7 @@ mod dashboard;
 mod desktop;
 mod fit;
 mod ipc;
+mod items;
 mod loader;
 mod options;
 mod outputs;

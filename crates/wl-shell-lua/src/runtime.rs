@@ -506,20 +506,30 @@ impl Slot {
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Click(button) => {
-                            let outcome = state.click(&button, None);
+                            let outcome = state.click(&button, None, None);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
-                        RequestKind::DesktopClick { button, output } => {
-                            let outcome = state.click(&button, output.as_deref());
+                        RequestKind::DesktopClick {
+                            button,
+                            output,
+                            item,
+                        } => {
+                            let outcome = state.click(&button, output.as_deref(), item.as_deref());
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::DesktopVisible { on, output } => {
                             let outcome = state.visible(on, output.as_deref());
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
-                        RequestKind::DesktopInteraction { output, key, event } => {
+                        RequestKind::DesktopInteraction {
+                            output,
+                            item,
+                            key,
+                            event,
+                        } => {
                             let outcome = state.desktop_interaction(
                                 output.as_deref(),
+                                item.as_deref(),
                                 &key,
                                 event,
                                 request.activation,
@@ -527,7 +537,15 @@ impl Slot {
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Scroll { dir, output } => {
-                            let outcome = state.scroll(&dir, output.as_deref());
+                            let outcome = state.scroll(&dir, output.as_deref(), None);
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::DesktopScroll { dir, output, item } => {
+                            let outcome = state.scroll(&dir, output.as_deref(), item.as_deref());
+                            self.settle(life, shared, outcome).map(|()| Reply::Done)
+                        }
+                        RequestKind::DesktopMove { key, x, y, output } => {
+                            let outcome = state.moved(&key, x, y, &output);
                             self.settle(life, shared, outcome).map(|()| Reply::Done)
                         }
                         RequestKind::Choices { action, subject } => {
@@ -586,8 +604,14 @@ impl Slot {
                         }
                         RequestKind::Desktop(frame) => {
                             let outcome = state.desktop(&frame);
-                            self.settle(life, shared, outcome)
-                                .map(|tree| Reply::Desktop(tree.map(Arc::new)))
+                            self.settle(life, shared, outcome).map(|drawn| match drawn {
+                                crate::state::Drawn::Tree(tree) => {
+                                    Reply::Desktop(tree.map(Arc::from))
+                                }
+                                crate::state::Drawn::Items(items) => {
+                                    Reply::DesktopItems(items.into())
+                                }
+                            })
                         }
                     },
                 };
