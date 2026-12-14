@@ -47,6 +47,13 @@ impl Seen {
         std::mem::take(&mut self.hidden)
     }
 
+    /// It won't be seen until a frame callback says so (its surface is
+    /// taken off the screen): true if it was seen till now.
+    pub fn hide(&mut self) -> bool {
+        self.since = None;
+        !std::mem::replace(&mut self.hidden, true)
+    }
+
     /// The callback it waited for won't come (its surface went): it
     /// waits for none.
     pub fn forget(&mut self) {

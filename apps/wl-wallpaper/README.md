@@ -148,6 +148,7 @@ wl-wallpaper set [--output PATTERN] [--scheme dark|light] PATH|COLOR
 wl-wallpaper reset [--output PATTERN] [--scheme dark|light]
 wl-wallpaper get [--output PATTERN]
 wl-wallpaper reload
+wl-wallpaper dashboard [--output PATTERN] [toggle|on|off]
 wl-wallpaper outputs
 ```
 
@@ -160,6 +161,9 @@ wl-wallpaper outputs
 - `get` prints `<output>\t<path or #RRGGBB>` for each output that has a
   wallpaper.
 - `reload` reads the config and the overrides again.
+- `dashboard` brings the dashboard in over the windows, sends it away, or
+  (by default) toggles it: on every output, or those `--output` matches
+  (see [Dashboard](#dashboard)).
 - `outputs` lists the outputs, the `[outputs.…]` tables that match them, and
   their wallpapers in either scheme. It doesn't need the daemon.
 
@@ -230,6 +234,7 @@ format = "%H:%M"               # every other key is an option for the plugin
 | `width`   | `"auto"`      | pixels, a percent (`"30%"`) of the output, or `"auto"`: the tree's own, up to the output's |
 | `height`  | `"auto"`      | likewise                                                   |
 | `dim`     | `0`           | 0–1: darken the wallpaper behind it (lighten, where it is light), feathered |
+| `show`    | `"desktop"`   | `desktop`, `dashboard` or `both` (see [Dashboard](#dashboard)) |
 
 Plugins are looked up as in wl-dock: `<name>.lua` or `<name>/init.lua` in
 the first folder that has it of
@@ -389,6 +394,63 @@ animations = true              # false: animations stand still
 
 Without `[desktop.*]` tables, no plugin runtime runs: no threads and no
 Lua.
+
+## Dashboard
+
+As macOS's Dashboard was: the wallpaper, blurred, comes in over every
+window, and the widgets zoom in in front of it. Bind the toggle to a key
+(niri):
+
+```kdl
+binds {
+    Mod+F12 { spawn "wl-wallpaper" "dashboard"; }
+}
+```
+
+Escape, or a click beside the widgets, sends it away. Which widgets show
+on it is each placement's `show`:
+
+```toml
+[desktop.clock]
+show = "both"                  # desktop (default) | dashboard | both
+
+[desktop.agenda]
+plugin = "calendar"
+anchor = "top-left"
+show = "dashboard"             # only there
+
+[dashboard]
+layer = "overlay"              # overlay: over everything, the dock too | top: under fullscreen windows
+transition = 300               # ms to come in (and go); 0: at once
+zoom = 1.08                    # how much larger the widgets start, 0.5-2
+tint = "00000040"              # RRGGBBAA over the blurred wallpaper
+```
+
+There is a dashboard if there is a `[dashboard]` table or a widget with
+`show = "dashboard"` or `"both"`; `wl-wallpaper dashboard` says so if
+not. A widget on both is in the same place on both: while the dashboard
+is open it is on the dashboard, and back on the desktop once it has
+gone. Widgets only on the dashboard stack after the desktop's at their
+anchor, take no room on the desktop and dim nothing there, and while it
+is closed their plugins hear `on_visible(false)`.
+
+The blur is the one glass boxes are painted from (`[widgets]
+glass-blur`), so glass on the dashboard matches what is around it;
+while there is a dashboard, every output's wallpaper has it (a quarter
+of the wallpaper's size). The dashboard's surface (namespace
+`wl-wallpaper-dashboard`) is opaque; a compositor rule can make it
+translucent, e.g. niri's
+
+```kdl
+layer-rule {
+    match namespace="^wl-wallpaper-dashboard$"
+    opacity 0.9
+}
+```
+
+It takes the keyboard while it is open, and is made when it is asked
+for and dropped once it has gone, so a closed dashboard costs nothing.
+Without `alpha-modifier-v1`, it comes and goes at once.
 
 ## How it works
 

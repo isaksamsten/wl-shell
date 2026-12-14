@@ -76,8 +76,24 @@ pub enum Cmd {
     },
     /// Read the config and the overrides again
     Reload,
+    /// Bring the dashboard in over the windows (the wallpaper blurred,
+    /// with its widgets), send it away, or toggle it
+    Dashboard {
+        /// Only on the outputs this pattern (or output name) matches
+        #[arg(long, short, value_name = "PATTERN")]
+        output: Option<String>,
+        #[arg(value_enum, default_value = "toggle")]
+        action: DashAction,
+    },
     /// List connected displays, their config names, and their wallpapers
     Outputs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DashAction {
+    Toggle,
+    On,
+    Off,
 }
 
 impl Options {
@@ -140,6 +156,14 @@ pub fn request(
             output: output.clone(),
         },
         Cmd::Reload => WallpaperRequest::Reload,
+        Cmd::Dashboard { output, action } => WallpaperRequest::Dashboard {
+            output: output.clone(),
+            show: match action {
+                DashAction::Toggle => None,
+                DashAction::On => Some(true),
+                DashAction::Off => Some(false),
+            },
+        },
         Cmd::Outputs => return None,
     }))
 }
@@ -207,6 +231,21 @@ mod tests {
         );
         assert_eq!(cmd(&["get"]), Cmd::Get { output: None });
         assert_eq!(cmd(&["reload"]), Cmd::Reload);
+        assert_eq!(
+            cmd(&["dashboard"]),
+            Cmd::Dashboard {
+                output: None,
+                action: DashAction::Toggle
+            }
+        );
+        assert_eq!(
+            cmd(&["dashboard", "-o", "DP-1", "off"]),
+            Cmd::Dashboard {
+                output: Some("DP-1".into()),
+                action: DashAction::Off
+            }
+        );
+        assert!(parse(&["dashboard", "maybe"]).is_err());
         for args in [
             ["outputs", "--config", "c.toml"],
             ["--config", "c.toml", "outputs"],
@@ -270,6 +309,13 @@ mod tests {
             }))
         );
         assert_eq!(req(&["reload"]), Some(Ok(WallpaperRequest::Reload)));
+        assert_eq!(
+            req(&["dashboard", "on"]),
+            Some(Ok(WallpaperRequest::Dashboard {
+                output: None,
+                show: Some(true),
+            }))
+        );
         assert_eq!(req(&["outputs"]), None);
         assert!(
             request(&cmd(&["set", "nope"]), cwd, |_| false)

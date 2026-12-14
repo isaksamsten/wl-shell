@@ -7,8 +7,9 @@
 //! the tree's own size, up to the output's. The box is kept on the
 //! output, so a large margin shrinks the widget instead of pushing it off
 //! screen. Placements with the same anchor on one output stack away from
-//! the edge in config order, `gap` apart. Every other key of the table is
-//! an option for the plugin.
+//! the edge in config order, `gap` apart. `show` puts a widget on the
+//! desktop (the default), on the dashboard, or on both. Every other key
+//! of the table is an option for the plugin.
 
 use std::collections::HashMap;
 
@@ -84,6 +85,27 @@ impl Anchor {
             Anchor::BottomLeft | Anchor::Bottom | Anchor::BottomRight => (0.0, -1.0),
             _ => (0.0, 1.0),
         }
+    }
+}
+
+/// Where a widget shows: on the desktop, on the dashboard, or on both
+/// (it moves onto the dashboard while that is open).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Show {
+    #[default]
+    Desktop,
+    Dashboard,
+    Both,
+}
+
+impl Show {
+    pub fn on_desktop(self) -> bool {
+        self != Show::Dashboard
+    }
+
+    pub fn on_dashboard(self) -> bool {
+        self != Show::Desktop
     }
 }
 
@@ -171,6 +193,8 @@ pub struct Placement {
     pub height: Size,
     /// How much the wallpaper behind it is darkened (or lightened), 0-1.
     pub dim: f64,
+    /// On the desktop, the dashboard, or both.
+    pub show: Show,
     /// The rest: options for the plugin's `setup(opts)`.
     pub options: toml::Table,
 }
@@ -215,6 +239,7 @@ impl Placement {
             width: take(&mut t, "width")?.unwrap_or_default(),
             height: take(&mut t, "height")?.unwrap_or_default(),
             dim,
+            show: take(&mut t, "show")?.unwrap_or_default(),
             options: t,
         })
     }
@@ -405,6 +430,23 @@ mod tests {
     }
 
     #[test]
+    fn where_it_shows() {
+        assert_eq!(one("").show, Show::Desktop);
+        let p = one("show = \"dashboard\"");
+        assert_eq!(p.show, Show::Dashboard);
+        assert!(!p.show.on_desktop() && p.show.on_dashboard());
+        let p = one("show = \"both\"");
+        assert!(p.show.on_desktop() && p.show.on_dashboard());
+        // Not an option for the plugin.
+        assert!(p.options.is_empty());
+        assert!(
+            read("[desktop.w]\nshow = \"never\"")
+                .unwrap_err()
+                .contains("show")
+        );
+    }
+
+    #[test]
     fn invalid() {
         let err = |s: &str| read(s).unwrap_err();
         assert!(err("[desktop.w]\nanchor = \"middle\"").contains("anchor"));
@@ -426,6 +468,7 @@ mod tests {
             width: Size::Px(100),
             height: Size::Px(50),
             dim: 0.0,
+            show: Show::Desktop,
             options: toml::Table::new(),
         }
     }

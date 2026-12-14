@@ -18,6 +18,10 @@
 //! (`font`, `text`, `accent`, …) is in `[appearance]` too, and follows
 //! the wallpaper under each widget: `[appearance.dark]` over a dark one,
 //! `[appearance.light]` over a light one.
+//!
+//! `[dashboard]` sets up the dashboard (dashboard.rs): the layer it goes
+//! on, how long it takes to come in, how far its widgets zoom and the
+//! tint over its blurred wallpaper.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,6 +57,56 @@ pub struct Config {
     /// `[plugin.<name>]`: plugins' files and default options.
     pub plugin: BTreeMap<String, PluginConfig>,
     pub widgets: Widgets,
+    /// `[dashboard]`; also available without it if a placement shows on
+    /// it (see `Config::dashboard`).
+    pub dashboard: Option<Dashboard>,
+}
+
+/// `[dashboard]`.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Dashboard {
+    pub layer: DashLayer,
+    /// How long it takes to come in (and go), milliseconds.
+    #[serde(deserialize_with = "de::duration")]
+    pub transition: u32,
+    /// How much larger its widgets start as they come in.
+    #[serde(deserialize_with = "zoom")]
+    pub zoom: f64,
+    /// 0xRRGGBBAA over the blurred wallpaper.
+    #[serde(deserialize_with = "de::color")]
+    pub tint: u32,
+}
+
+impl Default for Dashboard {
+    fn default() -> Self {
+        Self {
+            layer: DashLayer::Overlay,
+            transition: 300,
+            zoom: 1.08,
+            tint: 0x00000040,
+        }
+    }
+}
+
+/// The layer the dashboard goes on: above everything (the dock too), or
+/// below fullscreen windows and overlays.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DashLayer {
+    #[default]
+    Overlay,
+    Top,
+}
+
+fn zoom<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    use serde::de::Error;
+    let z = f64::deserialize(d)?;
+    if (0.5..=2.0).contains(&z) {
+        Ok(z)
+    } else {
+        Err(D::Error::custom(format!("expected 0.5-2, got {z}")))
+    }
 }
 
 /// `[widgets]`.
@@ -113,6 +167,7 @@ impl Default for Config {
             desktop: Desktop::default(),
             plugin: BTreeMap::new(),
             widgets: Widgets::default(),
+            dashboard: None,
         }
     }
 }
@@ -386,6 +441,15 @@ impl Config {
     pub fn output_keys(&self, ident: &Ident) -> Option<OutputKeys> {
         self.outputs.resolve(&self.output, ident)
     }
+
+    /// The dashboard's settings, if there is a dashboard: with a
+    /// `[dashboard]` table, or a placement that shows on it.
+    pub fn dashboard(&self) -> Option<Dashboard> {
+        self.dashboard.or_else(|| {
+            (self.widgets.enabled && self.desktop.0.iter().any(|(_, p)| p.show.on_dashboard()))
+                .then(Dashboard::default)
+        })
+    }
 }
 
 impl ConfigFile for Config {
@@ -626,6 +690,51 @@ mod tests {
         assert!(err("[widgets]\nunknown = 1"));
         assert!(err("[appearance]\ntext = \"white\""));
         assert!(err("[appearance]\nfont-size = 0"));
+    }
+
+    #[test]
+    fn dashboard() {
+        // None without a table or a placement on it.
+        let c = parse("[desktop.clock]").unwrap();
+        assert_eq!(c.dashboard(), None);
+        // A placement on it brings it, with the defaults.
+        let c = parse("[desktop.clock]\nshow = \"both\"").unwrap();
+        assert_eq!(c.dashboard(), Some(Dashboard::default()));
+        let c = parse("[widgets]\nenabled = false\n[desktop.clock]\nshow = \"both\"").unwrap();
+        assert_eq!(c.dashboard(), None);
+        // A table, alone.
+        let c = parse(
+            "[dashboard]\nlayer = \"top\"\ntransition = 500\nzoom = 1.2\ntint = \"10203080\"",
+        )
+        .unwrap();
+        assert_eq!(
+            c.dashboard(),
+            Some(Dashboard {
+                layer: DashLayer::Top,
+                transition: 500,
+                zoom: 1.2,
+                tint: 0x10203080,
+            })
+        );
+        assert_eq!(
+            parse("[dashboard]").unwrap().dashboard(),
+            Some(Dashboard::default())
+        );
+        let err = |s: &str| parse(s).is_err();
+        assert!(err("[dashboard]\nlayer = \"bottom\""));
+        assert!(err("[dashboard]\nzoom = 3"));
+        assert!(err("[dashboard]\ntransition = -1"));
+        assert!(err("[dashboard]\nblur = 3"));
+    }
+
+    #[test]
+    fn readme_dashboard() {
+        let readme = include_str!("../README.md");
+        let at = readme.find("## Dashboard").unwrap();
+        let from = at + readme[at..].find("```toml\n").unwrap() + "```toml\n".len();
+        let len = readme[from..].find("```").unwrap();
+        let c = parse(&readme[from..from + len]).unwrap();
+        assert_eq!(c.dashboard(), Some(Dashboard::default()));
     }
 
     #[test]

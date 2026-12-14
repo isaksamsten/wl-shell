@@ -39,6 +39,16 @@
 //! presented, without syncing everything. Those callbacks also say
 //! whether it is seen (seen.rs): stopped for 2 s, its plugin hears
 //! `on_visible(false)`, and it ticks no more until they come again.
+//!
+//! The dashboard (dashboard.rs) is a layer surface per output above the
+//! windows, made when asked for (`wl-wallpaper dashboard`) and dropped
+//! once it has gone out. While it is there, the widgets that show on it
+//! (`show = "dashboard"` or `"both"`) are on its root instead of the
+//! wallpaper's (`Desk::parent`), presented zoomed and faded as it comes
+//! and goes; those only on it are on no surface while it is closed, and
+//! not seen. Its veil is the wallpaper's glass picture, so the wallpaper
+//! has one while there is a dashboard. Escape, or a click beside its
+//! widgets, sends it away.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -49,6 +59,7 @@ use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{RegistrationToken, channel};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::wlr_layer::{LayerSurface, LayerSurfaceConfigure};
 use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
@@ -69,7 +80,8 @@ use wl_shell_ui::tree::{TreeStyle, TreeView, next_tag};
 
 use crate::config::{self, Config};
 use crate::contrast::{self, Backdrop, Dim};
-use crate::desktop::{self, Align, Anchor, Laid};
+use crate::dashboard::{self, Dashboard, Veil};
+use crate::desktop::{self, Align, Anchor, Laid, Show};
 use crate::ipc::WallpaperRequest;
 use crate::loader::{Blur, Key, Loaded, Loader};
 use crate::pointer::{self, DeskId, Pointer};
@@ -94,6 +106,11 @@ struct Desk {
     instance: String,
     anchor: Anchor,
     dim: f64,
+    /// On the desktop, the dashboard, or both.
+    show: Show,
+    /// The root its tree is on: the wallpaper's, the dashboard's, or
+    /// none (only on the dashboard, and that is closed).
+    parent: Option<WlSurface>,
     laid: Laid,
     /// The scheme of the wallpaper under it (with hysteresis), and that
     /// wallpaper.
@@ -131,6 +148,9 @@ struct Out {
     other: Option<Wallpaper>,
     /// Before the surfaces, so their subsurfaces go first.
     desks: Vec<Desk>,
+    /// The dashboard, while it is there; before the surfaces, after the
+    /// widgets that may be on it.
+    dash: Option<Dashboard>,
     surfaces: Vec<OutputSurface>,
 }
 
@@ -416,6 +436,7 @@ impl WlWallpaper {
                         wallpaper: wallpaper.clone(),
                         other: None,
                         desks: Vec::new(),
+                        dash: None,
                         surfaces: Vec::new(),
                     });
                     self.outs.len() - 1
@@ -432,6 +453,7 @@ impl WlWallpaper {
                 |kind: Kind| kinds.contains(&kind) && !closed.contains(&(output.wl.clone(), kind));
             if !wants(Kind::Wallpaper) {
                 out.desks.clear();
+                out.dash = None;
             }
             out.surfaces.retain(|s| wants(s.kind));
             for &kind in &kinds {
@@ -451,6 +473,19 @@ impl WlWallpaper {
         }
         if std::mem::take(&mut self.reconfigure) {
             self.configure_widgets(core);
+        }
+        // The dashboards follow the config, or go with it.
+        match self.config.dashboard() {
+            Some(settings) => {
+                for d in self.outs.iter_mut().filter_map(|o| o.dash.as_mut()) {
+                    d.settle(&settings);
+                }
+            }
+            None => {
+                for i in 0..self.outs.len() {
+                    self.drop_dashboard(i);
+                }
+            }
         }
         // Before the wallpapers, whose dims are the widgets' boxes.
         self.lay_out_desks();
@@ -492,9 +527,12 @@ impl WlWallpaper {
     }
 
     /// What the widgets on output `i` ask of `surface`'s wallpaper: their
-    /// dims, and glass (its blur radius, buffer pixels).
+    /// dims, and glass (its blur radius, buffer pixels), which the
+    /// dashboard's veil is too.
     fn desks_on(&self, i: usize, surface: &OutputSurface) -> (Vec<Dim>, Option<u32>) {
-        let glass = (self.outs[i].desks.iter().any(|d| d.glass))
+        let wanted =
+            self.outs[i].desks.iter().any(|d| d.glass) || self.config.dashboard().is_some();
+        let glass = wanted
             .then(|| factor(surface))
             .flatten()
             .map(|f| ((self.config.widgets.glass_blur as f64 * f).round() as u32).max(1));
@@ -553,15 +591,15 @@ impl WlWallpaper {
         })
     }
 
-    /// The dims of the widgets on output `i`, in `surface`'s buffer
-    /// pixels: their boxes (once they are known), rounded out to
+    /// The dims of the widgets on output `i`'s desktop, in `surface`'s
+    /// buffer pixels: their boxes (once they are known), rounded out to
     /// `DIM_GRID`.
     fn dims(&self, i: usize, surface: &OutputSurface) -> Vec<Dim> {
         let Some(f) = factor(surface) else {
             return Vec::new();
         };
         (self.outs[i].desks.iter())
-            .filter(|d| d.dim > 0.0 && d.laid.known)
+            .filter(|d| d.dim > 0.0 && d.laid.known && d.show.on_desktop())
             .map(|d| {
                 let r = d.laid.rect;
                 let out = |v: f64| (v / DIM_GRID).ceil() * DIM_GRID;
@@ -999,7 +1037,9 @@ impl WlWallpaper {
 
     /// Lay the widgets out on every output (their boxes, which the dims
     /// and the contrast are of): the placements on it, with their trees'
-    /// sizes.
+    /// sizes. Those only on the dashboard stack after the desktop's at
+    /// their anchor, so the desktop's are where they would be without
+    /// them, and a widget on both is in the same place on both.
     fn lay_out_desks(&mut self) {
         let gap = self.config.widgets.gap as f64;
         let running = self.widgets.running();
@@ -1011,7 +1051,8 @@ impl WlWallpaper {
                 out.desks.clear();
                 continue;
             };
-            let placements = self.config.placements_on(&out.ident);
+            let mut placements = self.config.placements_on(&out.ident);
+            placements.sort_by_key(|(_, _, p)| !p.show.on_desktop());
             let ps: Vec<_> = placements.iter().map(|(_, _, p)| *p).collect();
             let sizes = &self.sizes;
             let key = &out.key;
@@ -1027,6 +1068,7 @@ impl WlWallpaper {
                         let mut d = old.remove(k);
                         d.anchor = p.anchor;
                         d.dim = p.dim;
+                        d.show = p.show;
                         d.laid = laid;
                         d
                     }
@@ -1035,6 +1077,8 @@ impl WlWallpaper {
                         instance: widgets::instance(name),
                         anchor: p.anchor,
                         dim: p.dim,
+                        show: p.show,
+                        parent: None,
                         laid,
                         scheme: None,
                         backdrop: None,
@@ -1058,11 +1102,14 @@ impl WlWallpaper {
                 }
             }
             // Those gone: their subsurfaces go with the next commit.
-            if old.iter().any(|d| d.view.is_some())
-                && let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper)
-            {
+            if old.iter().any(|d| d.view.is_some()) {
                 drop(old);
-                s.commit_root();
+                if let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper) {
+                    s.commit_root();
+                }
+                if let Some(d) = &mut out.dash {
+                    d.dirty = true;
+                }
             }
         }
     }
@@ -1092,11 +1139,15 @@ impl WlWallpaper {
     }
 
     /// Bring the widgets up to date: the contrast under each, what their
-    /// plugins are asked to draw, their trees on screen; and show the
-    /// wallpapers staged for them once they are drawn (or waited for
-    /// long enough).
+    /// plugins are asked to draw, their trees on screen (on the root they
+    /// show on: `route`); and show the wallpapers staged for them once
+    /// they are drawn (or waited for long enough).
     fn sync_desks(&mut self, core: &Core<Self>) {
         if !self.widgets.running() {
+            // The dashboards still come and go.
+            for i in 0..self.outs.len() {
+                self.present_out(core, i, false);
+            }
             return;
         }
         // The contrast, and the frames to draw for.
@@ -1148,6 +1199,7 @@ impl WlWallpaper {
                 continue;
             };
             let root = out.surfaces[j].surface().clone();
+            let dash_root = out.dash.as_ref().and_then(|d| d.root()).cloned();
             // The glass of the wallpaper the widgets are drawn for: the
             // staged one, else the one shown.
             let wall = &out.surfaces[j];
@@ -1157,6 +1209,7 @@ impl WlWallpaper {
             let loading = wall.pending.is_some();
             let size = wall.size.map(|(w, h)| (w as f32, h as f32));
             let mut gone = false;
+            let mut hidden = Vec::new();
             for d in &mut out.desks {
                 let theme = match d.scheme {
                     Some(Scheme::Light) => themes[1].clone(),
@@ -1186,7 +1239,6 @@ impl WlWallpaper {
                         view.set_glass(glass);
                         view.set_animations(animations);
                         view.set_tree(tree);
-                        view.attach(&root);
                     }
                     (Some(tree), None) => {
                         let style = TreeStyle {
@@ -1206,9 +1258,9 @@ impl WlWallpaper {
                                 view.set_own_frames(true);
                                 // For pictures of the desktop.
                                 view.set_keep_pixels(true);
-                                view.attach(&root);
                                 d.view = Some(view);
                                 d.view_id = next_tag();
+                                d.parent = None;
                                 d.at = None;
                             }
                             Err(e) => warn!("{}: {e}", d.instance),
@@ -1216,11 +1268,18 @@ impl WlWallpaper {
                     }
                     (None, Some(_)) => {
                         d.view = None;
+                        d.parent = None;
                         d.seen.forget();
                         gone = true;
                     }
                     (None, None) => {}
                 }
+                if route(d, &root, dash_root.as_ref()) {
+                    hidden.push((d.instance.clone(), out.key.clone()));
+                }
+            }
+            for (instance, key) in hidden.drain(..) {
+                self.widgets.set_seen(&instance, &key, false);
             }
             self.present_out(core, i, gone);
         }
@@ -1229,40 +1288,157 @@ impl WlWallpaper {
     /// Show output `i`'s widgets as painted (and `gone`: one went), in
     /// one commit of its root with where they take the pointer; with
     /// the wallpaper staged for them once they are drawn for it (until
-    /// then, they wait too). Then watch whether they are seen.
+    /// then, they wait too, but those on the dashboard). The dashboard
+    /// with its widgets, as far as it has come in, and its veil from the
+    /// wallpaper shown. Then watch whether they are seen.
     fn present_out(&mut self, core: &Core<Self>, i: usize, gone: bool) {
         let out = &mut self.outs[i];
         let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
             return;
         };
         let surface = &mut out.surfaces[j];
-        if let Some(staged) = &surface.staged {
+        let root = surface.surface().clone();
+        // The dashboard's root, how its widgets show now, and whether
+        // they all move.
+        let dash = (out.dash.as_ref()).and_then(|d| {
+            let progress = d.fade.widgets();
+            let shows = DashShows {
+                root: d.root()?.clone(),
+                alpha: progress,
+                scale: dashboard::scale(d.zoom, progress),
+                moving: d.dirty,
+            };
+            Some(shows)
+        });
+        let color = out.wallpaper.color;
+        let staged_ready = surface.staged.as_ref().map(|staged| {
             let widgets = &self.widgets;
             let key = &out.key;
-            let ready = Instant::now() >= staged.until
+            Instant::now() >= staged.until
                 || (out.desks.iter()).all(|d| {
                     !widgets.waiting(&d.instance, key) && d.view.as_ref().is_none_or(|v| v.ready())
-                });
-            if !ready {
-                return;
+                })
+        });
+        match staged_ready {
+            Some(false) => {
+                // Only the dashboard moves on meanwhile.
+                let only = dash.as_ref().map(|d| &d.root);
+                let (_, on_dash) = match only {
+                    Some(only) => present_desks(&mut out.desks, false, dash.as_ref(), Some(only)),
+                    None => (false, false),
+                };
+                if commit_dash(&mut out.dash, surface, color, on_dash, &core.qh) {
+                    flush_desks(&mut out.desks);
+                }
             }
-            present_desks(&mut out.desks, true);
-            let staged = surface.staged.take().expect("staged");
-            surface.set_input(input_rects(&out.desks, &self.widgets));
-            surface.present(staged.shown, staged.transition, &core.qh);
-            flush_desks(&mut out.desks);
-        } else {
-            let presented = present_desks(&mut out.desks, false) || gone;
-            // Where they take the pointer, with where they are.
-            let input = surface.set_input(input_rects(&out.desks, &self.widgets));
-            if presented || input {
-                surface.commit_root();
-            }
-            if presented {
+            Some(true) => {
+                present_desks(&mut out.desks, true, dash.as_ref(), None);
+                let staged = surface.staged.take().expect("staged");
+                surface.set_input(input_rects(&out.desks, &self.widgets, &root));
+                surface.present(staged.shown, staged.transition, &core.qh);
+                commit_dash(&mut out.dash, surface, color, true, &core.qh);
                 flush_desks(&mut out.desks);
+            }
+            None => {
+                let (on_wall, on_dash) = present_desks(&mut out.desks, false, dash.as_ref(), None);
+                let presented = on_wall || gone;
+                // Where they take the pointer, with where they are.
+                let input = surface.set_input(input_rects(&out.desks, &self.widgets, &root));
+                if presented || input {
+                    surface.commit_root();
+                }
+                let dashed = commit_dash(&mut out.dash, surface, color, on_dash || gone, &core.qh);
+                if presented || dashed {
+                    flush_desks(&mut out.desks);
+                }
             }
         }
         self.watch_seen(core, i);
+    }
+
+    // -- the dashboard -----------------------------------------------------
+
+    /// Bring the dashboard on output `i` in (made if there is none), or
+    /// send it away (at once if it never came: it isn't configured yet).
+    fn set_dashboard(
+        &mut self,
+        core: &Core<Self>,
+        i: usize,
+        open: bool,
+        settings: &config::Dashboard,
+    ) -> Result<(), String> {
+        let out = &mut self.outs[i];
+        match &mut out.dash {
+            Some(d) if !open && d.root().is_none() => self.drop_dashboard(i),
+            Some(d) => {
+                if d.set_open(open) {
+                    self.redraw = true;
+                }
+            }
+            None if open => {
+                // Comes in once configured.
+                let d = Dashboard::new(core.g.clone(), &out.output, settings, &core.qh)
+                    .map_err(|e| format!("dashboard on {}: {e}", out.key))?;
+                out.dash = Some(d);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Whether a dashboard is open (or coming in) on output `i`.
+    fn dashboard_open(&self, i: usize) -> bool {
+        self.outs[i].dash.as_ref().is_some_and(|d| d.fade.open())
+    }
+
+    /// Send every dashboard away.
+    fn close_dashboards(&mut self) {
+        for i in 0..self.outs.len() {
+            match &mut self.outs[i].dash {
+                Some(d) if d.root().is_none() => self.drop_dashboard(i),
+                Some(d) => {
+                    if d.set_open(false) {
+                        self.redraw = true;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Drop the dashboard on output `i` (gone out, or not wanted): its
+    /// widgets come off it first, and go back where they show with the
+    /// next sync; those only on it aren't seen anymore.
+    fn drop_dashboard(&mut self, i: usize) {
+        let out = &mut self.outs[i];
+        let Some(dash) = out.dash.take() else {
+            return;
+        };
+        let mut hidden = Vec::new();
+        for d in &mut out.desks {
+            if d.parent.as_ref() != Some(dash.surface()) {
+                continue;
+            }
+            if let Some(view) = &mut d.view {
+                view.detach();
+            }
+            d.parent = None;
+            d.at = None;
+            d.seen.forget();
+            if !d.show.on_desktop() && d.seen.hide() {
+                hidden.push(d.instance.clone());
+            }
+        }
+        let key = out.key.clone();
+        drop(dash);
+        for instance in hidden {
+            self.widgets.set_seen(&instance, &key, false);
+        }
+        // It had the pointer, if anything did: no Leave comes now.
+        if let Some((desk, grabbed)) = self.pointer.left() {
+            self.leave_desk(&desk, grabbed);
+        }
+        self.dirty = true;
     }
 
     /// The widgets on output `i` that wait for a frame callback: check
@@ -1340,14 +1516,18 @@ impl WlWallpaper {
 
     // -- the pointer -------------------------------------------------------
 
-    /// A pointer event on a wallpaper's root: to the widget it is for
-    /// (see `pointer.rs`), in its tree's coordinates.
+    /// A pointer event on a wallpaper's root or a dashboard's: to the
+    /// widget it is for (see `pointer.rs`), in its tree's coordinates. A
+    /// press on a dashboard beside its widgets sends the dashboards away.
     fn pointer_event(&mut self, core: &Core<Self>, event: &PointerEvent) {
-        let Some(i) = (self.outs.iter()).position(|o| {
+        let on = |o: &Out| {
             (o.surfaces.iter()).any(|s| s.kind == Kind::Wallpaper && *s.surface() == event.surface)
-        }) else {
+                || (o.dash.as_ref()).is_some_and(|d| *d.surface() == event.surface)
+        };
+        let Some(i) = self.outs.iter().position(on) else {
             return;
         };
+        let on_dash = (self.outs[i].dash.as_ref()).is_some_and(|d| *d.surface() == event.surface);
         if let PointerEventKind::Leave { .. } = event.kind {
             if let Some((desk, grabbed)) = self.pointer.left() {
                 self.leave_desk(&desk, grabbed);
@@ -1356,11 +1536,15 @@ impl WlWallpaper {
         }
         let (x, y) = event.position;
         let out = &self.outs[i];
-        let under: Option<DeskId> = (desk_at(&out.desks, &self.widgets, x, y))
+        let under: Option<DeskId> = (desk_at(&out.desks, &self.widgets, &event.surface, x, y))
             .map(|k| (out.key.clone(), out.desks[k].name.clone()));
         let (target, left) = self.pointer.moved(under.clone());
         if let Some(desk) = left {
             self.leave_desk(&desk, false);
+        }
+        if on_dash && target.is_none() && matches!(event.kind, PointerEventKind::Press { .. }) {
+            self.close_dashboards();
+            return;
         }
         let released = match event.kind {
             PointerEventKind::Release { button, .. } => Some(button),
@@ -1516,7 +1700,9 @@ impl WlWallpaper {
         let (bw, bh) = shown.made_for;
         // Buffer pixels per logical pixel.
         let f = bw as f64 / lw.max(1) as f64;
+        // Those on the desktop, also while they are on the dashboard.
         let shots: Vec<_> = (out.desks.iter())
+            .filter(|d| d.show.on_desktop())
             .filter_map(|d| Some((d.view.as_ref()?, d.at?)))
             .flat_map(|(view, (x, y))| {
                 view.shots().into_iter().map(move |s| {
@@ -1658,6 +1844,33 @@ impl WlWallpaper {
                 self.dirty = true;
                 Ok(Reply::Done)
             }
+            WallpaperRequest::Dashboard { output, show } => {
+                let settings = self.config.dashboard().ok_or(
+                    "no dashboard: add [dashboard] to the config, or `show = \"dashboard\"` \
+                     (or \"both\") to a [desktop.*] widget",
+                )?;
+                let pattern = pattern(output.as_ref())?;
+                let matched: Vec<usize> = (0..self.outs.len())
+                    .filter(|&i| {
+                        let out = &self.outs[i];
+                        pattern
+                            .as_ref()
+                            .is_none_or(|p| p.matches(&out.ident) || p.as_str() == out.key)
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    return Err(match &pattern {
+                        Some(p) => format!("no output with a wallpaper matches {:?}", p.as_str()),
+                        None => "no output has a wallpaper".into(),
+                    });
+                }
+                // Toggled: away if it is open on any of them.
+                let open = show.unwrap_or_else(|| !matched.iter().any(|&i| self.dashboard_open(i)));
+                for i in matched {
+                    self.set_dashboard(core, i, open, &settings)?;
+                }
+                Ok(Reply::Done)
+            }
         }
     }
 }
@@ -1679,6 +1892,12 @@ impl Program for WlWallpaper {
     }
 
     fn layer_closed(&mut self, _: &mut Core<Self>, layer: &LayerSurface) {
+        if let Some(i) =
+            (self.outs.iter()).position(|o| o.dash.as_ref().is_some_and(|d| d.is(layer)))
+        {
+            self.drop_dashboard(i);
+            return;
+        }
         for out in &mut self.outs {
             if let Some(j) = out.surfaces.iter().position(|s| s.is(layer)) {
                 // The widgets' subsurfaces go before their parent.
@@ -1697,6 +1916,23 @@ impl Program for WlWallpaper {
         layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
     ) {
+        if let Some(i) =
+            (self.outs.iter()).position(|o| o.dash.as_ref().is_some_and(|d| d.is(layer)))
+        {
+            let size = match configure.new_size {
+                (0, _) | (_, 0) => core
+                    .output(&self.outs[i].output)
+                    .and_then(|o| o.logical_size)
+                    .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32))
+                    .unwrap_or((1, 1)),
+                size => size,
+            };
+            if let Some(d) = &mut self.outs[i].dash {
+                d.configure(size, &core.qh);
+            }
+            self.dirty = true;
+            return;
+        }
         let Some(surface) = self.find(|s| s.is(layer)) else {
             return;
         };
@@ -1712,10 +1948,22 @@ impl Program for WlWallpaper {
         self.dirty = true;
     }
 
-    /// A root's frame callback moves its crossfade on; a widget's says
-    /// its last frame is on screen, and that it is seen.
+    /// A root's frame callback moves its crossfade on, a dashboard's its
+    /// fade (dropped once gone); a widget's says its last frame is on
+    /// screen, and that it is seen.
     fn frame(&mut self, core: &mut Core<Self>, wl: &WlSurface, time: u32) {
         let qh = core.qh.clone();
+        if let Some(i) =
+            (self.outs.iter()).position(|o| o.dash.as_ref().is_some_and(|d| d.surface() == wl))
+        {
+            let d = self.outs[i].dash.as_mut().expect("dashboard");
+            d.frame(time);
+            match d.fade.gone() {
+                true => self.drop_dashboard(i),
+                false => self.redraw = true,
+            }
+            return;
+        }
         for out in &mut self.outs {
             if let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) {
                 surface.frame(time, &qh);
@@ -1736,6 +1984,14 @@ impl Program for WlWallpaper {
 
     fn pointer(&mut self, core: &mut Core<Self>, event: &PointerEvent) {
         self.pointer_event(core, event);
+    }
+
+    /// Escape sends the dashboards away (they have the keyboard while
+    /// they are open).
+    fn key(&mut self, _: &mut Core<Self>, event: &KeyEvent, _repeat: bool) {
+        if event.keysym == Keysym::Escape {
+            self.close_dashboards();
+        }
     }
 }
 
@@ -1761,11 +2017,11 @@ impl Desk {
     }
 }
 
-/// The rects where the widgets shown take the pointer: the root's input
-/// region.
-fn input_rects(desks: &[Desk], widgets: &Widgets) -> Vec<IRect> {
+/// The rects where the widgets shown on `root` take the pointer: its
+/// input region.
+fn input_rects(desks: &[Desk], widgets: &Widgets, root: &WlSurface) -> Vec<IRect> {
     (desks.iter())
-        .filter(|d| d.takes_pointer(widgets))
+        .filter(|d| d.parent.as_ref() == Some(root) && d.takes_pointer(widgets))
         .filter_map(Desk::shown)
         .map(|r| {
             let (x, y) = (r.x.floor() as i32, r.y.floor() as i32);
@@ -1779,40 +2035,135 @@ fn input_rects(desks: &[Desk], widgets: &Widgets) -> Vec<IRect> {
         .collect()
 }
 
-/// The widget at (`x`, `y`) that takes the pointer: the one on top
-/// (the last), if they overlap.
-fn desk_at(desks: &[Desk], widgets: &Widgets, x: f64, y: f64) -> Option<usize> {
+/// The widget on `root` at (`x`, `y`) that takes the pointer: the one on
+/// top (the last), if they overlap.
+fn desk_at(desks: &[Desk], widgets: &Widgets, root: &WlSurface, x: f64, y: f64) -> Option<usize> {
     (0..desks.len()).rev().find(|&k| {
         let d = &desks[k];
-        d.takes_pointer(widgets)
+        d.parent.as_ref() == Some(root)
+            && d.takes_pointer(widgets)
             && d.shown()
                 .is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
     })
 }
 
+/// How the dashboard's widgets show now: on its `root`, at `alpha`,
+/// zoomed by `scale`; all presented while it is `moving`.
+struct DashShows {
+    root: WlSurface,
+    alpha: f64,
+    scale: f64,
+    moving: bool,
+}
+
 /// Put the widgets' trees where they go on their root (all of them with
-/// `all`, else those painted anew or moved); whether any was. Each asks
-/// for a frame callback, moving or not, to learn whether it is seen. The
-/// owner commits the root, then flushes. A tree with glass isn't put
-/// anywhere before it is painted for it.
-fn present_desks(desks: &mut [Desk], all: bool) -> bool {
-    let mut any = false;
+/// `all`, else those painted anew or moved, and those on the dashboard
+/// while it moves; only those on `only`, if given); whether any was, on
+/// the wallpaper's root and on the dashboard's. Each asks for a frame
+/// callback, moving or not, to learn whether it is seen. The owner
+/// commits the roots, then flushes. A tree with glass isn't put anywhere
+/// before it is painted for it.
+fn present_desks(
+    desks: &mut [Desk],
+    all: bool,
+    dash: Option<&DashShows>,
+    only: Option<&WlSurface>,
+) -> (bool, bool) {
+    let (mut on_wall, mut on_dash) = (false, false);
     for d in desks {
+        let Some(parent) = &d.parent else { continue };
+        if only.is_some_and(|o| o != parent) {
+            continue;
+        }
         let Some(view) = &mut d.view else { continue };
         let Some(size) = view.size() else { continue };
         if d.glass && (d.glass_wait || !view.ready()) {
             continue;
         }
+        let dashed = dash.filter(|s| s.root == *parent);
         let at = desktop::tree_origin(d.laid.rect, d.anchor, size);
-        if all || d.dirty || d.at != Some(at) {
+        let moving = dashed.is_some_and(|s| s.moving);
+        if all || moving || d.dirty || d.at != Some(at) {
             view.want_frame();
-            view.present(at, &|r| r, 1.0);
+            match dashed {
+                Some(s) => {
+                    let center = (at.0 + size.0 / 2.0, at.1 + size.1 / 2.0);
+                    let scale = s.scale;
+                    view.present(at, &|r| dashboard::zoom(r, center, scale), s.alpha);
+                    on_dash = true;
+                }
+                None => {
+                    view.present(at, &|r| r, 1.0);
+                    on_wall = true;
+                }
+            }
             d.at = Some(at);
             d.dirty = false;
-            any = true;
         }
     }
-    any
+    (on_wall, on_dash)
+}
+
+/// Put `d`'s tree on the root it shows on: the dashboard's while there is
+/// one (`dash`, once configured) if it shows there, else the wallpaper's
+/// (`wall`) if it shows on the desktop, else none. True if it is off the
+/// screen now (or was never on it), and wasn't till now: it isn't seen.
+fn route(d: &mut Desk, wall: &WlSurface, dash: Option<&WlSurface>) -> bool {
+    let Some(view) = &mut d.view else {
+        d.parent = None;
+        return false;
+    };
+    let want = match dash {
+        Some(dash) if d.show.on_dashboard() => Some(dash),
+        _ if d.show.on_desktop() => Some(wall),
+        _ => None,
+    };
+    if d.parent.as_ref() == want {
+        return want.is_none() && d.seen.hide();
+    }
+    d.parent = want.cloned();
+    d.at = None;
+    d.dirty = true;
+    match want {
+        Some(parent) => {
+            view.attach(parent);
+            false
+        }
+        None => {
+            view.detach();
+            d.seen.hide()
+        }
+    }
+}
+
+/// Bring the dashboard (if there is one, configured) up to date after
+/// the wallpaper's `surface` changed: its veil, the glass picture of the
+/// wallpaper shown (or `color`), and a commit if anything changed or its
+/// widgets were presented (`presented`). Whether it was committed.
+fn commit_dash(
+    dash: &mut Option<Dashboard>,
+    surface: &OutputSurface,
+    color: u32,
+    presented: bool,
+    qh: &wayland_client::QueueHandle<Shell<WlWallpaper>>,
+) -> bool {
+    let Some(d) = dash.as_mut().filter(|d| d.root().is_some()) else {
+        return false;
+    };
+    let veil = match surface.shown() {
+        Some(s) => match (&s.buffer.glass, &s.content) {
+            (Some(picture), _) => Veil::Picture(picture.clone()),
+            (None, Content::Color(c)) => Veil::Color(*c),
+            (None, Content::Image(key)) => Veil::Color(key.color),
+        },
+        None => Veil::Color(color),
+    };
+    d.set_veil(veil, qh);
+    if !presented && !d.dirty {
+        return false;
+    }
+    d.render(qh);
+    true
 }
 
 /// The root was committed: the widgets' replaced buffers go.

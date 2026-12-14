@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod contrast;
+mod dashboard;
 mod desktop;
 mod fit;
 mod ipc;

@@ -7,7 +7,9 @@
 //! `snapshot` (with `output <key>`, and `have <token>` for the picture the
 //! client has) is answered `shared <token> <width> <height>` with the
 //! picture's memfd (see `wl_shell_daemon::shared` and snapshot.rs), or
-//! `done` if the client's is still good.
+//! `done` if the client's is still good. `dashboard` (with `output
+//! <pattern>`, and `show on|off`; without it, it toggles) is answered
+//! `done`.
 
 use wl_shell_config::Scheme;
 use wl_shell_daemon::ipc::{Request, line, payload};
@@ -40,6 +42,13 @@ pub enum WallpaperRequest {
     Snapshot {
         output: Option<String>,
         have: Option<String>,
+    },
+    /// Bring the dashboard in (`Some(true)`), send it away
+    /// (`Some(false)`) or toggle it (None), on the outputs `output`
+    /// matches (None: all).
+    Dashboard {
+        output: Option<String>,
+        show: Option<bool>,
     },
 }
 
@@ -88,6 +97,12 @@ impl Request for WallpaperRequest {
                     .map_or(String::new(), |t| line("have", Some(t)));
                 line("snapshot", None) + &output(o) + &have
             }
+            WallpaperRequest::Dashboard { output: o, show } => {
+                let show = show.map_or(String::new(), |s| {
+                    line("show", Some(if s { "on" } else { "off" }))
+                });
+                line("dashboard", None) + &output(o) + &show
+            }
         }
     }
 
@@ -116,13 +131,27 @@ impl Request for WallpaperRequest {
                     have: None,
                 }
             }
+            ("dashboard", None, Nothing) => {
+                *self = Dashboard {
+                    output: None,
+                    show: None,
+                }
+            }
+            ("show", p, Dashboard { show, .. }) => {
+                *show = Some(match payload(p, text)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    s => return Err(format!("show: expected on or off, got '{s}'")),
+                });
+            }
             (
                 "output",
                 p,
                 Set { output, .. }
                 | Reset { output, .. }
                 | Get { output }
-                | Snapshot { output, .. },
+                | Snapshot { output, .. }
+                | Dashboard { output, .. },
             ) => {
                 *output = Some(payload(p, text)?);
             }
@@ -186,6 +215,18 @@ mod tests {
                 output: None,
                 have: None,
             },
+            Dashboard {
+                output: None,
+                show: None,
+            },
+            Dashboard {
+                output: Some("DP-*".into()),
+                show: Some(false),
+            },
+            Dashboard {
+                output: None,
+                show: Some(true),
+            },
         ] {
             assert_eq!(
                 WallpaperRequest::decode(req.encode().as_bytes()),
@@ -211,5 +252,7 @@ mod tests {
         assert!(bad("bogus\nend\n"));
         assert!(bad("get\nhave x\nend\n"));
         assert!(bad("snapshot\nscheme dark\nend\n"));
+        assert!(bad("dashboard\nshow maybe\nend\n"));
+        assert!(bad("get\nshow on\nend\n"));
     }
 }
