@@ -4,7 +4,10 @@
 //!   and icons by name (menu rows). A widget's tiles are icons too: a new
 //!   tile replaces the app's older ones of its size, and until it is
 //!   there, the older one (or the app's icon) stands in. They are rendered by the worker; the
-//!   program turns the results into buffers as they arrive.
+//!   program turns the results into buffers as they arrive. A tile whose
+//!   animated canvases play apart also keeps what it left out
+//!   (`PaintedTile`), so every view showing it can play them, not only
+//!   those that saw it painted.
 //! - Shapes (shapes.rs), rendered here on first use for a size, color and
 //!   scale. The most recently used few dozen are kept.
 //!
@@ -25,7 +28,7 @@ use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::{Program, Shell};
 use wl_shell_log::warn;
 use wl_shell_render::worker::LabelKey;
-use wl_shell_render::{Image, icons, shadow, text};
+use wl_shell_render::{Image, icons, shadow, text, ui};
 
 use crate::shapes::{Shape, ShapeKey, strip_image};
 
@@ -42,9 +45,19 @@ pub struct Sized {
     pub height: i32,
 }
 
+/// What a widget's tile left out when it was painted (`Done::Tile`):
+/// its animated canvases, and the request that painted it.
+#[derive(Clone, Debug)]
+pub struct PaintedTile {
+    pub request: ui::Request,
+    pub live: Vec<ui::LivePart>,
+}
+
 #[derive(Default)]
 pub struct Cache {
     icons: HashMap<icons::Key, WlBuffer>,
+    /// Tiles' left-out parts, by the key of their icon.
+    tiles: HashMap<icons::Key, PaintedTile>,
     /// None: there is no such icon.
     named: HashMap<icons::NamedIcon, Option<WlBuffer>>,
     labels: Vec<(LabelKey, Sized)>,
@@ -105,6 +118,7 @@ impl Cache {
                         .collect();
                     for k in older {
                         self.stale.extend(self.icons.remove(&k));
+                        self.tiles.remove(&k);
                     }
                 }
                 if let Some(old) = self.icons.insert(key, buffer) {
@@ -112,6 +126,19 @@ impl Cache {
                 }
             }
             Err(e) => warn!("icon buffer: {e}"),
+        }
+    }
+
+    /// What tile `key` left out when it was painted, if it was.
+    pub fn tile(&self, key: &icons::Key) -> Option<&PaintedTile> {
+        self.tiles.get(key)
+    }
+
+    /// Keep what tile `key` left out (it arrives after its icon; without
+    /// the icon there is nothing to play it over).
+    pub fn insert_tile(&mut self, key: icons::Key, request: ui::Request, live: Vec<ui::LivePart>) {
+        if self.icons.contains_key(&key) {
+            self.tiles.insert(key, PaintedTile { request, live });
         }
     }
 
@@ -256,6 +283,7 @@ impl Cache {
     /// entries changed.
     pub fn clear_icons(&mut self) {
         self.stale.extend(self.icons.drain().map(|(_, b)| b));
+        self.tiles.clear();
         self.stale.extend(self.named.drain().filter_map(|(_, b)| b));
         self.stale
             .extend(self.labels.drain(..).map(|(_, s)| s.buffer));

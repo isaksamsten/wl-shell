@@ -5788,7 +5788,7 @@ impl WlDock {
             Done::IconsReloaded => {
                 self.entries.clear();
                 self.prefetch_entries();
-                for dock in &self.docks {
+                for dock in &mut self.docks {
                     dock.request_assets(true);
                 }
                 assets.apps();
@@ -5882,8 +5882,11 @@ impl WlDock {
                 }
                 self.schedule_ticks(core);
             }
-            // What a widget's tile left out, to play over it.
+            // What a widget's tile left out, to play over it: kept with
+            // the icon, for docks that show the tile later (another
+            // output's, at the same size) and take it from the cache.
             Done::Tile { key, request, live } => {
+                (self.cache.borrow_mut()).insert_tile(key.clone(), request.clone(), live.clone());
                 for d in &mut self.docks {
                     d.tile_painted(&key, &request, &live);
                 }

@@ -565,6 +565,8 @@ fn light_spans<'a>(at: &LightAt, lit: &'a [Lit], half: f64) -> Vec<LightSpan<'a>
 
 /// A widget tile's animated canvases, played over its icon (anim.rs).
 struct TileAnim {
+    /// The tile's icon it plays over.
+    key: icons::Key,
     /// The tile's logical size, which the parts' rects are in.
     size: (f32, f32),
     sheets: Sheets<WlBuffer>,
@@ -1485,11 +1487,13 @@ impl DockView {
             // Under the pointer already.
             player.set_hover(None, hovered, anim::now());
             TileAnim {
+                key: key.clone(),
                 size,
                 sheets: Sheets::default(),
                 player,
             }
         });
+        a.key = key.clone();
         a.size = size;
         let parts: Vec<ui::LivePart> = live.iter().take(anim::MAX_PER_TILE).cloned().collect();
         let now = anim::now();
@@ -1695,20 +1699,36 @@ impl DockView {
     }
 
     /// Ask the worker for the icons and labels not in the cache, or all of
-    /// them if `all` (they may have changed).
-    pub fn request_assets(&self, all: bool) {
+    /// them if `all` (they may have changed); and play the animated
+    /// canvases of tiles found there.
+    pub fn request_assets(&mut self, all: bool) {
         let cache = self.cache.borrow();
+        // Tiles this dock didn't see painted (another dock asked for
+        // them first): what they left out, to play over them.
+        let mut adopt = Vec::new();
         for slot in self.slots.iter().filter(|s| !s.leaving) {
-            if let Some(key) = self.icon_key(&slot.item)
-                && (all || cache.icon(&key).is_none())
-            {
-                self.request_icon(&key);
+            if let Some(key) = self.icon_key(&slot.item) {
+                if all || cache.icon(&key).is_none() {
+                    self.request_icon(&key);
+                } else if let Some(painted) = cache.tile(&key)
+                    && (self.tile_anims.get(&key.app_id)).is_none_or(|a| a.key != key)
+                {
+                    adopt.push((key, painted.clone()));
+                }
             }
             if let Some(key) = self.label_key(&slot.item.app_id)
                 && (all || cache.label(&key).is_none())
             {
                 self.assets.label(&key);
             }
+        }
+        drop(cache);
+        for (key, painted) in adopt {
+            // Nothing to play, and nothing playing: no need to kick.
+            if painted.live.is_empty() && !self.tile_anims.contains_key(&key.app_id) {
+                continue;
+            }
+            self.tile_painted(&key, &painted.request, &painted.live);
         }
     }
 
