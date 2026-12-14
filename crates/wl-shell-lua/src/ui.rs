@@ -118,12 +118,14 @@ pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
             return setmetatable(t, mt)
           end
         end
-        -- A desktop widget's items: a marked list.
+        -- A desktop widget's items: a marked list, with its options.
         local items = { __ui_items = true }
-        ui.items = function(t)
+        ui.items = function(t, opts)
           if t == nil then t = {}
           elseif type(t) ~= 'table' then error('ui.items: expected a list of items', 2) end
-          return setmetatable(t, items)
+          if opts == nil then return setmetatable(t, items) end
+          if type(opts) ~= 'table' then error('ui.items: expected a table of options', 2) end
+          return setmetatable(t, { __ui_items = true, __ui_opts = opts })
         end
         "#,
     )

@@ -10,6 +10,7 @@ mod fit;
 mod ipc;
 mod items;
 mod loader;
+mod motion;
 mod options;
 mod outputs;
 mod pointer;

@@ -66,6 +66,24 @@
 //! its plugin hears `on_move`. The pointer leaving without a release,
 //! the plugin reloading, or the item going from the list end the move
 //! where it is, without `on_move`.
+//!
+//! Motion: from one list to the next, items move on springs
+//! (motion.rs), never asking the plugin or painting: each step only
+//! places, scales (a viewport per subsurface) and fades (an alpha per
+//! subsurface) the buffers each item has for where it ends, and commits
+//! the root, paced by the root's frame callbacks (and the dashboard's)
+//! and moved on by the time since the last step (`fly`). An item that
+//! `animate`s springs to a new place or size; one shown the first time
+//! comes in from its `from` (another item's rect, or an offset); one on
+//! a `parent` is placed `at` from its corner and rides along wherever
+//! that shows (its motion is in its parent's space); one that went from
+//! the list leaves as the list's `leaving` says (back to its `from` by
+//! default), fading, and goes once it is out. Each waits its `delay`
+//! first. Items in flight take no pointer, and the input region is set
+//! again once all are at rest. `[widgets] animations = false` makes
+//! every change a jump. The frame tells the plugin where its items rest
+//! (`frame.items[key].rect`, `area`) and where the anchored widgets are
+//! (`frame.widgets`), from the area's corner.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -92,6 +110,7 @@ use wl_shell_render::Image;
 use wl_shell_render::ui::{self, BoxVariant, Kind as NodeKind};
 use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::IRect;
+use wl_shell_ui::Rect as UiRect;
 use wl_shell_ui::cache::{color_buffer, shm_buffer_kept};
 use wl_shell_ui::tree::{TreeStyle, TreeView, next_tag};
 
@@ -102,6 +121,7 @@ use crate::desktop::{self, Align, Anchor, Laid, Show};
 use crate::ipc::WallpaperRequest;
 use crate::items;
 use crate::loader::{Blur, Key, Loaded, Loader};
+use crate::motion::{self, Motion};
 use crate::pointer::{self, DeskId, Pointer};
 use crate::resolve::{Source, Wallpaper, resolve};
 use crate::seen::Seen;
@@ -150,6 +170,12 @@ struct Desk {
     dirty: bool,
     /// Where its tree was last presented.
     at: Option<(f64, f64)>,
+    /// An item: where it shows now (on its output, with its opacity),
+    /// as its motion has it; and whether that isn't where it rests
+    /// (`flight`), and wasn't when it was last presented.
+    drawn: Option<(desktop::Rect, f64)>,
+    flight: Option<(desktop::Rect, f64)>,
+    was_flying: bool,
     /// Whether it is seen, from its frame callbacks; kept from one view
     /// to the next, as its plugin was told.
     seen: Seen,
@@ -164,7 +190,8 @@ struct Item {
     movable: bool,
     /// The area it is in (logical pixels on its output).
     area: desktop::Rect,
-    /// Its place in the list (fractions); None: the host's.
+    /// Its place in the list (fractions); None: the host's, or on its
+    /// parent.
     at: Option<(f64, f64)>,
     /// The generation of the list it is from.
     generation: u64,
@@ -176,6 +203,19 @@ struct Item {
     /// Raised over its placement's other items by a move (the later the
     /// higher), until a newer list.
     lift: u64,
+    /// How it moves (motion.rs): it springs to new places, where it comes
+    /// in from, how long it waits (seconds), the item it is on (and
+    /// where).
+    animate: bool,
+    from: Option<wl_shell_lua::Toward>,
+    delay: f64,
+    parent: Option<(String, (f64, f64))>,
+    /// Its motion, once it was shown: in its parent's space (from the
+    /// parent's top left corner) if it has one, else on the output.
+    motion: Option<Motion>,
+    /// It went from its list and is on its way out: no input, not in
+    /// `frame.items`, gone once its motion ends.
+    leaving: bool,
 }
 
 /// An output with a wallpaper: its surface, and its backdrop's.
@@ -196,9 +236,12 @@ struct Out {
     /// widgets that may be on it.
     dash: Option<Dashboard>,
     surfaces: Vec<OutputSurface>,
-    /// A view went on a root, or an item was raised: its subsurfaces
-    /// are to be stacked again (`restack`).
+    /// A view went on a root, or items were raised or reordered: its
+    /// subsurfaces are to be stacked again (`restack`).
     restack: bool,
+    /// Items move (`fly`): when they were last stepped. Each step comes
+    /// with a frame callback of the root.
+    last_step: Option<Instant>,
 }
 
 pub struct WlWallpaper {
@@ -489,6 +532,7 @@ impl WlWallpaper {
                         dash: None,
                         surfaces: Vec::new(),
                         restack: false,
+                        last_step: None,
                     });
                     self.outs.len() - 1
                 }
@@ -1110,6 +1154,7 @@ impl WlWallpaper {
     fn lay_out_desks(&mut self) {
         let gap = self.config.widgets.gap as f64;
         let running = self.widgets.running();
+        let animations = self.config.widgets.animations;
         for out in &mut self.outs {
             let size = (out.surfaces.iter())
                 .find(|s| s.kind == Kind::Wallpaper)
@@ -1137,6 +1182,7 @@ impl WlWallpaper {
                 |k| areas[k],
             );
             let mut old = std::mem::take(&mut out.desks);
+            let order_before: Vec<DeskId> = old.iter().map(|d| desk_id(&out.key, d)).collect();
             let (mut on_top, mut below) = (Vec::new(), Vec::new());
             for (((_, name, p), laid), &area) in placements.iter().zip(laid).zip(&areas) {
                 if area && p.dim > 0.0 && self.dim_warned.insert(name.to_string()) {
@@ -1164,12 +1210,25 @@ impl WlWallpaper {
                 .collect();
             let mut placed_items = Vec::new();
             for a in &below {
-                let Some((generation, list)) = self.widgets.items(&a.instance, &out.key) else {
+                let Some(listed) = self.widgets.items(&a.instance, &out.key) else {
                     continue;
                 };
+                let generation = listed.generation;
                 let area = a.laid.rect;
+                // Where its items show now, for those that come from or
+                // leave to one, and those put on another parent.
+                let drawn: HashMap<String, desktop::Rect> = (old.iter())
+                    .filter(|d| d.name == a.name)
+                    .filter_map(|d| Some((d.item.as_ref()?.key.clone(), d.drawn?.0)))
+                    .collect();
+                let origin = |parent: Option<&String>| -> Option<(f64, f64)> {
+                    match parent {
+                        None => Some((0.0, 0.0)),
+                        Some(p) => drawn.get(p).map(|r| (r.x, r.y)),
+                    }
+                };
                 let mut mine = Vec::new();
-                for placed in list {
+                for placed in listed.items {
                     let same = |d: &Desk| {
                         d.name == a.name && d.item.as_ref().is_some_and(|i| i.key == placed.key)
                     };
@@ -1189,6 +1248,12 @@ impl WlWallpaper {
                         dropped: None,
                         moving: None,
                         lift: 0,
+                        animate: placed.animate,
+                        from: placed.from.clone(),
+                        delay: placed.delay,
+                        parent: placed.parent.clone(),
+                        motion: None,
+                        leaving: false,
                     });
                     // A newer list says where it is now.
                     if item.generation != generation {
@@ -1196,19 +1261,55 @@ impl WlWallpaper {
                         item.dropped = None;
                         item.lift = 0;
                     }
+                    // On another parent (or none): the same motion, in
+                    // that one's space; from where it comes in again if
+                    // that parent isn't shown yet.
+                    let (was, now) = (
+                        item.parent.as_ref().map(|p| &p.0),
+                        placed.parent.as_ref().map(|p| &p.0),
+                    );
+                    if was != now {
+                        match (origin(was), origin(now), &mut item.motion) {
+                            (Some(o), Some(n), Some(m)) => m.shift(o.0 - n.0, o.1 - n.1),
+                            (_, _, m) => *m = None,
+                        }
+                    }
                     item.tree = placed.tree;
                     item.movable = placed.movable;
                     item.area = area;
                     item.at = placed.at;
+                    item.animate = placed.animate;
+                    item.from = placed.from;
+                    item.delay = placed.delay;
+                    item.parent = placed.parent;
+                    item.leaving = false;
                     mine.push(d);
                 }
                 // Raised by a move: over the others, the latest on top.
                 mine.sort_by_key(|d| d.item.as_ref().map_or(0, |i| i.lift));
-                let wants: Vec<items::Want> = (mine.iter())
+                fn item(d: &Desk) -> &Item {
+                    d.item.as_ref().expect("an item")
+                }
+                let sizes: Vec<Option<(f64, f64)>> = (mine.iter())
                     .map(|d| {
-                        let i = d.item.as_ref().expect("an item");
-                        let id = (out.key.clone(), d.name.clone(), Some(i.key.clone()));
-                        let size = self.sizes.get(&id).copied();
+                        let id = (out.key.clone(), d.name.clone(), Some(item(d).key.clone()));
+                        self.sizes.get(&id).copied()
+                    })
+                    .collect();
+                // Those on a parent (unless the user moves them) are put
+                // there after the others are placed, and aren't in their
+                // way.
+                let parents: Vec<Option<(usize, (f64, f64))>> = (mine.iter())
+                    .map(|d| {
+                        let i = item(d);
+                        let (key, at) = i.parent.as_ref().filter(|_| i.moving.is_none())?;
+                        let k = mine.iter().position(|o| item(o).key == *key)?;
+                        Some((k, *at))
+                    })
+                    .collect();
+                let wants: Vec<items::Want> = (mine.iter().zip(&sizes).zip(&parents))
+                    .map(|((d, &size), parent)| {
+                        let i = item(d);
                         let at = match (i.moving, size) {
                             (Some((_, now)), Some((w, h))) => Some(items::fractions(
                                 area,
@@ -1216,7 +1317,13 @@ impl WlWallpaper {
                             )),
                             _ => i.dropped.or(i.at),
                         };
-                        items::Want { size, at }
+                        match parent {
+                            Some(_) => items::Want {
+                                size: None,
+                                at: None,
+                            },
+                            None => items::Want { size, at },
+                        }
                     })
                     .collect();
                 let around: Vec<desktop::Rect> = (widgets.iter())
@@ -1226,7 +1333,13 @@ impl WlWallpaper {
                     })
                     .map(|(_, r)| *r)
                     .collect();
-                let rects = items::place(area, a.anchor, gap, &wants, &around);
+                let mut rects = items::place(area, a.anchor, gap, &wants, &around);
+                items::place_children(area, &mut rects, &parents, &sizes);
+                // Where those in this list rest, for those that leave to
+                // one.
+                let rests: HashMap<String, desktop::Rect> = (mine.iter().zip(&rects))
+                    .filter_map(|(d, r)| Some((item(d).key.clone(), (*r)?)))
+                    .collect();
                 for (mut d, rect) in mine.into_iter().zip(rects) {
                     // While it moves, exactly where the pointer has it.
                     let moving = d.item.as_ref().and_then(|i| i.moving);
@@ -1241,12 +1354,42 @@ impl WlWallpaper {
                     };
                     placed_items.push(d);
                 }
+                // Those of the last list that aren't in this one leave
+                // (over the others), or go at once.
+                let rect_of = |key: &str| rests.get(key).or(drawn.get(key)).copied();
+                let mut k = 0;
+                while k < old.len() {
+                    let d = &mut old[k];
+                    if d.name != a.name || d.item.is_none() {
+                        k += 1;
+                        continue;
+                    }
+                    let parent = d.item.as_ref().and_then(|i| i.parent.as_ref());
+                    let parent_at = origin(parent.map(|p| &p.0));
+                    match leave(d, &listed.leaving, animations, parent_at, rect_of) {
+                        true => placed_items.push(old.remove(k)),
+                        false => k += 1,
+                    }
+                }
             }
             out.desks = below
                 .into_iter()
                 .chain(placed_items)
                 .chain(on_top)
                 .collect();
+            // Reordered (or raised): stacked again.
+            let order: Vec<DeskId> = out.desks.iter().map(|d| desk_id(&out.key, d)).collect();
+            let kept: Vec<&DeskId> = order_before
+                .iter()
+                .filter(|id| order.contains(id))
+                .collect();
+            let still: Vec<&DeskId> = order
+                .iter()
+                .filter(|id| order_before.contains(id))
+                .collect();
+            if kept != still {
+                out.restack = true;
+            }
             // Whether they have glass: as their trees say, or said last
             // (a widget that hides keeps its wallpaper's glass).
             for d in &mut out.desks {
@@ -1276,7 +1419,7 @@ impl WlWallpaper {
         (self.sizes).retain(|id, _| id.2.is_none() || live.contains(id));
         // An item moved that went from its list: the move ends.
         if let Some(desk) = self.pointer.moving().cloned()
-            && self.desk(&desk).is_none()
+            && (self.desk(&desk)).is_none_or(|d| d.item.as_ref().is_some_and(|i| i.leaving))
         {
             self.pointer.stop_move();
         }
@@ -1328,6 +1471,11 @@ impl WlWallpaper {
         let mut frames: HashMap<String, Vec<(String, Frame)>> = HashMap::new();
         let mut measured: Vec<(String, String, String, wl_shell_lua::ItemFrame)> = Vec::new();
         for i in 0..self.outs.len() {
+            // The anchored widgets, for the areas' `frame.widgets`.
+            let anchored: Vec<(Show, desktop::Rect)> = (self.outs[i].desks.iter())
+                .filter(|d| d.item.is_none() && !d.area && d.laid.known)
+                .map(|d| (d.show, d.laid.rect))
+                .collect();
             for k in 0..self.outs[i].desks.len() {
                 let d = &self.outs[i].desks[k];
                 // Moving, it keeps what it was measured under.
@@ -1351,11 +1499,19 @@ impl WlWallpaper {
                     color: b.color,
                 });
                 if let Some(item) = &d.item {
-                    if d.laid.known && d.view.as_ref().is_some_and(|v| v.size().is_some()) {
+                    let shown = d.laid.known && d.view.as_ref().is_some_and(|v| v.size().is_some());
+                    if shown && !item.leaving {
+                        // Where it rests (where a move started, while it
+                        // is moved), from its area's corner.
+                        let r = d.laid.rect;
+                        let (x, y) = item.moving.map_or((r.x, r.y), |(from, _)| from);
+                        let a = item.area;
                         let frame = wl_shell_lua::ItemFrame {
                             output: out.key.clone(),
                             scheme: scheme_name(scheme).into(),
                             backdrop,
+                            rect: [x - a.x, y - a.y, r.w, r.h],
+                            area: [a.w, a.h],
                         };
                         measured.push((
                             d.instance.clone(),
@@ -1365,6 +1521,17 @@ impl WlWallpaper {
                         ));
                     }
                     continue;
+                }
+                let mut widgets = std::collections::BTreeMap::new();
+                if d.area {
+                    let a = d.laid.rect;
+                    let near = (anchored.iter())
+                        .filter(|(s, _)| {
+                            (s.on_desktop() && d.show.on_desktop())
+                                || (s.on_dashboard() && d.show.on_dashboard())
+                        })
+                        .map(|(_, r)| [r.x - a.x, r.y - a.y, r.w, r.h]);
+                    widgets.insert(out.key.clone(), near.collect());
                 }
                 frames.entry(d.instance.clone()).or_default().push((
                     out.key.clone(),
@@ -1378,6 +1545,7 @@ impl WlWallpaper {
                         backdrop,
                         outputs: Vec::new(),
                         items: Default::default(),
+                        widgets,
                     },
                 ));
             }
@@ -1525,10 +1693,15 @@ impl WlWallpaper {
     /// with its widgets, as far as it has come in, and its veil from the
     /// wallpaper shown. Then watch whether they are seen.
     fn present_out(&mut self, core: &Core<Self>, i: usize, gone: bool) {
+        let animations = self.config.widgets.animations;
         let out = &mut self.outs[i];
         let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
             return;
         };
+        // Items in flight: where they are now. The pointer finds them
+        // only at rest, and the input region waits till all are.
+        let (flying, flown) = fly(out, animations, Instant::now());
+        let gone = gone || flown;
         let surface = &mut out.surfaces[j];
         let root = surface.surface().clone();
         // The dashboard's root, how its widgets show now, and whether
@@ -1575,16 +1748,29 @@ impl WlWallpaper {
             Some(true) => {
                 present_desks(&mut out.desks, true, dash.as_ref(), None);
                 let staged = surface.staged.take().expect("staged");
-                surface.set_input(input_rects(&out.desks, &self.widgets, &root));
+                if !flying {
+                    surface.set_input(input_rects(&out.desks, &self.widgets, &root));
+                } else {
+                    surface.want_frame(&core.qh);
+                }
                 surface.present(staged.shown, staged.transition, &core.qh);
                 commit_dash(&mut out.dash, surface, color, true, &core.qh);
                 flush_desks(&mut out.desks);
             }
             None => {
                 let (on_wall, on_dash) = present_desks(&mut out.desks, false, dash.as_ref(), None);
-                let presented = on_wall || gone;
-                // Where they take the pointer, with where they are.
-                let input = surface.set_input(input_rects(&out.desks, &self.widgets, &root));
+                let presented = on_wall || gone || flying;
+                // Where they take the pointer, with where they are, once
+                // all are at rest; the next step with the next frame.
+                let input =
+                    !flying && surface.set_input(input_rects(&out.desks, &self.widgets, &root));
+                if flying {
+                    surface.want_frame(&core.qh);
+                    // And of the dashboard, which may cover it.
+                    if let Some(d) = &mut out.dash {
+                        d.want_frame();
+                    }
+                }
                 if presented || input {
                     surface.commit_root();
                 }
@@ -1948,12 +2134,27 @@ impl WlWallpaper {
         item.moving = Some((from, to));
         d.laid.rect.x = to.0;
         d.laid.rect.y = to.1;
-        if let pointer::Drag::Start(..) = drag {
+        // What is on it goes with it (and up with it).
+        let (sx, sy) = (to.0 - rect.x, to.1 - rect.y);
+        let start = matches!(drag, pointer::Drag::Start(..));
+        if let Some(out) = self.outs.iter_mut().find(|o| o.key == id.0)
+            && let Some(k) = (out.desks.iter()).position(|d| desk_id(&out.key, d) == *id)
+        {
+            for c in descendants(&out.desks, k) {
+                let d = &mut out.desks[c];
+                d.laid.rect.x += sx;
+                d.laid.rect.y += sy;
+                if let Some(i) = d.item.as_mut().filter(|_| start) {
+                    i.lift = next_tag();
+                }
+            }
             // Raised: the order of the desks, and of their subsurfaces.
-            self.dirty = true;
-            if let Some(out) = self.outs.iter_mut().find(|o| o.key == id.0) {
+            if start {
                 out.restack = true;
             }
+        }
+        if start {
+            self.dirty = true;
         }
         self.redraw = true;
     }
@@ -2319,6 +2520,10 @@ impl Program for WlWallpaper {
         'outs: for out in &mut self.outs {
             if let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) {
                 surface.frame(time, &qh);
+                // Items in flight take their next step.
+                if out.last_step.is_some() {
+                    self.redraw = true;
+                }
                 return;
             }
             for d in &mut out.desks {
@@ -2372,9 +2577,19 @@ impl Desk {
     /// node of whose tree does (or hovers), or whose plugin hears clicks
     /// or the wheel.
     fn takes_pointer(&self, widgets: &Widgets) -> bool {
-        self.item.is_some()
-            || self.view.as_ref().is_some_and(|v| v.has_hits())
-            || (widgets.hooks(&self.instance)).is_some_and(|h| h.on_click || h.on_scroll)
+        match &self.item {
+            Some(i) => !i.leaving,
+            None => {
+                self.view.as_ref().is_some_and(|v| v.has_hits())
+                    || (widgets.hooks(&self.instance)).is_some_and(|h| h.on_click || h.on_scroll)
+            }
+        }
+    }
+
+    /// Whether it is at rest: not an item in flight (or leaving).
+    fn still(&self) -> bool {
+        (self.item.as_ref())
+            .is_none_or(|i| !i.leaving && i.motion.as_ref().is_none_or(Motion::settled))
     }
 }
 
@@ -2398,9 +2613,194 @@ fn new_desk(name: &str, laid: Laid) -> Desk {
         view_id: 0,
         dirty: false,
         at: None,
+        drawn: None,
+        flight: None,
+        was_flying: false,
         seen: Seen::default(),
         id: next_tag(),
     }
+}
+
+/// `d`, an item that went from its list, leaves (or goes on leaving):
+/// to where `leaving` says (`rect_of`: where the items are), fading, on
+/// its output: off its parent, which shows at `parent_at`. False if it
+/// goes at once (without animations, with `leaving = false`, or if it
+/// never showed).
+fn leave(
+    d: &mut Desk,
+    leaving: &wl_shell_lua::Leaving,
+    animations: bool,
+    parent_at: Option<(f64, f64)>,
+    rect_of: impl Fn(&str) -> Option<desktop::Rect>,
+) -> bool {
+    let Desk {
+        item: Some(item),
+        drawn,
+        view: Some(_),
+        ..
+    } = d
+    else {
+        return false;
+    };
+    if !animations {
+        return false;
+    }
+    if item.leaving {
+        return true;
+    }
+    let (Some(m), Some((own, _))) = (&mut item.motion, *drawn) else {
+        return false;
+    };
+    let Some(to) = motion::leave_to(leaving, item.from.as_ref(), own, rect_of) else {
+        return false;
+    };
+    if item.parent.take().is_some() {
+        let Some((x, y)) = parent_at else {
+            return false;
+        };
+        m.shift(x, y);
+    }
+    m.retarget(to, 0.0, item.delay);
+    item.leaving = true;
+    item.moving = None;
+    true
+}
+
+/// Bring the motions of output `out`'s items up to `now`: those shown
+/// for the first time start (from their `from`), those whose place
+/// changed head there (springing if they `animate` or are on their way
+/// somewhere, else at once), and all move on by the time since the last
+/// step. Each item learns where it shows (`Desk::drawn`, on its
+/// parent's place now), and where that isn't where it rests
+/// (`Desk::flight`). Leaving items that have faded out go. Whether any
+/// still moves, and whether a view went.
+fn fly(out: &mut Out, animations: bool, now: Instant) -> (bool, bool) {
+    let dt = (out.last_step).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+    let n = out.desks.len();
+    let parents = parent_indices(&out.desks);
+    // Parents before their children, so a child coming in starts from
+    // where its parent shows at this step.
+    let depth = |mut k: usize| {
+        let mut depth = 0;
+        while let Some(p) = parents[k].filter(|_| depth < n) {
+            (k, depth) = (p, depth + 1);
+        }
+        depth
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&k| depth(k));
+    let corner = |r: desktop::Rect| (r.x, r.y);
+    let mut shown: Vec<Option<(desktop::Rect, f64)>> = vec![None; n];
+    let mut moving = false;
+    for k in order {
+        // Where it rests (in its space), and where it starts if it
+        // comes in now.
+        let aim = {
+            let desks = &out.desks;
+            let d = &desks[k];
+            let ready = d.laid.known && d.view.as_ref().is_some_and(|v| v.size().is_some());
+            match d.item.as_ref().filter(|i| !i.leaving && ready) {
+                None => None,
+                Some(i) => {
+                    let origin = parents[k].map_or((0.0, 0.0), |p| corner(desks[p].laid.rect));
+                    let rest = motion::moved(d.laid.rect, (-origin.0, -origin.1));
+                    let start = match (&i.motion, &i.from) {
+                        (None, Some(from)) if animations && i.moving.is_none() => {
+                            let rect_of = |key: &str| {
+                                let j = (desks.iter()).position(|o| {
+                                    o.name == d.name
+                                        && o.item.as_ref().is_some_and(|i| i.key == key)
+                                })?;
+                                let o = &desks[j];
+                                (shown[j].or(o.drawn).map(|(r, _)| r))
+                                    .or(o.laid.known.then_some(o.laid.rect))
+                            };
+                            let start = motion::enter_from(from, d.laid.rect, rect_of);
+                            // From where its parent shows now.
+                            let at = parents[k].map_or((0.0, 0.0), |p| {
+                                corner(shown[p].map_or(desks[p].laid.rect, |(r, _)| r))
+                            });
+                            Some(motion::moved(start, (-at.0, -at.1)))
+                        }
+                        _ => None,
+                    };
+                    Some((rest, start))
+                }
+            }
+        };
+        let Some(i) = &mut out.desks[k].item else {
+            continue;
+        };
+        if let Some((rest, start)) = aim {
+            match &mut i.motion {
+                None => {
+                    i.motion = Some(match start {
+                        Some(from) => Motion::enter(from, rest, i.delay),
+                        None => Motion::rest(rest),
+                    })
+                }
+                Some(m) => match animations && i.moving.is_none() && (i.animate || !m.settled()) {
+                    true => m.retarget(rest, 1.0, i.delay),
+                    false => m.jump(rest, 1.0),
+                },
+            }
+        }
+        let Some(m) = &mut i.motion else {
+            continue;
+        };
+        if !m.settled() {
+            m.advance(dt);
+            moving |= !m.settled();
+        }
+        // Where it shows: on its parent, where that shows.
+        let (r, alpha) = m.now();
+        shown[k] = match parents[k] {
+            None => Some((r, alpha)),
+            Some(p) => shown[p].map(|(pr, _)| (motion::moved(r, corner(pr)), alpha)),
+        };
+    }
+    for (d, shown) in out.desks.iter_mut().zip(shown) {
+        if d.item.is_some() {
+            d.drawn = shown;
+            d.flight = shown.filter(|&(r, a)| !(motion::same(r, d.laid.rect) && a >= 1.0));
+        }
+    }
+    // Faded out: gone.
+    let before = out.desks.len();
+    out.desks.retain(|d| {
+        (d.item.as_ref())
+            .is_none_or(|i| !i.leaving || i.motion.as_ref().is_some_and(|m| !m.settled()))
+    });
+    out.last_step = moving.then_some(now);
+    (moving, out.desks.len() != before)
+}
+
+/// The index in `desks` of the item each is on, if any.
+fn parent_indices(desks: &[Desk]) -> Vec<Option<usize>> {
+    (desks.iter())
+        .map(|d| {
+            let (key, _) = d.item.as_ref()?.parent.as_ref()?;
+            (desks.iter())
+                .position(|o| o.name == d.name && o.item.as_ref().is_some_and(|i| i.key == *key))
+        })
+        .collect()
+}
+
+/// The items on item `k` of `desks`, and on those, and so on.
+fn descendants(desks: &[Desk], k: usize) -> Vec<usize> {
+    let parents = parent_indices(desks);
+    let mut found = vec![k];
+    let mut at = 0;
+    while at < found.len() {
+        let p = found[at];
+        let more: Vec<usize> = (0..desks.len())
+            .filter(|&c| parents[c] == Some(p) && !found.contains(&c))
+            .collect();
+        found.extend(more);
+        at += 1;
+    }
+    found.remove(0);
+    found
 }
 
 /// The desk `id` is, among `outs`'.
@@ -2436,10 +2836,11 @@ fn input_rects(desks: &[Desk], widgets: &Widgets, root: &WlSurface) -> Vec<IRect
 }
 
 /// The widget or item on `root` at (`x`, `y`) that takes the pointer:
-/// widgets over items, the one on top (the last) if they overlap.
+/// widgets over items, the one on top (the last) if they overlap. Items
+/// in flight take none.
 fn desk_at(desks: &[Desk], widgets: &Widgets, root: &WlSurface, x: f64, y: f64) -> Option<usize> {
     let on: Vec<(usize, (bool, desktop::Rect))> = (desks.iter().enumerate())
-        .filter(|(_, d)| d.parent.as_ref() == Some(root) && d.takes_pointer(widgets))
+        .filter(|(_, d)| d.parent.as_ref() == Some(root) && d.takes_pointer(widgets) && d.still())
         .filter_map(|(k, d)| Some((k, (d.item.is_none(), d.shown()?))))
         .collect();
     let targets: Vec<(bool, desktop::Rect)> = on.iter().map(|(_, t)| *t).collect();
@@ -2499,11 +2900,13 @@ fn present_desks(
             continue;
         }
         let dashed = dash.filter(|s| s.root == *parent);
-        // An item is where its box is; a widget at its box's anchored
-        // side.
+        // An item is where its box is (or where it flies); a widget at
+        // its box's anchored side.
         let at = match &d.item {
             Some(_) if !d.laid.known => continue,
-            Some(_) => (d.laid.rect.x, d.laid.rect.y),
+            Some(_) => d
+                .flight
+                .map_or((d.laid.rect.x, d.laid.rect.y), |(r, _)| (r.x, r.y)),
             None => desktop::tree_origin(d.laid.rect, d.anchor, size),
         };
         // A move steps once its last step is on screen.
@@ -2512,22 +2915,42 @@ fn present_desks(
             continue;
         }
         let moving = dashed.is_some_and(|s| s.moving);
-        if all || moving || d.dirty || d.at != Some(at) {
+        let flying = d.flight.is_some();
+        if all || moving || d.dirty || d.at != Some(at) || flying || d.was_flying {
             view.want_frame();
+            // In flight: its buffer scaled to where it is now, and faded
+            // (never quite out, so its frame callbacks still come).
+            let (sx, sy, fade) = match d.flight {
+                Some((r, alpha)) => (r.w / size.0, r.h / size.1, alpha.max(1e-3)),
+                None => (1.0, 1.0, 1.0),
+            };
+            let scaled = |r: UiRect| {
+                UiRect::new(
+                    at.0 + (r.x - at.0) * sx,
+                    at.1 + (r.y - at.1) * sy,
+                    r.w * sx,
+                    r.h * sy,
+                )
+            };
             match dashed {
                 Some(s) => {
-                    let center = (at.0 + size.0 / 2.0, at.1 + size.1 / 2.0);
+                    let center = (at.0 + size.0 * sx / 2.0, at.1 + size.1 * sy / 2.0);
                     let scale = s.scale;
-                    view.present(at, &|r| dashboard::zoom(r, center, scale), s.alpha);
+                    view.present(
+                        at,
+                        &|r| dashboard::zoom(scaled(r), center, scale),
+                        s.alpha * fade,
+                    );
                     on_dash = true;
                 }
                 None => {
-                    view.present(at, &|r| r, 1.0);
+                    view.present(at, &scaled, fade);
                     on_wall = true;
                 }
             }
             d.at = Some(at);
             d.dirty = false;
+            d.was_flying = flying;
         }
     }
     (on_wall, on_dash)

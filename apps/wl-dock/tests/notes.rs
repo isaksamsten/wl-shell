@@ -119,7 +119,7 @@ impl Plugin {
             ..Default::default()
         };
         match self.ask(RequestKind::Desktop(frame)) {
-            Reply::DesktopItems(items) => items.to_vec(),
+            Reply::DesktopItems(items, _) => items.to_vec(),
             r => panic!("{r:?}"),
         }
     }

@@ -443,9 +443,22 @@ impl OutputSurface {
         self.render(qh);
     }
 
-    /// A frame callback of the root fired.
+    /// Ask for a frame callback of the root with its next commit (items
+    /// move on with each: app.rs), unless one is on its way.
+    pub fn want_frame<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
+        if !self.frame_pending && self.size.is_some() {
+            let surface = self.layer.wl_surface();
+            surface.frame(qh, FrameCallbackData(surface.clone()));
+            self.frame_pending = true;
+        }
+    }
+
+    /// A frame callback of the root fired: a crossfade moves on.
     pub fn frame<P: Program>(&mut self, time: u32, qh: &wayland_client::QueueHandle<Shell<P>>) {
         self.frame_pending = false;
+        if !self.fade.fading() {
+            return;
+        }
         let dt = self.clock.tick(time);
         if !self.fade.advance(dt) {
             self.clock.stop();

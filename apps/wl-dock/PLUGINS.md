@@ -1395,6 +1395,7 @@ runs it: `'dock'` here.
 | `shell.spawn(argv, opts)`           | Run a process. `opts.on_line(line)` gets each line of its stdout, `opts.on_exit(code)` its exit code (`nil` if killed by a signal). Returns a handle with `:kill()` |
 | `shell.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
 | `shell.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
+| `shell.list(path)`                  | A folder's entries, sorted by name (`~/` expands, at most 10,000): a list of `{ name, kind, size, mtime, hidden, link }` (`kind`: `file`, `dir` or `other`; links followed) with `truncated`. Returns the list, or `nil, err`|
 | `shell.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
 | `shell.searchpath(name)`            | The file module `name` is in along the search path, as `require` finds it, without loading it. Returns the path, or `nil, why` (where it looked). See [Modules](#modules) |
 | `shell.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |

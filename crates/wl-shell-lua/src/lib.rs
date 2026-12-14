@@ -44,7 +44,9 @@
 //!   output, and the contrast of the wallpaper under it), or with
 //!   `ui.items{ ... }`: trees with keys and places of their own
 //!   ([`DesktopItem`], [`Reply::DesktopItems`]), which the user may move
-//!   (`on_move(key, x, y, output)`, [`RequestKind::DesktopMove`]); its
+//!   (`on_move(key, x, y, output)`, [`RequestKind::DesktopMove`]) and the
+//!   host moves on springs between lists (`animate`, `from`, `parent`,
+//!   [`Leaving`]); its
 //!   nodes hear their events ([`RequestKind::DesktopInteraction`]), and
 //!   the widget clicks and the wheel outside them (`on_click(button,
 //!   output, item)`, [`RequestKind::DesktopClick`]; `on_scroll(dir,
@@ -108,9 +110,9 @@ pub use caps::{
     API, ActionDecl, Capabilities, PopupOn, Registry, SourceDecl, Span, Spans, WidgetCaps,
 };
 pub use channel::{
-    Answer, Axis, Backdrop, DesktopItem, Frame, InstanceId, ItemFrame, MAX_DESKTOP_ITEMS, MAX_HOPS,
-    Message, MessageReply, Pending, Reply, Request, RequestId, RequestKind, Ticket, Tile, Topic,
-    topic_ok,
+    Answer, Axis, Backdrop, DesktopItem, Frame, InstanceId, ItemFrame, Leaving, MAX_DESKTOP_ITEMS,
+    MAX_HOPS, MAX_ITEM_DELAY, Message, MessageReply, Pending, Reply, Request, RequestId,
+    RequestKind, Ticket, Tile, Topic, Toward, topic_ok,
 };
 pub use runtime::{Event, Runtime, Settings};
 pub use spec::{AppInfo, InstanceSpec, Role, Source};

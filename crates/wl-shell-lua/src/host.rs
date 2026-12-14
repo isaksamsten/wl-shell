@@ -10,6 +10,7 @@
 //! | `json.decode(s)` / `json.encode(v)` | JSON; `null` is `nil`.                                              |
 //! | `read(path)`                      | A file's text (`~/` expands), or nil and the error.                   |
 //! | `write(path, text)`               | Replaces a file's text (`~/` expands; folders are made), true or nil and the error. |
+//! | `list(path)`                      | A folder's entries by name (`name`, `kind`, `size`, `mtime`, `hidden`, `link`; `truncated`), or nil and the error. |
 //! | `clipboard(text)`                 | Copies `text`.                                                        |
 //! | `raise(app, title)`               | Brings the app's most recent window forward (one whose title contains `title`, if any). |
 //! | `span(s)`                         | Sets the tile's length along the dock: `'normal'`, `'wide'` or `'extra-wide'` (or `{horizontal = 'extra-wide', vertical = 'normal'}`). |
@@ -46,6 +47,8 @@ use crate::state::{BUS, HANDLERS, LOADED, PROCS, TIMERS, WATCHES, host};
 
 /// The largest file `read` reads.
 const MAX_READ: u64 = 16 << 20;
+/// The most entries `list` gives.
+const MAX_LIST: usize = 10_000;
 /// The shortest interval of `every`.
 const MIN_EVERY: u64 = 10;
 /// How often a process whose output closed is checked for its exit.
@@ -154,6 +157,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     ns.set("run", lua.create_function(run)?)?;
     ns.set("read", lua.create_function(read)?)?;
     ns.set("write", lua.create_function(write)?)?;
+    ns.set("list", lua.create_function(list)?)?;
     ns.set(
         "raise",
         lua.create_function(|lua, (app, title): (String, Option<String>)| {
@@ -278,7 +282,8 @@ fn require(lua: &Lua, name: String) -> mlua::Result<Value> {
         Value::Nil => {}
         v => return Ok(v),
     }
-    let path = search(lua, &name)?.map_err(|why| mlua::Error::runtime(format!("require: {why}")))?;
+    let path =
+        search(lua, &name)?.map_err(|why| mlua::Error::runtime(format!("require: {why}")))?;
     let code = std::fs::read_to_string(&path)
         .map_err(|e| mlua::Error::runtime(format!("require: {}: {e}", path.display())))?;
     let chunk = format!("@{}", path.display());
@@ -532,6 +537,79 @@ fn write(
     }
 }
 
+/// An entry of a folder, as `list` gives it.
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    name: String,
+    /// `"file"`, `"dir"` or `"other"` (a broken link too).
+    kind: &'static str,
+    size: u64,
+    /// Seconds since the epoch, with a fraction.
+    mtime: f64,
+    link: bool,
+}
+
+/// The entries of the folder at `path`, by name (bytes), at most `max`;
+/// and whether there were more. Links are followed for their kind, size
+/// and time.
+fn entries(path: &Path, max: usize) -> std::io::Result<(Vec<Entry>, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut names: Vec<std::ffi::OsString> = (std::fs::read_dir(path)?)
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .collect();
+    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let truncated = names.len() > max;
+    names.truncate(max);
+    let entries = (names.into_iter())
+        .map(|name| {
+            let full = path.join(&name);
+            let link = std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink());
+            let meta = std::fs::metadata(&full).ok();
+            let kind = match &meta {
+                Some(m) if m.is_dir() => "dir",
+                Some(m) if m.is_file() => "file",
+                _ => "other",
+            };
+            let mtime = (meta.as_ref())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0.0, |d| d.as_secs_f64());
+            Entry {
+                name: name.to_string_lossy().into_owned(),
+                kind,
+                size: meta.as_ref().map_or(0, |m| m.len()),
+                mtime,
+                link,
+            }
+        })
+        .collect();
+    Ok((entries, truncated))
+}
+
+/// `list(path)`: the folder's entries (`entries`) as a list of tables,
+/// with `truncated`; or nil and the error. Names and metadata only, as
+/// much as `read` may see.
+fn list(lua: &Lua, path: String) -> mlua::Result<(Option<Table>, Option<String>)> {
+    let path = expand(&path);
+    let (entries, truncated) = match entries(&path, MAX_LIST) {
+        Ok(found) => found,
+        Err(e) => return Ok((None, Some(format!("{}: {e}", path.display())))),
+    };
+    let t = lua.create_table_with_capacity(entries.len(), 1)?;
+    for (i, e) in entries.into_iter().enumerate() {
+        let entry = lua.create_table_with_capacity(0, 6)?;
+        entry.set("hidden", e.name.starts_with('.'))?;
+        entry.set("name", e.name)?;
+        entry.set("kind", e.kind)?;
+        entry.set("size", e.size)?;
+        entry.set("mtime", e.mtime)?;
+        entry.set("link", e.link)?;
+        t.raw_set(i + 1, entry)?;
+    }
+    t.set("truncated", truncated)?;
+    Ok((Some(t), None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +656,55 @@ mod tests {
         // A folder can't be written over.
         let (ok, err) = write(&lua, (dir.to_string_lossy().to_string(), s("x"))).unwrap();
         assert!(ok.is_none() && err.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listing() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("wl-shell-lua-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("b.txt"), "four").unwrap();
+        std::fs::write(dir.join(".hidden"), "").unwrap();
+        symlink(dir.join("b.txt"), dir.join("to-b")).unwrap();
+        symlink(dir.join("sub"), dir.join("to-sub")).unwrap();
+        symlink(dir.join("nowhere"), dir.join("broken")).unwrap();
+        let (all, truncated) = entries(&dir, MAX_LIST).unwrap();
+        assert!(!truncated);
+        let got: Vec<(&str, &str, bool)> = (all.iter())
+            .map(|e| (e.name.as_str(), e.kind, e.link))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (".hidden", "file", false),
+                ("b.txt", "file", false),
+                ("broken", "other", true),
+                ("sub", "dir", false),
+                ("to-b", "file", true),
+                ("to-sub", "dir", true),
+            ]
+        );
+        // Links are followed for the size and the time.
+        assert_eq!((all[1].size, all[4].size), (4, 4));
+        assert!(all[1].mtime > 1e9 && all[4].mtime == all[1].mtime);
+        // The cap: the first by name.
+        let (some, truncated) = entries(&dir, 2).unwrap();
+        assert!(truncated);
+        assert_eq!(some.len(), 2);
+        assert_eq!(some[1].name, "b.txt");
+        // Through Lua: hidden, and a missing folder.
+        let lua = Lua::new();
+        let (t, err) = list(&lua, dir.to_string_lossy().into_owned()).unwrap();
+        let t = t.unwrap();
+        assert!(err.is_none());
+        assert_eq!(t.raw_len(), 6);
+        let first: Table = t.raw_get(1).unwrap();
+        assert!(first.get::<bool>("hidden").unwrap());
+        assert!(!t.get::<bool>("truncated").unwrap());
+        let (t, err) = list(&lua, dir.join("nowhere").to_string_lossy().into_owned()).unwrap();
+        assert!(t.is_none() && err.is_some_and(|e| e.contains("nowhere")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

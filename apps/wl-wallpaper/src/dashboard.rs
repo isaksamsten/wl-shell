@@ -180,6 +180,8 @@ pub struct Dashboard {
     pub size: Option<(u32, u32)>,
     clock: FrameClock,
     frame_pending: bool,
+    /// `want_frame` asked for one.
+    wants_frame: bool,
     /// Something changed since the last commit.
     pub dirty: bool,
 }
@@ -231,6 +233,7 @@ impl Dashboard {
             size: None,
             clock: FrameClock::default(),
             frame_pending: false,
+            wants_frame: false,
             dirty: true,
         })
     }
@@ -359,6 +362,13 @@ impl Dashboard {
         moving
     }
 
+    /// Ask for a frame callback with the next commit even if the fade
+    /// doesn't move: items on it move (app.rs).
+    pub fn want_frame(&mut self) {
+        self.dirty = true;
+        self.wants_frame = true;
+    }
+
     /// The veil as the fade is, and a commit of the root (with its
     /// widgets' subsurfaces), asking for a frame while it moves. Once
     /// configured.
@@ -384,7 +394,8 @@ impl Dashboard {
         }
         self.veil.commit();
         let surface = self.layer.wl_surface();
-        if self.fade.moving() && !self.frame_pending {
+        let wants = std::mem::take(&mut self.wants_frame);
+        if (self.fade.moving() || wants) && !self.frame_pending {
             surface.frame(qh, FrameCallbackData(surface.clone()));
             self.frame_pending = true;
         }

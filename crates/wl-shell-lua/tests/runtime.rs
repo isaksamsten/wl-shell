@@ -328,9 +328,10 @@ fn desktop_items() {
             output: "DP-1".into(),
             scheme: "light".into(),
             backdrop: None,
+            ..Default::default()
         },
     );
-    let Ok(Reply::DesktopItems(items)) = ask(RequestKind::Desktop(frame.clone())) else {
+    let Ok(Reply::DesktopItems(items, _)) = ask(RequestKind::Desktop(frame.clone())) else {
         panic!("no items");
     };
     let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
@@ -389,10 +390,125 @@ fn desktop_items() {
     assert!(err.contains("items[2].tree.col[1].col[1]"), "{err}");
     // More than 64: the rest are left out.
     set("many");
-    let Ok(Reply::DesktopItems(items)) = ask(RequestKind::Desktop(frame)) else {
+    let Ok(Reply::DesktopItems(items, _)) = ask(RequestKind::Desktop(frame)) else {
         panic!("no items");
     };
     assert_eq!(items.len(), wl_shell_lua::MAX_DESKTOP_ITEMS);
+}
+
+/// Items say how they move: `animate`, `from`, `delay`, `parent` and
+/// `at`, and `ui.items(list, {leaving})`; the frame says where items
+/// and widgets are. A bad parent and a cycle are named in the error.
+#[test]
+fn desktop_item_motion() {
+    use wl_shell_lua::{Leaving, Toward};
+    let (rt, recv) = runtime();
+    rt.configure(vec![code(
+        "m",
+        "local ui, mode = shell.ui, 'ok'
+         return {
+           desktop = function(f)
+             local t = ui.text { 'x' }
+             if mode == 'orphan' then
+               return ui.items { { key = 'a', tree = t }, { key = 'b', parent = 'z', tree = t } }
+             elseif mode == 'cycle' then
+               return ui.items {
+                 { key = 'a', parent = 'c', tree = t },
+                 { key = 'b', parent = 'a', tree = t },
+                 { key = 'c', parent = 'b', tree = t },
+               }
+             elseif mode == 'at' then
+               return ui.items { { key = 'a', at = { 1, 2 }, tree = t } }
+             end
+             local a, w = f.items.p, f.widgets['DP-1'] and f.widgets['DP-1'][1]
+             local seen = a and string.format('%g,%g,%g,%g/%g,%g', a.rect.x, a.rect.y, a.rect.w, a.rect.h, a.area.w, a.area.h) or 'none'
+             local wseen = w and string.format('%g,%g,%g,%g', w.x, w.y, w.w, w.h) or 'none'
+             local opts = ({ key = { leaving = 'p' }, off = { leaving = { 48, 0 } }, gone = { leaving = false } })[mode]
+             return ui.items({
+               { key = 'p', animate = true, from = { 0, 12 }, tree = ui.text { seen .. ';' .. wseen } },
+               { key = 'c', parent = 'p', at = { 10, 20.5 }, from = 'p', delay = 4000, tree = t },
+               { key = 'd', parent = 'c', delay = 20.4, tree = t },
+             }, opts)
+           end,
+           on_message = function(msg) mode = msg.payload end,
+           topics = { 'set' },
+         }",
+    )]);
+    loaded(&recv, "m");
+    let ask = |kind| {
+        let ticket = rt.request("m", kind, WAIT).unwrap();
+        next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result),
+            _ => None,
+        })
+    };
+    let set = |what: &str| {
+        let msg = wl_shell_lua::Message::new("set", serde_json::json!(what), "test");
+        assert_eq!(ask(RequestKind::Message(msg)), Ok(Reply::Done));
+    };
+    let mut frame = wl_shell_lua::Frame {
+        w: 1000.0,
+        h: 800.0,
+        scale: 1,
+        anchor: "top-left".into(),
+        scheme: "dark".into(),
+        ..Default::default()
+    };
+    frame.items.insert(
+        "p".into(),
+        wl_shell_lua::ItemFrame {
+            output: "DP-1".into(),
+            scheme: "dark".into(),
+            backdrop: None,
+            rect: [10.0, 20.0, 300.0, 200.0],
+            area: [1000.0, 800.0],
+        },
+    );
+    frame
+        .widgets
+        .insert("DP-1".into(), vec![[700.0, 0.0, 300.0, 100.0]]);
+    let Ok(Reply::DesktopItems(items, leaving)) = ask(RequestKind::Desktop(frame.clone())) else {
+        panic!("no items");
+    };
+    assert_eq!(leaving, Leaving::Back);
+    let (p, c, d) = (&items[0], &items[1], &items[2]);
+    assert!(p.animate && !c.animate);
+    assert_eq!(p.from, Some(Toward::Offset(0.0, 12.0)));
+    assert_eq!(c.from, Some(Toward::Item("p".into())));
+    assert_eq!((c.parent.as_deref(), c.offset), (Some("p"), (10.0, 20.5)));
+    assert_eq!((d.parent.as_deref(), d.offset), (Some("c"), (0.0, 0.0)));
+    // Delays are whole milliseconds, at most a second.
+    assert_eq!(
+        (p.delay, c.delay, d.delay),
+        (0, wl_shell_lua::MAX_ITEM_DELAY, 20)
+    );
+    let text = format!("{:?}", p.tree);
+    assert!(
+        text.contains("10,20,300,200/1000,800;700,0,300,100"),
+        "{text}"
+    );
+    // Where the ones that go go.
+    for (mode, want) in [
+        ("key", Leaving::To(Toward::Item("p".into()))),
+        ("off", Leaving::To(Toward::Offset(48.0, 0.0))),
+        ("gone", Leaving::Gone),
+    ] {
+        set(mode);
+        let Ok(Reply::DesktopItems(_, leaving)) = ask(RequestKind::Desktop(frame.clone())) else {
+            panic!("no items");
+        };
+        assert_eq!(leaving, want, "{mode}");
+    }
+    // Errors name the item.
+    for (mode, want) in [
+        ("orphan", "items[2].parent: no item \"z\""),
+        ("cycle", "items[1].parent: \"a\" is placed on itself"),
+        ("at", "items[1].at: only with a parent"),
+    ] {
+        set(mode);
+        let err = ask(RequestKind::Desktop(frame.clone())).unwrap_err();
+        assert!(err.contains(want), "{mode}: {err}");
+    }
 }
 
 #[test]

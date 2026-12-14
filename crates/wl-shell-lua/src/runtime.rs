@@ -608,8 +608,8 @@ impl Slot {
                                 crate::state::Drawn::Tree(tree) => {
                                     Reply::Desktop(tree.map(Arc::from))
                                 }
-                                crate::state::Drawn::Items(items) => {
-                                    Reply::DesktopItems(items.into())
+                                crate::state::Drawn::Items(items, leaving) => {
+                                    Reply::DesktopItems(items.into(), leaving)
                                 }
                             })
                         }

@@ -14,6 +14,10 @@
 //! that overlaps neither an item placed already nor a widget. One that
 //! fits nowhere goes where the flow would put it if nothing else were
 //! there, overlapping.
+//!
+//! Items placed on a parent (`place_children`) are `at` from its top
+//! left corner, wherever the parent is (placed by the host, by the
+//! plugin, or by the user), kept in the area too.
 
 use crate::desktop::{Align, Anchor, Rect};
 
@@ -198,6 +202,36 @@ pub fn place(
     out
 }
 
+/// Where the items placed on a parent go (`parents[k]`: its index, and
+/// `at` from its top left corner), kept in `area`, once their parent is
+/// placed and they are painted (`sizes`): filled in `rects`, where the
+/// others are already.
+pub fn place_children(
+    area: Rect,
+    rects: &mut [Option<Rect>],
+    parents: &[Option<(usize, (f64, f64))>],
+    sizes: &[Option<(f64, f64)>],
+) {
+    // A pass per generation: a chain is at most as long as the list.
+    for _ in 0..rects.len() {
+        let mut more = false;
+        for k in 0..rects.len() {
+            let (Some((p, (dx, dy))), None, Some(size)) = (parents[k], rects[k], sizes[k]) else {
+                continue;
+            };
+            let Some(parent) = rects.get(p).copied().flatten() else {
+                continue;
+            };
+            let (x, y) = clamp(area, size, (parent.x + dx, parent.y + dy));
+            rects[k] = Some(Rect::new(x.round(), y.round(), size.0, size.1));
+            more = true;
+        }
+        if !more {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +395,45 @@ mod tests {
         }];
         let r = place(AREA, Anchor::BottomRight, 20.0, &big, &[]);
         assert_eq!(r[0], Some(Rect::new(100.0, 50.0, 1200.0, 600.0)));
+    }
+
+    #[test]
+    fn children_on_their_parents() {
+        let size = Some((100.0, 50.0));
+        // A panel placed by the host, a badge on a tile (listed before
+        // it), the tile on the panel, and one on an item not painted.
+        let unplaced = Want {
+            size: None,
+            at: None,
+        };
+        let wants = [
+            Want {
+                size: Some((400.0, 300.0)),
+                at: None,
+            },
+            unplaced,
+            unplaced,
+            unplaced,
+            unplaced,
+        ];
+        let mut rects = place(AREA, Anchor::TopLeft, 20.0, &wants, &[]);
+        let parents = [
+            None,
+            Some((2, (5.0, 5.0))),
+            Some((0, (20.0, 40.0))),
+            Some((4, (0.0, 0.0))),
+            None,
+        ];
+        let sizes = [None, Some((10.0, 10.0)), size, size, None];
+        place_children(AREA, &mut rects, &parents, &sizes);
+        assert_eq!(rects[2], Some(Rect::new(120.0, 90.0, 100.0, 50.0)));
+        assert_eq!(rects[1], Some(Rect::new(125.0, 95.0, 10.0, 10.0)));
+        assert_eq!((rects[3], rects[4]), (None, None));
+        // The parent moved (by the user) near the area's edge: the tile
+        // follows, kept in the area.
+        let mut rects = vec![Some(Rect::new(1000.0, 500.0, 100.0, 50.0)), None];
+        let parents = [None, Some((0, (20.0, 40.0)))];
+        place_children(AREA, &mut rects, &parents, &[None, size]);
+        assert_eq!(rects[1], Some(Rect::new(1000.0, 500.0, 100.0, 50.0)));
     }
 }

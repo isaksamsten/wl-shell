@@ -96,6 +96,10 @@ pub struct Frame {
     /// The items shown now, by key, each measured under itself
     /// (`frame.items`).
     pub items: BTreeMap<String, ItemFrame>,
+    /// The anchored widgets on each output the placement's items are on
+    /// (x, y, w, h), in the same space as `ItemFrame::rect`
+    /// (`frame.widgets`).
+    pub widgets: BTreeMap<String, Vec<[f64; 4]>>,
 }
 
 /// What the host measured under an item it shows (`frame.items[key]`).
@@ -106,6 +110,11 @@ pub struct ItemFrame {
     /// `"dark"` or `"light"`: the wallpaper under it.
     pub scheme: String,
     pub backdrop: Option<Backdrop>,
+    /// Where it is at rest (x, y, w, h), logical pixels from its area's
+    /// top left corner on its output.
+    pub rect: [f64; 4],
+    /// The size of that area (w, h).
+    pub area: [f64; 2],
 }
 
 /// The wallpaper under a desktop widget (`frame.backdrop`).
@@ -115,6 +124,29 @@ pub struct Backdrop {
     pub luminance: f64,
     /// Its average color, 0xRRGGBB.
     pub color: u32,
+}
+
+/// Where an item comes from the first time it shows (`from`), or where
+/// one goes that is no longer in the list (`ui.items(list, {leaving})`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Toward {
+    /// Another item's rect (in the last list or this one), scaled to it.
+    Item(String),
+    /// This far from its own place, logical pixels.
+    Offset(f64, f64),
+}
+
+/// Where the items of the last list that aren't in this one go
+/// (`ui.items(list, { leaving = … })`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Leaving {
+    /// Back to their `from` if it still shows, else they fade.
+    #[default]
+    Back,
+    /// Somewhere, fading.
+    To(Toward),
+    /// Gone at once.
+    Gone,
 }
 
 /// One of the items `desktop(frame)` returned with `ui.items{ ... }`: a
@@ -131,10 +163,41 @@ pub struct DesktopItem {
     /// The user may move it with the pointer.
     pub movable: bool,
     pub tree: Arc<Node>,
+    /// It springs to a new place or size instead of jumping there.
+    pub animate: bool,
+    /// Where it comes from the first time it shows (None: it is there).
+    pub from: Option<Toward>,
+    /// How long it waits before it moves, comes in or leaves, ms.
+    pub delay: u32,
+    /// The item it is placed on (by `offset` from its top left corner
+    /// instead of by `at`), moving with it.
+    pub parent: Option<String>,
+    /// Where it is on its parent, logical pixels (`at = {x, y}`).
+    pub offset: (f64, f64),
+}
+
+impl DesktopItem {
+    /// An item with only a key and a tree.
+    pub fn new(key: impl Into<String>, tree: Arc<Node>) -> Self {
+        DesktopItem {
+            key: key.into(),
+            output: None,
+            at: None,
+            movable: false,
+            tree,
+            animate: false,
+            from: None,
+            delay: 0,
+            parent: None,
+            offset: (0.0, 0.0),
+        }
+    }
 }
 
 /// The most items one list has; more are left out.
 pub const MAX_DESKTOP_ITEMS: usize = 64;
+/// The longest `delay` of an item, ms.
+pub const MAX_ITEM_DELAY: u32 = 1000;
 
 /// What is asked. Widgets ask for their label, icon and popup and tell
 /// of interaction; the launcher asks for an action's choices, runs
@@ -422,8 +485,9 @@ pub enum Reply {
     /// A desktop widget's tree; None: nothing shows.
     Desktop(Option<Arc<Node>>),
     /// A desktop widget's items (`ui.items{ ... }`), in order: later
-    /// ones above earlier ones.
-    DesktopItems(Arc<[DesktopItem]>),
+    /// ones above earlier ones; and where those of the last list that
+    /// aren't in it go.
+    DesktopItems(Arc<[DesktopItem]>, Leaving),
     Done,
 }
 

@@ -12,7 +12,8 @@ use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmStat
 
 use crate::caps::{self, Capabilities};
 use crate::channel::{
-    DesktopItem, Frame, InstanceId, MAX_DESKTOP_ITEMS, Message, MessageReply, RequestId, Tile,
+    DesktopItem, Frame, InstanceId, Leaving, MAX_DESKTOP_ITEMS, MAX_ITEM_DELAY, Message,
+    MessageReply, RequestId, Tile, Toward,
 };
 use crate::host;
 use crate::runtime::{Event, Job, Link, Settings, lock};
@@ -116,15 +117,90 @@ fn desktop_handlers(output: Option<&str>) -> String {
     }
 }
 
-/// What `desktop(frame)` drew: a tree (None: nothing), or items.
+/// What `desktop(frame)` drew: a tree (None: nothing), or items and
+/// where those that went go.
 pub(crate) enum Drawn {
     Tree(Option<Box<Node>>),
-    Items(Vec<DesktopItem>),
+    Items(Vec<DesktopItem>, Leaving),
 }
 
 /// Whether `t` is a list `ui.items{ ... }` made.
 fn is_items(t: &Table) -> bool {
     (t.metatable()).is_some_and(|m| m.raw_get::<bool>("__ui_items").unwrap_or(false))
+}
+
+/// A pair of numbers (`{dx, dy}`, `{x, y}`), for `what`.
+fn pair(v: &Table, what: &str) -> mlua::Result<(f64, f64)> {
+    let num = |i: usize| -> mlua::Result<f64> {
+        match v.raw_get::<Value>(i)? {
+            Value::Integer(n) => Ok(n as f64),
+            Value::Number(n) if n.is_finite() => Ok(n),
+            _ => Err(mlua::Error::runtime(format!(
+                "{what}: expected two numbers ({{x, y}})"
+            ))),
+        }
+    };
+    Ok((num(1)?, num(2)?))
+}
+
+/// `from = key` or `{dx, dy}` (`leaving` too), for `what`.
+fn toward(v: Value, what: &str) -> mlua::Result<Toward> {
+    match v {
+        Value::String(s) if !s.as_bytes().is_empty() => Ok(Toward::Item(s.to_string_lossy())),
+        Value::Integer(k) => Ok(Toward::Item(k.to_string())),
+        Value::Table(t) => pair(&t, what).map(|(x, y)| Toward::Offset(x, y)),
+        v => Err(mlua::Error::runtime(format!(
+            "{what}: expected an item's key or {{dx, dy}}, got {}",
+            v.type_name()
+        ))),
+    }
+}
+
+/// The options of a `ui.items(list, opts)` list: where the items that
+/// went go.
+fn leaving(list: &Table) -> mlua::Result<Leaving> {
+    let Some(m) = list.metatable() else {
+        return Ok(Leaving::Back);
+    };
+    let Value::Table(opts) = m.raw_get::<Value>("__ui_opts")? else {
+        return Ok(Leaving::Back);
+    };
+    match opts.raw_get::<Value>("leaving")? {
+        Value::Nil => Ok(Leaving::Back),
+        Value::Boolean(false) => Ok(Leaving::Gone),
+        v => toward(v, "ui.items: leaving").map(Leaving::To),
+    }
+}
+
+/// Every item's `parent` is another item of the list, and none is its
+/// own ancestor; else the error, naming the item.
+fn check_parents(items: &[DesktopItem]) -> Result<(), String> {
+    let index = |key: &str| items.iter().position(|i| i.key == key);
+    for (k, item) in items.iter().enumerate() {
+        let n = k + 1;
+        let Some(parent) = &item.parent else {
+            continue;
+        };
+        if index(parent).is_none() {
+            return Err(format!("items[{n}].parent: no item {parent:?} in the list"));
+        }
+        // Up the chain: back at the item within as many steps as there
+        // are items, or never.
+        let mut at = k;
+        for _ in 0..items.len() {
+            let Some(up) = items[at].parent.as_deref().and_then(index) else {
+                break;
+            };
+            if up == k {
+                return Err(format!(
+                    "items[{n}].parent: {:?} is placed on itself (a cycle)",
+                    item.key
+                ));
+            }
+            at = up;
+        }
+    }
+    Ok(())
 }
 
 /// What the host functions of a state reach, kept in its app data.
@@ -502,9 +578,10 @@ impl State {
                 && is_items(list)
             {
                 let (items, kept) = self.desktop_items(list)?;
+                let leaving = leaving(list)?;
                 handlers.set(at, Value::Nil)?;
                 handlers.set(listed, kept)?;
-                return Ok(Drawn::Items(items));
+                return Ok(Drawn::Items(items, leaving));
             }
             let mut builder = Builder::new(&self.lua)?;
             let tree = builder.root(v).map_err(mlua::Error::runtime)?;
@@ -538,15 +615,37 @@ impl State {
             "outputs",
             lua.create_sequence_from(frame.outputs.iter().map(String::as_str))?,
         )?;
+        let rect = |r: &[f64]| -> mlua::Result<Table> {
+            let t = lua.create_table()?;
+            for (name, v) in ["x", "y", "w", "h"].iter().zip(r) {
+                t.set(*name, *v)?;
+            }
+            Ok(t)
+        };
         let items = lua.create_table()?;
         for (key, item) in &frame.items {
             let i = lua.create_table()?;
             i.set("output", item.output.as_str())?;
             i.set("scheme", item.scheme.as_str())?;
             i.set("backdrop", backdrop(&item.backdrop)?)?;
+            i.set("rect", rect(&item.rect)?)?;
+            let [w, h] = item.area;
+            let area = lua.create_table()?;
+            area.set("w", w)?;
+            area.set("h", h)?;
+            i.set("area", area)?;
             items.set(key.as_str(), i)?;
         }
         t.set("items", items)?;
+        let widgets = lua.create_table()?;
+        for (output, rects) in &frame.widgets {
+            let list = lua.create_table()?;
+            for r in rects {
+                list.push(rect(r)?)?;
+            }
+            widgets.set(output.as_str(), list)?;
+        }
+        t.set("widgets", widgets)?;
         Ok(t)
     }
 
@@ -618,6 +717,60 @@ impl State {
                     )));
                 }
             };
+            let flag = |name: &str| -> mlua::Result<bool> {
+                match t.raw_get::<Value>(name)? {
+                    Value::Nil => Ok(false),
+                    Value::Boolean(b) => Ok(b),
+                    v => Err(e(format!(
+                        "items[{n}].{name}: expected a boolean, got {}",
+                        v.type_name()
+                    ))),
+                }
+            };
+            let animate = flag("animate")?;
+            let from = match t.raw_get::<Value>("from")? {
+                Value::Nil => None,
+                v => Some(toward(v, &format!("items[{n}].from"))?),
+            };
+            let delay = match t.raw_get::<Value>("delay")? {
+                Value::Nil => 0,
+                Value::Integer(v) => v.clamp(0, MAX_ITEM_DELAY as i64) as u32,
+                Value::Number(v) if v.is_finite() => {
+                    v.round().clamp(0.0, MAX_ITEM_DELAY as f64) as u32
+                }
+                v => {
+                    return Err(e(format!(
+                        "items[{n}].delay: expected milliseconds, got {}",
+                        v.type_name()
+                    )));
+                }
+            };
+            let parent = match t.raw_get::<Value>("parent")? {
+                Value::Nil => None,
+                Value::String(s) if !s.as_bytes().is_empty() => Some(s.to_string_lossy()),
+                Value::Integer(k) => Some(k.to_string()),
+                v => {
+                    return Err(e(format!(
+                        "items[{n}].parent: expected an item's key, got {}",
+                        v.type_name()
+                    )));
+                }
+            };
+            let offset = match (t.raw_get::<Value>("at")?, &parent) {
+                (Value::Nil, _) => (0.0, 0.0),
+                (Value::Table(at), Some(_)) => pair(&at, &format!("items[{n}].at"))?,
+                (Value::Table(_), None) => {
+                    return Err(e(format!(
+                        "items[{n}].at: only with a parent (x and y place an item of its own)"
+                    )));
+                }
+                (v, _) => {
+                    return Err(e(format!(
+                        "items[{n}].at: expected {{x, y}}, got {}",
+                        v.type_name()
+                    )));
+                }
+            };
             let tree = match t.raw_get::<Value>("tree")? {
                 Value::Nil | Value::Boolean(false) => {
                     return Err(e(format!("items[{n}].tree: required")));
@@ -635,8 +788,14 @@ impl State {
                 at,
                 movable,
                 tree: Arc::new(tree),
+                animate,
+                from,
+                delay,
+                parent,
+                offset,
             });
         }
+        check_parents(&items).map_err(e)?;
         Ok((items, kept))
     }
 

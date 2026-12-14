@@ -726,6 +726,8 @@ function N.desktop(frame)
 			x = at and at.x,
 			y = at and at.y,
 			movable = true,
+			-- The others make room when one is taken off, on springs.
+			animate = true,
 			tree = sheet(n, dark_under(frame, n.path)),
 		}
 	end
