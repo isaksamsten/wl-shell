@@ -1596,3 +1596,58 @@ fn glass_has_a_rim() {
     let top = px(&img, 20, 0);
     assert!(top[2] > 0 && top[0] == 0 && top[1] == 0, "{top:?}");
 }
+
+/// A box alone (`Node::alone`), painted where the whole box is, is the
+/// whole box's background: what a growing item's layer shows under its
+/// contents.
+#[test]
+fn a_box_alone_is_its_background() {
+    let tree = with(
+        sized(
+            Node::new(Kind::Box {
+                variant: Some(BoxVariant::Glass),
+            })
+            .with_children(vec![text("Downloads", TextStyle::Title)]),
+            120.0,
+            80.0,
+        ),
+        |n| {
+            n.look.radius = Some(18.0);
+            n.hover = Some(Look {
+                background: Some(Color::Rgba(0xff0000ff)),
+                ..Look::default()
+            });
+            n.key = Some("panel".into());
+        },
+    );
+    let alone = tree.alone(120.0, 80.0);
+    assert!(alone.children.is_empty() && alone.key.is_none() && alone.hover.is_none());
+    let picture = picture();
+    let paint = |tree: &Node| {
+        let req = Request {
+            glass: Some(ui::Glass {
+                image: picture.clone(),
+                size: (240.0, 120.0),
+                at: (40.0, 20.0),
+                align: (0.0, 0.0),
+            }),
+            ..Request::new(
+                Arc::new(tree.clone()),
+                ui::Bounds::Content {
+                    max_w: 240.0,
+                    max_h: 120.0,
+                },
+                2,
+                theme(),
+            )
+        };
+        ui::render(&req, &mut Text::new(), &mut Fake).image
+    };
+    let (whole, boxed) = (paint(&tree), paint(&alone));
+    assert_eq!((whole.width, whole.height), (boxed.width, boxed.height));
+    // Below the title, every pixel the same.
+    let row = (whole.width * 4) as usize;
+    let below = 50 * 2 * row;
+    assert_eq!(whole.data[below..], boxed.data[below..]);
+    assert_ne!(whole.data[..below], boxed.data[..below], "the title");
+}

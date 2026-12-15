@@ -323,6 +323,8 @@ pub struct TreeView<P: Program> {
     /// With `set_keep_pixels`: the pixels of its buffers, and their
     /// serials (`Shot::serial`), by buffer.
     kept: Option<KeptMap>,
+    /// Held hovered from outside (`hold_hover`).
+    held: bool,
 }
 
 impl<P: Program> TreeView<P> {
@@ -389,6 +391,7 @@ impl<P: Program> TreeView<P> {
             own_frames: false,
             probe: false,
             kept: None,
+            held: false,
         })
     }
 
@@ -1389,6 +1392,37 @@ impl<P: Program> TreeView<P> {
         self.repaint(&before);
     }
 
+    /// Hold it hovered from outside, or let go (`on`): a desktop item
+    /// that is a drop target, while a moved item is over it. Its first
+    /// node that takes the pointer (its outermost) is hovered and every
+    /// canvas with `hover` eases there; the pointer changes nothing
+    /// while it is held.
+    pub fn hold_hover(&mut self, on: bool) {
+        if on == self.held {
+            return;
+        }
+        self.held = on;
+        let before = self.state.clone();
+        self.state.hovered = match on {
+            true => (self.content.as_ref())
+                .and_then(|c| c.hits.iter().find(|h| h.enabled))
+                .map(|h| h.key.clone()),
+            false => None,
+        };
+        if self.player.set_hover(None, on, anim::now()) && before == self.state {
+            // Only canvases ease: they play from the next paint's tick.
+            return self.paint();
+        }
+        if before != self.state {
+            self.repaint(&before);
+        }
+    }
+
+    /// Whether it is held hovered (`hold_hover`).
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
     /// An actual key press, only called by a focused area.
     pub fn shortcut(&self, sym: Keysym, mods: Modifiers) -> Option<(String, PopupEvent)> {
         if self.frozen {
@@ -1425,7 +1459,7 @@ impl<P: Program> TreeView<P> {
         x: f32,
         y: f32,
     ) -> Option<(String, PopupEvent)> {
-        if self.frozen {
+        if self.frozen || self.held {
             return None;
         }
         let before = self.state.clone();

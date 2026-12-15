@@ -45,7 +45,8 @@
 //! hears where with `on_move(key, x, y, output)` (`moved`), and the next
 //! list says where it is from then on. Items also say how the app moves
 //! them from one list to the next (`Placed`: `animate`, `from`, `delay`,
-//! `parent`), and each list where those that went from it go
+//! `parent`, `grow`) and whether they are drop targets (`target`), and
+//! each list where those that went from it go
 //! (`Listed::leaving`); an item on a parent goes to its parent's output.
 
 use std::collections::{HashMap, HashSet};
@@ -149,6 +150,10 @@ pub struct Placed {
     pub delay: f64,
     /// The item it is on, and where on it.
     pub parent: Option<(String, (f64, f64))>,
+    /// Its root box grows out of its `from` (and shrinks back into it).
+    pub grow: bool,
+    /// A drop target: held hovered while a moved item is over it.
+    pub target: bool,
 }
 
 /// The items a placement shows on an output (`Widgets::items`).
@@ -439,6 +444,8 @@ impl Widgets {
             from: i.from.clone(),
             delay: i.delay as f64 / 1000.0,
             parent: (i.parent.clone()).map(|p| (p, i.offset)),
+            grow: i.grow,
+            target: i.target,
         };
         let listed = |items: Vec<Placed>| Listed {
             generation: *generation,

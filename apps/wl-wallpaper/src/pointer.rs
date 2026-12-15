@@ -13,7 +13,9 @@
 //!
 //! A left press on a movable item, where it may start a move, becomes a
 //! move once the pointer goes `MOVE_START` from it: then its release is
-//! no click. Until then, a release is a click, as without moving.
+//! no click. Until then, a release is a click, as without moving. While
+//! it moves, the drop target its center is over (`target_at`) is held
+//! hovered (`hold`), until the center leaves it or the move ends.
 
 use smithay_client_toolkit::seat::pointer::AxisScroll;
 
@@ -78,6 +80,8 @@ pub struct Pointer {
     /// The wheel's travel over a widget not yet a step: sideways, and
     /// down (negative: the other way).
     wheel: Option<(DeskId, f64, f64)>,
+    /// The drop target held hovered while an item moves over it.
+    held: Option<DeskId>,
 }
 
 impl Pointer {
@@ -167,6 +171,17 @@ impl Pointer {
         }
     }
 
+    /// A moved item's center is over the drop target `target` now (None:
+    /// none, or the move ended): the one to hold hovered from now, and
+    /// the one to let go, where that changed.
+    pub fn hold(&mut self, target: Option<DeskId>) -> (Option<DeskId>, Option<DeskId>) {
+        if self.held == target {
+            return (None, None);
+        }
+        let gone = std::mem::replace(&mut self.held, target.clone());
+        (target, gone)
+    }
+
     /// The pointer left the wallpaper: the widget it was over (its hover
     /// ends), whether a button was held on it (the press is off), and
     /// whether that moved an item (the move ends where it is).
@@ -245,6 +260,15 @@ pub fn pick(targets: &[(bool, crate::desktop::Rect)], x: f64, y: f64) -> Option<
             .rev()
             .filter(|&k| !targets[k].0)
             .find(hit)
+    })
+}
+
+/// Which of `targets` (drop targets, where they are, in stacking order)
+/// a moved item centered at (`x`, `y`) is over: the topmost.
+pub fn target_at(targets: &[crate::desktop::Rect], (x, y): (f64, f64)) -> Option<usize> {
+    (0..targets.len()).rev().find(|&k| {
+        let r = targets[k];
+        x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
     })
 }
 
@@ -429,6 +453,29 @@ mod tests {
         p.press(item("a"), BTN_LEFT, true, (0.0, 0.0), true);
         p.drag((20.0, 0.0));
         assert_eq!(p.left(), Some((item("a"), true, true)));
+    }
+
+    #[test]
+    fn a_target_is_held_while_a_moved_item_is_over_it() {
+        let pin = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let folder = Rect::new(50.0, 50.0, 80.0, 80.0);
+        let targets = [pin, folder];
+        // The topmost under the center; none beside them.
+        assert_eq!(target_at(&targets, (20.0, 20.0)), Some(0));
+        assert_eq!(target_at(&targets, (60.0, 60.0)), Some(1));
+        assert_eq!(target_at(&targets, (300.0, 20.0)), None);
+        let mut p = Pointer::default();
+        assert_eq!(p.hold(Some(item("pin"))), (Some(item("pin")), None));
+        // Still over it: nothing changes.
+        assert_eq!(p.hold(Some(item("pin"))), (None, None));
+        // On to another: that one is held, the first let go.
+        assert_eq!(
+            p.hold(Some(item("folder"))),
+            (Some(item("folder")), Some(item("pin")))
+        );
+        // Off it (or the move ends): let go.
+        assert_eq!(p.hold(None), (None, Some(item("folder"))));
+        assert_eq!(p.hold(None), (None, None));
     }
 
     #[test]

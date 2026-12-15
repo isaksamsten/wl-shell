@@ -419,6 +419,17 @@ fn desktop_item_motion() {
                }
              elseif mode == 'at' then
                return ui.items { { key = 'a', at = { 1, 2 }, tree = t } }
+             elseif mode == 'grow' then
+               return ui.items {
+                 { key = 'pin', target = true, tree = t },
+                 { key = 'panel', grow = true, from = 'pin', tree = ui.box { variant = 'glass', t } },
+               }
+             elseif mode == 'grow-from' then
+               return ui.items { { key = 'a', grow = true, from = { 0, 12 }, tree = ui.box { t } } }
+             elseif mode == 'grow-box' then
+               return ui.items { { key = 'a', tree = t }, { key = 'b', grow = true, from = 'a', tree = t } }
+             elseif mode == 'target' then
+               return ui.items { { key = 'a', target = 1, tree = t } }
              end
              local a, w = f.items.p, f.widgets['DP-1'] and f.widgets['DP-1'][1]
              local seen = a and string.format('%g,%g,%g,%g/%g,%g', a.rect.x, a.rect.y, a.rect.w, a.rect.h, a.area.w, a.area.h) or 'none'
@@ -499,11 +510,27 @@ fn desktop_item_motion() {
         };
         assert_eq!(leaving, want, "{mode}");
     }
+    // Growing out of another item, and drop targets.
+    set("grow");
+    let Ok(Reply::DesktopItems(items, _)) = ask(RequestKind::Desktop(frame.clone())) else {
+        panic!("no items");
+    };
+    assert!(items[0].target && !items[0].grow);
+    assert!(items[1].grow && !items[1].target);
     // Errors name the item.
     for (mode, want) in [
         ("orphan", "items[2].parent: no item \"z\""),
         ("cycle", "items[1].parent: \"a\" is placed on itself"),
         ("at", "items[1].at: only with a parent"),
+        (
+            "grow-from",
+            "items[1].grow: needs `from` to be an item's key",
+        ),
+        (
+            "grow-box",
+            "items[2].grow: its tree's root must be a ui.box",
+        ),
+        ("target", "items[1].target: expected a boolean"),
     ] {
         set(mode);
         let err = ask(RequestKind::Desktop(frame.clone())).unwrap_err();

@@ -84,6 +84,20 @@
 //! every change a jump. The frame tells the plugin where its items rest
 //! (`frame.items[key].rect`, `area`) and where the anchored widgets are
 //! (`frame.widgets`), from the area's corner.
+//!
+//! Growing: an item that `grow`s (out of its `from`, an item) has its
+//! root box alone painted on every step it moves, on a layer of its own
+//! under its tree (`GrowLayer`, `grow_layers`), at the size it shows at,
+//! with the glass where it is; its tree, painted once at its own size,
+//! is hidden meanwhile and fades in over the box once it rests
+//! (`Growth`), and the layer goes. Leaving, its tree fades out first and
+//! the box shrinks. This is the only motion that paints.
+//!
+//! Drop targets: while an item is moved, the item that is a `target`
+//! under its center (of its placement, not on it) is held hovered
+//! (`hold_target`, `TreeView::hold_hover`), without the plugin. An item
+//! on a parent that the user moves leaves it until the next list: it is
+//! where it was dropped, and in nobody's way.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -176,6 +190,11 @@ struct Desk {
     drawn: Option<(desktop::Rect, f64)>,
     flight: Option<(desktop::Rect, f64)>,
     was_flying: bool,
+    /// A growing item (`Item::growth`): how opaque its tree is over its
+    /// box (None: as its motion says), and its box alone, painted where
+    /// it shows on every step (`grow_layers`).
+    veil: Option<f64>,
+    layer: Option<GrowLayer>,
     /// Whether it is seen, from its frame callbacks; kept from one view
     /// to the next, as its plugin was told.
     seen: Seen,
@@ -210,12 +229,91 @@ struct Item {
     from: Option<wl_shell_lua::Toward>,
     delay: f64,
     parent: Option<(String, (f64, f64))>,
+    /// Its root box grows out of its `from` (`grow`), and it is a drop
+    /// target (`target`).
+    grow: bool,
+    target: bool,
     /// Its motion, once it was shown: in its parent's space (from the
     /// parent's top left corner) if it has one, else on the output.
     motion: Option<Motion>,
     /// It went from its list and is on its way out: no input, not in
     /// `frame.items`, gone once its motion ends.
     leaving: bool,
+    /// A growing item, while its box moves or its tree fades over it.
+    growth: Option<Growth>,
+}
+
+/// How long a growing item's tree takes to fade in over its box once
+/// that is there, and out before it shrinks, seconds.
+const GROW_FADE: f64 = 0.15;
+
+/// Where a growing item (`grow`) is: its box alone moves (on its layer,
+/// painted on every step), its tree hidden; at rest, its tree fades in
+/// over the box; leaving, it fades out before the box shrinks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Growth {
+    Flying,
+    In(Instant),
+    Out(Instant),
+}
+
+impl Growth {
+    /// How opaque the tree is at `now`.
+    fn veil(self, now: Instant) -> f64 {
+        let t =
+            |at: Instant| (now.saturating_duration_since(at).as_secs_f64() / GROW_FADE).min(1.0);
+        match self {
+            Growth::Flying => 0.0,
+            Growth::In(at) => t(at),
+            Growth::Out(at) => 1.0 - t(at),
+        }
+    }
+
+    /// Fading in from as opaque as `veil` is now.
+    fn fade_in(veil: f64, now: Instant) -> Growth {
+        Growth::In(before(now, veil.clamp(0.0, 1.0) * GROW_FADE))
+    }
+
+    /// Fading out from as opaque as `veil` is now.
+    fn fade_out(veil: f64, now: Instant) -> Growth {
+        Growth::Out(before(now, (1.0 - veil.clamp(0.0, 1.0)) * GROW_FADE))
+    }
+
+    /// The next step of an item that grows: whether it leaves, and
+    /// whether its motion is at rest (after this step). None: it shows
+    /// as any item.
+    fn step(was: Option<Growth>, leaving: bool, settled: bool, now: Instant) -> Option<Growth> {
+        let done = |at: Instant| now.saturating_duration_since(at).as_secs_f64() >= GROW_FADE;
+        match (was, leaving) {
+            (Some(Growth::Out(at)), true) if done(at) => Some(Growth::Flying),
+            (Some(g @ Growth::Out(_)), true) => Some(g),
+            (_, true) => Some(Growth::Flying),
+            (_, false) if !settled => Some(Growth::Flying),
+            (None, false) => None,
+            (Some(Growth::Flying), false) => Some(Growth::In(now)),
+            // Back before it went: in again from where it is.
+            (Some(g @ Growth::Out(_)), false) => Some(Growth::fade_in(g.veil(now), now)),
+            (Some(Growth::In(at)), false) if done(at) => None,
+            (Some(g @ Growth::In(_)), false) => Some(g),
+        }
+    }
+}
+
+/// `seconds` before `now`.
+fn before(now: Instant, seconds: f64) -> Instant {
+    now.checked_sub(Duration::from_secs_f64(seconds.max(0.0)))
+        .unwrap_or(now)
+}
+
+/// A growing item's box alone (`ui::Node::alone`), on a subsurface of
+/// its own under the item's tree: painted (on the worker) at the size
+/// it shows at, with the glass where it is, so the glass never swims.
+struct GrowLayer {
+    view: TreeView<WlWallpaper>,
+    /// The root it is on.
+    parent: WlSurface,
+    /// What it was last painted for: its size, and where it was.
+    painted: Option<desktop::Rect>,
 }
 
 /// An output with a wallpaper: its surface, and its backdrop's.
@@ -1105,6 +1203,13 @@ impl WlWallpaper {
                 rendered,
             } => {
                 for (key, d) in views {
+                    // A growing item's box: only presented, on its way.
+                    if let Some(layer) = &mut d.layer
+                        && layer.view.ui_ready(tag, &request, &rendered).is_some()
+                    {
+                        self.redraw = true;
+                        break;
+                    }
                     let Some(view) = &mut d.view else { continue };
                     let Some(whole) = view.ui_ready(tag, &request, &rendered) else {
                         continue;
@@ -1252,8 +1357,11 @@ impl WlWallpaper {
                         from: placed.from.clone(),
                         delay: placed.delay,
                         parent: placed.parent.clone(),
+                        grow: placed.grow,
+                        target: placed.target,
                         motion: None,
                         leaving: false,
+                        growth: None,
                     });
                     // A newer list says where it is now.
                     if item.generation != generation {
@@ -1282,6 +1390,8 @@ impl WlWallpaper {
                     item.from = placed.from;
                     item.delay = placed.delay;
                     item.parent = placed.parent;
+                    item.grow = placed.grow;
+                    item.target = placed.target;
                     item.leaving = false;
                     mine.push(d);
                 }
@@ -1296,19 +1406,23 @@ impl WlWallpaper {
                         self.sizes.get(&id).copied()
                     })
                     .collect();
-                // Those on a parent (unless the user moves them) are put
-                // there after the others are placed, and aren't in their
-                // way.
+                // Those on a parent (unless the user moves them, or
+                // dropped them till a newer list) are put there after
+                // the others are placed, and aren't in their way.
                 let parents: Vec<Option<(usize, (f64, f64))>> = (mine.iter())
                     .map(|d| {
                         let i = item(d);
-                        let (key, at) = i.parent.as_ref().filter(|_| i.moving.is_none())?;
+                        let free = i.moving.is_some() || i.dropped.is_some();
+                        let (key, at) = i.parent.as_ref().filter(|_| !free)?;
                         let k = mine.iter().position(|o| item(o).key == *key)?;
                         Some((k, *at))
                     })
                     .collect();
-                let wants: Vec<items::Want> = (mine.iter().zip(&sizes).zip(&parents))
-                    .map(|((d, &size), parent)| {
+                // One on a parent that the user moves (or dropped) is
+                // where the pointer has it, and in nobody's way either.
+                let mut loose = Vec::new();
+                let wants: Vec<items::Want> = (mine.iter().zip(&sizes).zip(&parents).enumerate())
+                    .map(|(k, ((d, &size), parent))| {
                         let i = item(d);
                         let at = match (i.moving, size) {
                             (Some((_, now)), Some((w, h))) => Some(items::fractions(
@@ -1317,12 +1431,17 @@ impl WlWallpaper {
                             )),
                             _ => i.dropped.or(i.at),
                         };
-                        match parent {
-                            Some(_) => items::Want {
-                                size: None,
-                                at: None,
-                            },
-                            None => items::Want { size, at },
+                        let unplaced = items::Want {
+                            size: None,
+                            at: None,
+                        };
+                        match (parent, &i.parent, size, at) {
+                            (Some(_), ..) => unplaced,
+                            (None, Some(_), Some(size), Some(at)) => {
+                                loose.push((k, items::rect_at(area, size, at)));
+                                unplaced
+                            }
+                            _ => items::Want { size, at },
                         }
                     })
                     .collect();
@@ -1334,6 +1453,9 @@ impl WlWallpaper {
                     .map(|(_, r)| *r)
                     .collect();
                 let mut rects = items::place(area, a.anchor, gap, &wants, &around);
+                for (k, r) in loose {
+                    rects[k] = Some(r);
+                }
                 items::place_children(area, &mut rects, &parents, &sizes);
                 // Where those in this list rest, for those that leave to
                 // one.
@@ -1422,6 +1544,7 @@ impl WlWallpaper {
             && (self.desk(&desk)).is_none_or(|d| d.item.as_ref().is_some_and(|i| i.leaving))
         {
             self.pointer.stop_move();
+            self.hold_target(None);
         }
     }
 
@@ -1686,6 +1809,107 @@ impl WlWallpaper {
         }
     }
 
+    /// The boxes of output `i`'s growing items (`Growth`): made when one
+    /// starts to grow (on its root, under its tree), painted on the
+    /// worker at the size it shows at now with the glass where it is
+    /// (so the glass never swims), and dropped once its tree is in. True
+    /// if one went: its subsurface goes with the next commit.
+    fn grow_layers(&mut self, core: &Core<Self>, i: usize) -> bool {
+        let Some(assets) = self.assets.clone() else {
+            return false;
+        };
+        let config = &self.config;
+        let out = &mut self.outs[i];
+        if !(out.desks.iter()).any(|d| d.veil.is_some() || d.layer.is_some()) {
+            return false;
+        }
+        let wall = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper);
+        let picture = (wall.and_then(|w| w.staged.as_ref().map(|st| &st.shown).or(w.shown())))
+            .and_then(|s| s.buffer.glass.clone());
+        let size = wall.and_then(|w| w.size).map(|(w, h)| (w as f32, h as f32));
+        let animations = config.widgets.animations;
+        let mut gone = false;
+        for d in &mut out.desks {
+            let shows = match (&d.item, &d.parent, d.drawn, d.veil) {
+                (Some(item), Some(parent), Some((r, _)), Some(_)) => Some((item, parent, r)),
+                _ => None,
+            };
+            let Some((item, parent, r)) = shows else {
+                gone |= d.layer.take().is_some();
+                continue;
+            };
+            // In whole pixels, so a box that moves less than one isn't
+            // painted again.
+            let rect = desktop::Rect::new(
+                r.x.round(),
+                r.y.round(),
+                r.w.round().max(1.0),
+                r.h.round().max(1.0),
+            );
+            if d.layer
+                .as_ref()
+                .is_some_and(|l| l.painted == Some(rect) && l.parent == *parent)
+            {
+                continue;
+            }
+            let theme = config.ui_theme(d.scheme.unwrap_or(Scheme::Dark));
+            let tree = Arc::new(item.tree.alone(rect.w as f32, rect.h as f32));
+            let glass = match (d.glass, &picture, size) {
+                (true, Some(image), Some(size)) => Some(ui::Glass {
+                    image: image.clone(),
+                    size,
+                    at: (rect.x as f32, rect.y as f32),
+                    align: (0.0, 0.0),
+                }),
+                _ => None,
+            };
+            let max = (
+                rect.w.max(d.laid.bound.0) as f32,
+                rect.h.max(d.laid.bound.1) as f32,
+            );
+            match &mut d.layer {
+                Some(l) => {
+                    if l.parent != *parent {
+                        l.view.attach(parent);
+                        l.parent = parent.clone();
+                        out.restack = true;
+                    }
+                    l.view.set_theme(theme);
+                    l.view.set_max(max);
+                    l.view.set_scale(out.scale);
+                    l.view.set_glass(glass);
+                    l.view.set_tree(tree);
+                    l.painted = Some(rect);
+                }
+                None => {
+                    let style = TreeStyle {
+                        theme,
+                        app: None,
+                        radius: 0.0,
+                        max,
+                        animations,
+                        initially_armed: true,
+                        glass,
+                    };
+                    let g = core.g.clone();
+                    match TreeView::new(g, assets.clone(), &core.qh, tree, style, out.scale) {
+                        Ok(mut view) => {
+                            view.attach(parent);
+                            d.layer = Some(GrowLayer {
+                                view,
+                                parent: parent.clone(),
+                                painted: Some(rect),
+                            });
+                            out.restack = true;
+                        }
+                        Err(e) => warn!("{}: {e}", d.instance),
+                    }
+                }
+            }
+        }
+        gone
+    }
+
     /// Show output `i`'s widgets as painted (and `gone`: one went), in
     /// one commit of its root with where they take the pointer; with
     /// the wallpaper staged for them once they are drawn for it (until
@@ -1694,14 +1918,19 @@ impl WlWallpaper {
     /// wallpaper shown. Then watch whether they are seen.
     fn present_out(&mut self, core: &Core<Self>, i: usize, gone: bool) {
         let animations = self.config.widgets.animations;
+        if !(self.outs[i].surfaces.iter()).any(|s| s.kind == Kind::Wallpaper) {
+            return;
+        }
+        // Items in flight: where they are now. The pointer finds them
+        // only at rest, and the input region waits till all are. Growing
+        // ones' boxes are painted where they are.
+        let (flying, flown) = fly(&mut self.outs[i], animations, Instant::now());
+        let layered = self.grow_layers(core, i);
         let out = &mut self.outs[i];
         let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
             return;
         };
-        // Items in flight: where they are now. The pointer finds them
-        // only at rest, and the input region waits till all are.
-        let (flying, flown) = fly(out, animations, Instant::now());
-        let gone = gone || flown;
+        let gone = gone || flown || layered;
         let surface = &mut out.surfaces[j];
         let root = surface.surface().clone();
         // The dashboard's root, how its widgets show now, and whether
@@ -2106,6 +2335,7 @@ impl WlWallpaper {
     fn drag(&mut self, id: &DeskId, drag: pointer::Drag) {
         let Some(d) = self.desk(id) else {
             self.pointer.stop_move();
+            self.hold_target(None);
             return;
         };
         let rect = d.laid.rect;
@@ -2156,13 +2386,48 @@ impl WlWallpaper {
         if start {
             self.dirty = true;
         }
+        self.hold_target(Some(id));
         self.redraw = true;
+    }
+
+    /// The drop target under the center of item `moving` as it is now
+    /// (None: no move), among its placement's other items that are
+    /// targets (not those on it), is held hovered; the one it left is
+    /// let go. Nothing asks the plugin.
+    fn hold_target(&mut self, moving: Option<&DeskId>) {
+        let target = moving.and_then(|id| {
+            let out = self.outs.iter().find(|o| o.key == id.0)?;
+            let k = (out.desks.iter()).position(|d| desk_id(&out.key, d) == *id)?;
+            let r = out.desks[k].laid.rect;
+            let center = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let on_it = descendants(&out.desks, k);
+            let targets: Vec<(usize, desktop::Rect)> = (out.desks.iter().enumerate())
+                .filter(|&(j, d)| j != k && !on_it.contains(&j) && d.name == out.desks[k].name)
+                .filter(|(_, d)| d.item.as_ref().is_some_and(|i| i.target) && d.still())
+                .filter_map(|(j, d)| Some((j, d.shown()?)))
+                .collect();
+            let rects: Vec<desktop::Rect> = targets.iter().map(|(_, r)| *r).collect();
+            let n = pointer::target_at(&rects, center)?;
+            Some(desk_id(&out.key, &out.desks[targets[n].0]))
+        });
+        let (hold, gone) = self.pointer.hold(target);
+        for (id, on) in [(gone, false), (hold, true)] {
+            if let Some(view) = id
+                .and_then(|id| self.desk(&id))
+                .and_then(|d| d.view.as_mut())
+            {
+                view.hold_hover(on);
+                self.redraw = true;
+            }
+        }
     }
 
     /// The move of item `id` ends: it stays where it is (until the next
     /// list says otherwise), measured there; with `tell`, its plugin
     /// hears `on_move`.
     fn end_move(&mut self, id: &DeskId, tell: bool) {
+        // What it was over is let go.
+        self.hold_target(None);
         let Some(d) = self.desk(id) else {
             return;
         };
@@ -2616,6 +2881,8 @@ fn new_desk(name: &str, laid: Laid) -> Desk {
         drawn: None,
         flight: None,
         was_flying: false,
+        veil: None,
+        layer: None,
         seen: Seen::default(),
         id: next_tag(),
     }
@@ -2660,7 +2927,16 @@ fn leave(
         };
         m.shift(x, y);
     }
-    m.retarget(to, 0.0, item.delay);
+    // A growing item's tree fades out over its box first, which then
+    // shrinks.
+    let mut delay = item.delay;
+    if item.grow && item.growth != Some(Growth::Flying) {
+        let now = Instant::now();
+        let veil = item.growth.map_or(1.0, |g| g.veil(now));
+        item.growth = Some(Growth::fade_out(veil, now));
+        delay += veil * GROW_FADE;
+    }
+    m.retarget(to, 0.0, delay);
     item.leaving = true;
     item.moving = None;
     true
@@ -2691,6 +2967,7 @@ fn fly(out: &mut Out, animations: bool, now: Instant) -> (bool, bool) {
     order.sort_by_key(|&k| depth(k));
     let corner = |r: desktop::Rect| (r.x, r.y);
     let mut shown: Vec<Option<(desktop::Rect, f64)>> = vec![None; n];
+    let mut veils: Vec<Option<f64>> = vec![None; n];
     let mut moving = false;
     for k in order {
         // Where it rests (in its space), and where it starts if it
@@ -2752,6 +3029,13 @@ fn fly(out: &mut Out, animations: bool, now: Instant) -> (bool, bool) {
             m.advance(dt);
             moving |= !m.settled();
         }
+        // A growing item's box moves, its tree over it once it rests.
+        i.growth = match i.grow && animations {
+            true => Growth::step(i.growth, i.leaving, m.settled(), now),
+            false => None,
+        };
+        veils[k] = i.growth.map(|g| g.veil(now));
+        moving |= i.growth.is_some();
         // Where it shows: on its parent, where that shows.
         let (r, alpha) = m.now();
         shown[k] = match parents[k] {
@@ -2759,10 +3043,11 @@ fn fly(out: &mut Out, animations: bool, now: Instant) -> (bool, bool) {
             Some(p) => shown[p].map(|(pr, _)| (motion::moved(r, corner(pr)), alpha)),
         };
     }
-    for (d, shown) in out.desks.iter_mut().zip(shown) {
+    for ((d, shown), veil) in out.desks.iter_mut().zip(shown).zip(veils) {
         if d.item.is_some() {
             d.drawn = shown;
             d.flight = shown.filter(|&(r, a)| !(motion::same(r, d.laid.rect) && a >= 1.0));
+            d.veil = veil;
         }
     }
     // Faded out: gone.
@@ -2859,6 +3144,11 @@ fn restack(desks: &[Desk], wall: &WlSurface, bottom: &WlSurface, dash: Option<&D
     }
     for (root, mut below) in roots {
         for d in desks.iter().filter(|d| d.parent.as_ref() == Some(&root)) {
+            // A growing item's box under its tree.
+            let layer = (d.layer.as_ref()).filter(|l| l.parent == root);
+            if let Some(top) = layer.and_then(|l| l.view.stack_above(&below)) {
+                below = top;
+            }
             if let Some(top) = d.view.as_ref().and_then(|v| v.stack_above(&below)) {
                 below = top;
             }
@@ -2894,12 +3184,40 @@ fn present_desks(
         if only.is_some_and(|o| o != parent) {
             continue;
         }
+        let dashed = dash.filter(|s| s.root == *parent);
+        // A growing item's box, where it shows now, under its tree: its
+        // last paint scaled there till the next is in.
+        if let (Some(layer), Some((r, alpha))) = (&mut d.layer, d.drawn)
+            && let Some(size) = layer.view.size()
+        {
+            let at = (r.x, r.y);
+            let (sx, sy) = (r.w / size.0, r.h / size.1);
+            let scaled = |q: UiRect| {
+                UiRect::new(
+                    at.0 + (q.x - at.0) * sx,
+                    at.1 + (q.y - at.1) * sy,
+                    q.w * sx,
+                    q.h * sy,
+                )
+            };
+            match dashed {
+                Some(s) => {
+                    let center = (at.0 + r.w / 2.0, at.1 + r.h / 2.0);
+                    let zoom = |q| dashboard::zoom(scaled(q), center, s.scale);
+                    layer.view.present(at, &zoom, s.alpha * alpha.max(1e-3));
+                    on_dash = true;
+                }
+                None => {
+                    layer.view.present(at, &scaled, alpha.max(1e-3));
+                    on_wall = true;
+                }
+            }
+        }
         let Some(view) = &mut d.view else { continue };
         let Some(size) = view.size() else { continue };
         if d.glass && (d.glass_wait || !view.ready()) {
             continue;
         }
-        let dashed = dash.filter(|s| s.root == *parent);
         // An item is where its box is (or where it flies); a widget at
         // its box's anchored side.
         let at = match &d.item {
@@ -2915,15 +3233,17 @@ fn present_desks(
             continue;
         }
         let moving = dashed.is_some_and(|s| s.moving);
-        let flying = d.flight.is_some();
+        let flying = d.flight.is_some() || d.veil.is_some();
         if all || moving || d.dirty || d.at != Some(at) || flying || d.was_flying {
             view.want_frame();
             // In flight: its buffer scaled to where it is now, and faded
-            // (never quite out, so its frame callbacks still come).
-            let (sx, sy, fade) = match d.flight {
-                Some((r, alpha)) => (r.w / size.0, r.h / size.1, alpha.max(1e-3)),
+            // (never quite out, so its frame callbacks still come); over
+            // a growing box, as far as it has faded in.
+            let (sx, sy, alpha) = match d.flight {
+                Some((r, alpha)) => (r.w / size.0, r.h / size.1, alpha),
                 None => (1.0, 1.0, 1.0),
             };
+            let fade = (alpha * d.veil.unwrap_or(1.0)).max(1e-3);
             let scaled = |r: UiRect| {
                 UiRect::new(
                     at.0 + (r.x - at.0) * sx,
@@ -3018,10 +3338,14 @@ fn commit_dash(
     true
 }
 
-/// The root was committed: the widgets' replaced buffers go.
+/// The root was committed: the widgets' replaced buffers go (and those
+/// of growing items' boxes).
 fn flush_desks(desks: &mut [Desk]) {
-    for view in desks.iter_mut().filter_map(|d| d.view.as_mut()) {
-        view.flush();
+    for d in desks {
+        let layer = d.layer.as_mut().map(|l| &mut l.view);
+        for view in d.view.as_mut().into_iter().chain(layer) {
+            view.flush();
+        }
     }
 }
 
@@ -3182,6 +3506,44 @@ mod tests {
         assert!(has_glass(
             &ui::Node::new(NodeKind::Col).with_children(vec![card, glass])
         ));
+    }
+
+    /// A growing item: its box flies with its tree hidden, then the tree
+    /// fades in over it; leaving, it fades out first, then the box
+    /// flies; brought back mid-way, it turns around from where it is.
+    #[test]
+    fn growing() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let step = Growth::step;
+        // At rest without growing: nothing.
+        assert_eq!(step(None, false, true, at(0)), None);
+        // Coming in: its box flies.
+        let g = step(None, false, false, at(0));
+        assert_eq!(g, Some(Growth::Flying));
+        assert_eq!(g.unwrap().veil(at(0)), 0.0);
+        // There: the tree fades in, then it is an item like any other.
+        let g = step(g, false, true, at(300));
+        assert_eq!(g, Some(Growth::In(at(300))));
+        assert!((g.unwrap().veil(at(375)) - 0.5).abs() < 1e-9);
+        assert_eq!(step(g, false, true, at(375)), g);
+        assert_eq!(step(g, false, true, at(450)), None);
+        // Springing somewhere else (a new size): the box again.
+        assert_eq!(step(None, false, false, at(500)), Some(Growth::Flying));
+        // Leaving half faded in: out from there, then the box flies.
+        let out = Growth::fade_out(0.5, at(600));
+        assert!((out.veil(at(600)) - 0.5).abs() < 1e-9);
+        assert_eq!(step(Some(out), true, false, at(650)), Some(out));
+        assert_eq!(step(Some(out), true, false, at(700)), Some(Growth::Flying));
+        // Brought back while fading out: in again from where it is.
+        let back = step(Some(out), false, true, at(625)).unwrap();
+        assert!(matches!(back, Growth::In(_)));
+        assert!((back.veil(at(625)) - out.veil(at(625))).abs() < 1e-6);
+        // Leaving mid-flight: it flies on.
+        assert_eq!(
+            step(Some(Growth::Flying), true, false, at(0)),
+            Some(Growth::Flying)
+        );
     }
 
     #[test]

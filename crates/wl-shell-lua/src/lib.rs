@@ -46,7 +46,7 @@
 //!   ([`DesktopItem`], [`Reply::DesktopItems`]), which the user may move
 //!   (`on_move(key, x, y, output)`, [`RequestKind::DesktopMove`]) and the
 //!   host moves on springs between lists (`animate`, `from`, `parent`,
-//!   [`Leaving`]); its
+//!   `grow`, [`Leaving`]), some of them drop targets (`target`); its
 //!   nodes hear their events ([`RequestKind::DesktopInteraction`]), and
 //!   the widget clicks and the wheel outside them (`on_click(button,
 //!   output, item)`, [`RequestKind::DesktopClick`]; `on_scroll(dir,

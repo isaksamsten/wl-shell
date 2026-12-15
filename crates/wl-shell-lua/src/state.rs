@@ -771,6 +771,8 @@ impl State {
                     )));
                 }
             };
+            let grow = flag("grow")?;
+            let target = flag("target")?;
             let tree = match t.raw_get::<Value>("tree")? {
                 Value::Nil | Value::Boolean(false) => {
                     return Err(e(format!("items[{n}].tree: required")));
@@ -782,6 +784,19 @@ impl State {
                     tree
                 }
             };
+            if grow {
+                if !matches!(from, Some(Toward::Item(_))) {
+                    return Err(e(format!(
+                        "items[{n}].grow: needs `from` to be an item's key (what it grows from)"
+                    )));
+                }
+                if !matches!(tree.kind, crate::ui::Kind::Box { .. }) {
+                    return Err(e(format!(
+                        "items[{n}].grow: its tree's root must be a ui.box (got {})",
+                        tree.kind.name()
+                    )));
+                }
+            }
             items.push(DesktopItem {
                 key,
                 output,
@@ -793,6 +808,8 @@ impl State {
                 delay,
                 parent,
                 offset,
+                grow,
+                target,
             });
         }
         check_parents(&items).map_err(e)?;

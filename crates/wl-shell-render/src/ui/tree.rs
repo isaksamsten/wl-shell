@@ -791,6 +791,19 @@ impl Node {
             || self.children.iter().any(|c| c.shows_image(src))
     }
 
+    /// Only this node's own box, `w` x `h`: its kind and look (fill,
+    /// glass, rim, border, radius), without children, padding, hover,
+    /// key or handlers. Painted where the whole node would be, it is
+    /// exactly what is under its contents: wl-wallpaper paints a growing
+    /// item's box this way on every frame while it grows.
+    pub fn alone(&self, w: f32, h: f32) -> Node {
+        let mut n = Node::new(self.kind.clone());
+        n.look = self.look;
+        n.layout.width = Some(Length::Px(w.max(1.0)));
+        n.layout.height = Some(Length::Px(h.max(1.0)));
+        n
+    }
+
     pub fn text(text: impl Into<String>) -> Self {
         Node::new(Kind::Text {
             text: text.into(),

@@ -174,6 +174,13 @@ pub struct DesktopItem {
     pub parent: Option<String>,
     /// Where it is on its parent, logical pixels (`at = {x, y}`).
     pub offset: (f64, f64),
+    /// With `from` an item's key: its root box grows from that item's
+    /// rect (the host paints the box alone while it moves, and its
+    /// contents fade in once it is there).
+    pub grow: bool,
+    /// A drop target: held at its hover while a moved item's center is
+    /// over it.
+    pub target: bool,
 }
 
 impl DesktopItem {
@@ -190,6 +197,8 @@ impl DesktopItem {
             delay: 0,
             parent: None,
             offset: (0.0, 0.0),
+            grow: false,
+            target: false,
         }
     }
 }
