@@ -128,6 +128,7 @@ fn start(file: &Path, out: &Path) -> Recent {
     let send = Mutex::new(send);
     let settings = Settings {
         threads: 2,
+        dirs: vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
         ..Settings::default()
     };
     let rt = Runtime::new(settings, move |e| {

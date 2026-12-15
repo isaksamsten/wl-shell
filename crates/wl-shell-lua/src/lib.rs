@@ -25,8 +25,8 @@
 //!   `host` saying which host it is ([`Settings::host`]):
 //!   `redraw()`, `invalidate()`, `timer(ms, fn)`, `every(ms, fn)`,
 //!   `spawn(argv, {on_line, on_exit})`, `run(argv)`, `json.decode`,
-//!   `json.encode`, `read(path)`, `write(path, text)`, `clipboard(text)`,
-//!   `raise(app, title)`, `span(s)` and
+//!   `json.encode`, `read(path)`, `write(path, text)`, `list(path,
+//!   opts)`, `md5(s)`, `clipboard(text)`, `raise(app, title)`, `span(s)` and
 //!   `now()` (see `host.rs`), `watch(path, fn, opts)` (see `watch.rs`),
 //!   `app` (the app a widget backs, by its names, nil for a standalone
 //!   one; see [`AppInfo`]), the `dbus` client and services (see `dbus.rs`
@@ -92,6 +92,7 @@ mod caps;
 pub mod channel;
 mod dbus;
 mod host;
+mod md5;
 mod messages;
 pub mod modules;
 mod runtime;

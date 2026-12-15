@@ -10,7 +10,8 @@
 //! | `json.decode(s)` / `json.encode(v)` | JSON; `null` is `nil`.                                              |
 //! | `read(path)`                      | A file's text (`~/` expands), or nil and the error.                   |
 //! | `write(path, text)`               | Replaces a file's text (`~/` expands; folders are made), true or nil and the error. |
-//! | `list(path)`                      | A folder's entries by name (`name`, `kind`, `size`, `mtime`, `hidden`, `link`; `truncated`), or nil and the error. |
+//! | `list(path, {depth, hidden})`     | A folder's entries by `dir`, then name (`name`, `dir`, `depth`, `kind`, `size`, `mtime`, `hidden`, `link`; `truncated`), from subfolders down to `depth` (0–8; dot folders only if `hidden`, symlinked ones never), or nil and the error. |
+//! | `md5(s)`                          | The MD5 of `s`'s bytes as 32 lowercase hex digits (`md5.rs`), for thumbnail names. |
 //! | `clipboard(text)`                 | Copies `text`.                                                        |
 //! | `raise(app, title)`               | Brings the app's most recent window forward (one whose title contains `title`, if any). |
 //! | `span(s)`                         | Sets the tile's length along the dock: `'normal'`, `'wide'` or `'extra-wide'` (or `{horizontal = 'extra-wide', vertical = 'normal'}`). |
@@ -47,8 +48,10 @@ use crate::state::{BUS, HANDLERS, LOADED, PROCS, TIMERS, WATCHES, host};
 
 /// The largest file `read` reads.
 const MAX_READ: u64 = 16 << 20;
-/// The most entries `list` gives.
+/// The most entries `list` gives, from all its folders.
 const MAX_LIST: usize = 10_000;
+/// The deepest `list` goes into subfolders.
+const MAX_DEPTH: usize = 8;
 /// The shortest interval of `every`.
 const MIN_EVERY: u64 = 10;
 /// How often a process whose output closed is checked for its exit.
@@ -158,6 +161,10 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     ns.set("read", lua.create_function(read)?)?;
     ns.set("write", lua.create_function(write)?)?;
     ns.set("list", lua.create_function(list)?)?;
+    ns.set(
+        "md5",
+        lua.create_function(|_, s: mlua::LuaString| Ok(crate::md5::hex(&s.as_bytes())))?,
+    )?;
     ns.set(
         "raise",
         lua.create_function(|lua, (app, title): (String, Option<String>)| {
@@ -541,6 +548,10 @@ fn write(
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     name: String,
+    /// The folder it is in, below the one listed (`""` for that one).
+    dir: String,
+    /// How far below the folder listed it is: 0 in it.
+    depth: usize,
     /// `"file"`, `"dir"` or `"other"` (a broken link too).
     kind: &'static str,
     size: u64,
@@ -549,57 +560,132 @@ struct Entry {
     link: bool,
 }
 
-/// The entries of the folder at `path`, by name (bytes), at most `max`;
-/// and whether there were more. Links are followed for their kind, size
-/// and time.
-fn entries(path: &Path, max: usize) -> std::io::Result<(Vec<Entry>, bool)> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut names: Vec<std::ffi::OsString> = (std::fs::read_dir(path)?)
-        .filter_map(|e| e.ok().map(|e| e.file_name()))
-        .collect();
-    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    let truncated = names.len() > max;
-    names.truncate(max);
-    let entries = (names.into_iter())
-        .map(|name| {
-            let full = path.join(&name);
-            let link = std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink());
-            let meta = std::fs::metadata(&full).ok();
-            let kind = match &meta {
-                Some(m) if m.is_dir() => "dir",
-                Some(m) if m.is_file() => "file",
-                _ => "other",
-            };
-            let mtime = (meta.as_ref())
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0.0, |d| d.as_secs_f64());
-            Entry {
-                name: name.to_string_lossy().into_owned(),
-                kind,
-                size: meta.as_ref().map_or(0, |m| m.len()),
-                mtime,
-                link,
-            }
-        })
-        .collect();
-    Ok((entries, truncated))
+/// How `entries` walks.
+#[derive(Clone, Copy, Debug)]
+struct Walk {
+    /// The most entries, from all the folders.
+    max: usize,
+    /// How many levels of subfolders to go into.
+    depth: usize,
+    /// Whether dot folders are gone into.
+    hidden: bool,
 }
 
-/// `list(path)`: the folder's entries (`entries`) as a list of tables,
-/// with `truncated`; or nil and the error. Names and metadata only, as
-/// much as `read` may see.
-fn list(lua: &Lua, path: String) -> mlua::Result<(Option<Table>, Option<String>)> {
+/// The entries of the folder at `path` and its subfolders down to
+/// `walk.depth`, by folder, then by name (bytes), at most `walk.max`;
+/// and whether there were more. Links are followed for their kind, size
+/// and time, but symlinked folders are not gone into (no cycles); nor
+/// are dot folders, unless `walk.hidden`. A subfolder that can't be read
+/// is left out.
+fn entries(path: &Path, walk: Walk) -> std::io::Result<(Vec<Entry>, bool)> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    // Folders to read, by their path below `path`: popping the least
+    // gives the order of the result, as a folder's subfolders sort
+    // after it.
+    let mut pending = std::collections::BTreeMap::<Vec<u8>, usize>::new();
+    pending.insert(Vec::new(), 0);
+    let mut out = Vec::new();
+    while let Some((rel, depth)) = pending.pop_first() {
+        let folder = match rel.is_empty() {
+            true => path.to_path_buf(),
+            false => path.join(OsStr::from_bytes(&rel)),
+        };
+        let read = match std::fs::read_dir(&folder) {
+            Ok(read) => read,
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(_) => continue,
+        };
+        // The name, and whether it is a folder itself (not a link to one).
+        let mut names: Vec<(std::ffi::OsString, bool)> = read
+            .filter_map(|e| e.ok())
+            .map(|e| (e.file_name(), e.file_type().is_ok_and(|t| t.is_dir())))
+            .collect();
+        names.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let dir = String::from_utf8_lossy(&rel).into_owned();
+        for (name, is_dir) in names {
+            if out.len() >= walk.max {
+                return Ok((out, true));
+            }
+            let bytes = name.as_bytes();
+            if is_dir && depth < walk.depth && (walk.hidden || !bytes.starts_with(b".")) {
+                let mut sub = rel.clone();
+                if !sub.is_empty() {
+                    sub.push(b'/');
+                }
+                sub.extend_from_slice(bytes);
+                pending.insert(sub, depth + 1);
+            }
+            out.push(entry(&folder.join(&name), &name, &dir, depth));
+        }
+    }
+    Ok((out, false))
+}
+
+/// The entry for the file at `full`, named `name`, in `dir`.
+fn entry(full: &Path, name: &std::ffi::OsStr, dir: &str, depth: usize) -> Entry {
+    let link = std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink());
+    let meta = std::fs::metadata(full).ok();
+    let kind = match &meta {
+        Some(m) if m.is_dir() => "dir",
+        Some(m) if m.is_file() => "file",
+        _ => "other",
+    };
+    let mtime = (meta.as_ref())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64());
+    Entry {
+        name: name.to_string_lossy().into_owned(),
+        dir: dir.to_string(),
+        depth,
+        kind,
+        size: meta.as_ref().map_or(0, |m| m.len()),
+        mtime,
+        link,
+    }
+}
+
+/// `list(path, opts)`: the folder's entries (`entries`), down to
+/// `opts.depth` (0 by default, at most `MAX_DEPTH`), into dot folders if
+/// `opts.hidden`, as a list of tables with `truncated`; or nil and the
+/// error. Names and metadata only, as much as `read` may see.
+fn list(
+    lua: &Lua,
+    (path, opts): (String, Option<Table>),
+) -> mlua::Result<(Option<Table>, Option<String>)> {
+    let mut walk = Walk {
+        max: MAX_LIST,
+        depth: 0,
+        hidden: false,
+    };
+    if let Some(opts) = opts {
+        let depth = match opts.get::<Value>("depth")? {
+            Value::Nil => 0.0,
+            Value::Integer(n) => n as f64,
+            Value::Number(n) if n.is_finite() => n,
+            v => {
+                return Err(mlua::Error::runtime(format!(
+                    "list: depth: expected a number, got {}",
+                    v.type_name()
+                )));
+            }
+        };
+        walk.depth = depth.clamp(0.0, MAX_DEPTH as f64) as usize;
+        walk.hidden = opts.get::<Option<bool>>("hidden")?.unwrap_or(false);
+    }
     let path = expand(&path);
-    let (entries, truncated) = match entries(&path, MAX_LIST) {
+    let (entries, truncated) = match entries(&path, walk) {
         Ok(found) => found,
         Err(e) => return Ok((None, Some(format!("{}: {e}", path.display())))),
     };
     let t = lua.create_table_with_capacity(entries.len(), 1)?;
     for (i, e) in entries.into_iter().enumerate() {
-        let entry = lua.create_table_with_capacity(0, 6)?;
+        let entry = lua.create_table_with_capacity(0, 8)?;
         entry.set("hidden", e.name.starts_with('.'))?;
         entry.set("name", e.name)?;
+        entry.set("dir", e.dir)?;
+        entry.set("depth", e.depth)?;
         entry.set("kind", e.kind)?;
         entry.set("size", e.size)?;
         entry.set("mtime", e.mtime)?;
@@ -670,7 +756,12 @@ mod tests {
         symlink(dir.join("b.txt"), dir.join("to-b")).unwrap();
         symlink(dir.join("sub"), dir.join("to-sub")).unwrap();
         symlink(dir.join("nowhere"), dir.join("broken")).unwrap();
-        let (all, truncated) = entries(&dir, MAX_LIST).unwrap();
+        let one = |max| Walk {
+            max,
+            depth: 0,
+            hidden: false,
+        };
+        let (all, truncated) = entries(&dir, one(MAX_LIST)).unwrap();
         assert!(!truncated);
         let got: Vec<(&str, &str, bool)> = (all.iter())
             .map(|e| (e.name.as_str(), e.kind, e.link))
@@ -690,21 +781,118 @@ mod tests {
         assert_eq!((all[1].size, all[4].size), (4, 4));
         assert!(all[1].mtime > 1e9 && all[4].mtime == all[1].mtime);
         // The cap: the first by name.
-        let (some, truncated) = entries(&dir, 2).unwrap();
+        let (some, truncated) = entries(&dir, one(2)).unwrap();
         assert!(truncated);
         assert_eq!(some.len(), 2);
         assert_eq!(some[1].name, "b.txt");
         // Through Lua: hidden, and a missing folder.
         let lua = Lua::new();
-        let (t, err) = list(&lua, dir.to_string_lossy().into_owned()).unwrap();
+        let (t, err) = list(&lua, (dir.to_string_lossy().into_owned(), None)).unwrap();
         let t = t.unwrap();
         assert!(err.is_none());
         assert_eq!(t.raw_len(), 6);
         let first: Table = t.raw_get(1).unwrap();
         assert!(first.get::<bool>("hidden").unwrap());
+        // Without opts, all of it is in the folder itself.
+        assert_eq!(first.get::<String>("dir").unwrap(), "");
+        assert_eq!(first.get::<usize>("depth").unwrap(), 0);
         assert!(!t.get::<bool>("truncated").unwrap());
-        let (t, err) = list(&lua, dir.join("nowhere").to_string_lossy().into_owned()).unwrap();
+        let nowhere = dir.join("nowhere").to_string_lossy().into_owned();
+        let (t, err) = list(&lua, (nowhere, None)).unwrap();
         assert!(t.is_none() && err.is_some_and(|e| e.contains("nowhere")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listing_deep() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("wl-shell-lua-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in [".dot", "sub/deep/deeper", "sub-b"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in [
+            "a.txt",
+            ".dot/x.txt",
+            "sub/s.txt",
+            "sub/deep/d.txt",
+            "sub/deep/deeper/e.txt",
+            "sub-b/q.txt",
+        ] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        // Listed, but not gone into: it would list `sub` again.
+        symlink(dir.join("sub"), dir.join("to-sub")).unwrap();
+        let walk = |max, depth, hidden| Walk { max, depth, hidden };
+        let names = |all: &[Entry]| -> Vec<(String, usize)> {
+            (all.iter())
+                .map(|e| match e.dir.is_empty() {
+                    true => (e.name.clone(), e.depth),
+                    false => (format!("{}/{}", e.dir, e.name), e.depth),
+                })
+                .collect()
+        };
+        let own = |v: &[(&str, usize)]| -> Vec<(String, usize)> {
+            v.iter().map(|(s, d)| (s.to_string(), *d)).collect()
+        };
+        let top = [
+            (".dot", 0),
+            ("a.txt", 0),
+            ("sub", 0),
+            ("sub-b", 0),
+            ("to-sub", 0),
+        ];
+        // Two levels: by folder, then by name; `sub-b` sorts before
+        // `sub/deep`, and `deeper` is listed but not gone into.
+        let (all, truncated) = entries(&dir, walk(MAX_LIST, 2, false)).unwrap();
+        assert!(!truncated);
+        let mut want = top.to_vec();
+        want.extend([
+            ("sub/deep", 1),
+            ("sub/s.txt", 1),
+            ("sub-b/q.txt", 1),
+            ("sub/deep/d.txt", 2),
+            ("sub/deep/deeper", 2),
+        ]);
+        // The order is by `dir` (bytes): "sub" < "sub-b" < "sub/deep".
+        want.sort_by(|a, b| {
+            let split = |s: &str| match s.rsplit_once('/') {
+                Some((d, n)) => (d.to_string(), n.to_string()),
+                None => (String::new(), s.to_string()),
+            };
+            split(a.0).cmp(&split(b.0))
+        });
+        assert_eq!(names(&all), own(&want));
+        assert_eq!((all[5].dir.as_str(), all[5].name.as_str()), ("sub", "deep"));
+        // Dot folders with `hidden`.
+        let (all, _) = entries(&dir, walk(MAX_LIST, 1, true)).unwrap();
+        assert!(names(&all).contains(&(".dot/x.txt".into(), 1)));
+        let (all, _) = entries(&dir, walk(MAX_LIST, 1, false)).unwrap();
+        assert!(!all.iter().any(|e| e.dir == ".dot"));
+        // Never into the symlinked folder.
+        let (all, _) = entries(&dir, walk(MAX_LIST, 8, true)).unwrap();
+        assert!(!all.iter().any(|e| e.dir.starts_with("to-sub")));
+        assert!(names(&all).contains(&("sub/deep/deeper/e.txt".into(), 3)));
+        // The cap counts across folders: the top's five, then `sub`'s two.
+        let (all, truncated) = entries(&dir, walk(7, 2, false)).unwrap();
+        assert!(truncated);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[6].dir, "sub");
+        // Through Lua: the options, clamped.
+        let lua = Lua::new();
+        let path = dir.to_string_lossy().into_owned();
+        let opts = |code: &str| Some(lua.load(code).eval::<Table>().unwrap());
+        let (t, _) = list(&lua, (path.clone(), opts("return { depth = 2 }"))).unwrap();
+        let t = t.unwrap();
+        assert_eq!(t.raw_len(), 10);
+        let last: Table = t.raw_get(10).unwrap();
+        assert_eq!(last.get::<String>("dir").unwrap(), "sub/deep");
+        assert_eq!(last.get::<usize>("depth").unwrap(), 2);
+        let (t, _) = list(&lua, (path.clone(), opts("return { depth = 99 }"))).unwrap();
+        assert_eq!(t.unwrap().raw_len(), 11);
+        let (t, _) = list(&lua, (path.clone(), opts("return { depth = -1 }"))).unwrap();
+        assert_eq!(t.unwrap().raw_len(), 5);
+        assert!(list(&lua, (path, opts("return { depth = 'x' }"))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

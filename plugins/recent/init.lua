@@ -34,6 +34,7 @@
 -- matches `nautilus`). Add the ones that don't match to `apps`.
 
 local ui, theme = shell.ui, shell.theme
+local thumbs = require("shell.thumbs")
 local P = { api = 1, popup_on = "click" }
 
 -- Options --------------------------------------------------------------------
@@ -73,13 +74,7 @@ local function percent_decode(s)
 	end))
 end
 
--- A path's file:// URI, escaped as GLib does (and thumbnailers hash).
-local function file_uri(path)
-	return "file://"
-		.. path:gsub("[^%w%-._~/!$&'()*+,;=:@]", function(c)
-			return string.format("%%%02X", c:byte())
-		end)
-end
+local file_uri = thumbs.uri
 
 -- The local path of a file: URI, else nil.
 local function uri_path(uri)
@@ -116,125 +111,6 @@ local function tilde(path)
 	end
 	return path
 end
-
--- MD5 (RFC 1321), for thumbnail names ------------------------------------------
-
-local S = {
-	7,
-	12,
-	17,
-	22,
-	7,
-	12,
-	17,
-	22,
-	7,
-	12,
-	17,
-	22,
-	7,
-	12,
-	17,
-	22,
-	5,
-	9,
-	14,
-	20,
-	5,
-	9,
-	14,
-	20,
-	5,
-	9,
-	14,
-	20,
-	5,
-	9,
-	14,
-	20,
-	4,
-	11,
-	16,
-	23,
-	4,
-	11,
-	16,
-	23,
-	4,
-	11,
-	16,
-	23,
-	4,
-	11,
-	16,
-	23,
-	6,
-	10,
-	15,
-	21,
-	6,
-	10,
-	15,
-	21,
-	6,
-	10,
-	15,
-	21,
-	6,
-	10,
-	15,
-	21,
-}
-local K = {}
-for i = 1, 64 do
-	K[i] = math.floor(math.abs(math.sin(i)) * 4294967296)
-end
-local M32 = 0xffffffff
-
-local function md5(msg)
-	local len = #msg
-	msg = msg .. "\128" .. string.rep("\0", (55 - len) % 64) .. string.pack("<I8", len * 8)
-	local h0, h1, h2, h3 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
-	local m = {}
-	for off = 1, #msg, 64 do
-		for j = 0, 15 do
-			m[j] = string.unpack("<I4", msg, off + j * 4)
-		end
-		local a, b, c, d = h0, h1, h2, h3
-		for i = 0, 63 do
-			local f, g
-			if i < 16 then
-				f, g = (b & c) | (~b & d), i
-			elseif i < 32 then
-				f, g = (d & b) | (~d & c), (5 * i + 1) % 16
-			elseif i < 48 then
-				f, g = b ~ c ~ d, (3 * i + 5) % 16
-			else
-				f, g = c ~ (b | ~d), (7 * i) % 16
-			end
-			f = (f + a + K[i + 1] + m[g]) & M32
-			local s = S[i + 1]
-			a, d, c = d, c, b
-			b = (b + (((f << s) | (f >> (32 - s))) & M32)) & M32
-		end
-		h0, h1, h2, h3 = (h0 + a) & M32, (h1 + b) & M32, (h2 + c) & M32, (h3 + d) & M32
-	end
-	return (
-		string.pack("<I4I4I4I4", h0, h1, h2, h3):gsub(".", function(c)
-			return string.format("%02x", c:byte())
-		end)
-	)
-end
-
-local function thumbnail_dir()
-	local cache = os.getenv("XDG_CACHE_HOME")
-	if not cache or cache:sub(1, 1) ~= "/" then
-		cache = home() .. "/.cache"
-	end
-	return cache .. "/thumbnails"
-end
-
-local THUMB_SIZES = { "normal", "large", "x-large", "xx-large" }
 
 -- Times --------------------------------------------------------------------------
 
@@ -441,7 +317,7 @@ local thumb_names = {} -- path -> the thumbnail's file name
 local function thumb_name(path)
 	local n = thumb_names[path]
 	if not n then
-		n = md5(file_uri(path)) .. ".png"
+		n = thumbs.md5(file_uri(path)) .. ".png"
 		thumb_names[path] = n
 	end
 	return n
@@ -465,11 +341,11 @@ local function check()
 		return update({})
 	end
 	local argv = { "sh", "-c", 'stat -L -c "%Y %n" -- "$@" 2>/dev/null', "sh" }
-	local dir = thumbnail_dir()
+	local dir = thumbs.dir()
 	for _, e in ipairs(candidates) do
 		argv[#argv + 1] = e.path
 		if thumbnails then
-			for _, size in ipairs(THUMB_SIZES) do
+			for _, size in ipairs(thumbs.FLAVORS) do
 				argv[#argv + 1] = dir .. "/" .. size .. "/" .. thumb_name(e.path)
 			end
 		end
@@ -490,7 +366,7 @@ local function check()
 				if mtime then
 					e.thumb = nil
 					if thumbnails then
-						for _, size in ipairs(THUMB_SIZES) do
+						for _, size in ipairs(thumbs.FLAVORS) do
 							local t = dir .. "/" .. size .. "/" .. thumb_name(e.path)
 							if mtimes[t] and mtimes[t] >= mtime then
 								e.thumb = t
