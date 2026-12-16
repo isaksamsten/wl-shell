@@ -1,7 +1,8 @@
 -- folders: a file (or folder) in the panel, as a tile of its own: its
 -- thumbnail (rounded, with a shadow) or its type's icon, a folder's face
--- for a folder, and its name under it on two lines at most. Drawn for the
--- panel's scheme, which it is on, not for the wallpaper under it.
+-- for a folder, and its name under it on two lines at most (one, over the
+-- subfolder it is in, for a stack's file from one). Drawn for the panel's
+-- scheme, which it is on, not for the wallpaper under it.
 
 local ui = shell.ui
 local face = require("folders.face")
@@ -19,10 +20,12 @@ function T.size(tile)
 end
 
 -- The tile of entry `e` (from list.lua): `o.tile`, `o.scheme`, `o.thumb`
--- (a picture of it, if any), `o.color` and `o.papers` for a folder.
+-- (a picture of it, if any), `o.color` and `o.papers` for a folder; with
+-- `e.dir` (not ""), the subfolder it is in under its name.
 function T.tree(e, o)
 	local w, h = T.size(o.tile)
 	local pal = T.PALETTES[o.scheme] or T.PALETTES.dark
+	local where = e.dir ~= nil and e.dir ~= "" and e.dir or nil
 	local picture
 	if e.kind == "dir" then
 		picture = face.folder({ size = o.tile, color = o.color, papers = o.papers })
@@ -43,7 +46,22 @@ function T.tree(e, o)
 			gap = 4,
 			padding = { 6, 4, 4, 4 },
 			ui.stack({ width = o.tile, height = o.tile, picture }),
-			ui.text({ e.name, size = 12, max_lines = 2, align = "center", color = pal.text, width = w - 8 }),
+			ui.text({
+				e.name,
+				size = 12,
+				max_lines = where and 1 or 2,
+				align = "center",
+				color = pal.text,
+				width = w - 8,
+			}),
+			where and ui.text({
+				where,
+				size = 10,
+				max_lines = 1,
+				align = "center",
+				color = pal.muted,
+				width = w - 8,
+			}) or nil,
 		}),
 	})
 end

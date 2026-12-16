@@ -4,7 +4,10 @@
 //! file, also for pins taken out of the config; the list for opening a
 //! pin, going into a folder and back, turning a page and closing; a
 //! missing folder that appears; a new file while open; opening a file;
-//! and moving a file onto a pin where its name is taken.
+//! and moving a file onto a pin where its name is taken. Stacks: the
+//! built-ins, groups in order, `rest`, patterns, `kind`, `depth`, their
+//! keys, opening one, and drops onto them. And `shell/thumbs.lua`'s
+//! names, on `shell.md5`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -74,6 +77,12 @@ struct Plugin {
 
 impl Plugin {
     fn new(options: serde_json::Value) -> Plugin {
+        let source = wl_shell_lua::modules::find(&[plugins()], "folders").unwrap();
+        Plugin::of(source, options)
+    }
+
+    /// The plugin in file `source`.
+    fn of(source: PathBuf, options: serde_json::Value) -> Plugin {
         let (send, recv) = channel();
         let send = Mutex::new(send);
         let settings = Settings {
@@ -89,7 +98,7 @@ impl Plugin {
         rt.configure(vec![InstanceSpec {
             id: "f".into(),
             plugin: "folders".into(),
-            source: Source::File(wl_shell_lua::modules::find(&[plugins()], "folders").unwrap()),
+            source: Source::File(source),
             role: Role::Widget,
             app: None,
             options,
@@ -111,9 +120,9 @@ impl Plugin {
         }
     }
 
-    /// The list, with the items shown where `shown` says.
-    fn list(&self, shown: &Shown) -> (Vec<DesktopItem>, Leaving) {
-        let mut frame = wl_shell_lua::Frame {
+    /// A frame of the desktop, 1000 x 800, nothing shown.
+    fn frame() -> wl_shell_lua::Frame {
+        wl_shell_lua::Frame {
             w: 1000.0,
             h: 800.0,
             scale: 1,
@@ -123,7 +132,12 @@ impl Plugin {
             backdrop: None,
             outputs: vec!["DP-1".into()],
             ..Default::default()
-        };
+        }
+    }
+
+    /// The list, with the items shown where `shown` says.
+    fn list(&self, shown: &Shown) -> (Vec<DesktopItem>, Leaving) {
+        let mut frame = Plugin::frame();
         for (key, rect) in shown {
             frame.items.insert(
                 key.clone(),
@@ -205,6 +219,33 @@ fn find<'a>(items: &'a [DesktopItem], key: &str) -> &'a DesktopItem {
 
 fn label(items: &[DesktopItem], key: &str) -> Vec<String> {
     texts(&find(items, key).tree)
+}
+
+/// The texts a pin's canvases draw: a stack's badge.
+fn badge(tree: &Node) -> Vec<String> {
+    use wl_shell_lua::ui::canvas::Cmd;
+    (tree.walk().into_iter())
+        .filter_map(|n| match &n.kind {
+            Kind::Canvas { commands, .. } => Some(commands),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|c| match c {
+            Cmd::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A pin as it says what it is: a folder's label (`a · 3`), or a stack's
+/// name and its badge, the same way.
+fn counted(items: &[DesktopItem], key: &str) -> String {
+    let tree = &find(items, key).tree;
+    match badge(tree).as_slice() {
+        [] => texts(tree)[0].clone(),
+        [n] => format!("{} · {n}", texts(tree)[0]),
+        b => panic!("{key}: badges {b:?}"),
+    }
 }
 
 #[test]
@@ -480,5 +521,310 @@ fn a_git_pin() {
         "a"
     ]));
     p.wait("clean", &Vec::new(), |i| !dirty(i));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn tile_keys(items: &[DesktopItem]) -> Vec<String> {
+    (items.iter())
+        .filter(|i| i.key.starts_with("file:"))
+        .map(|i| i.key.clone())
+        .collect()
+}
+
+/// Stacks: the built-ins, and groups of a pin's own, each file in the
+/// first that matches (by name, by path, `**`, `kind`), from two levels
+/// of subfolders; the rest in `Other` (or nowhere); empty stacks hidden,
+/// and a folder without any one pin; their places by `path#stack`;
+/// opening one, flat, and a folder from it; dropping a file onto another
+/// stack of its folder (back) and onto another folder's (moved).
+#[test]
+fn stacks() {
+    let dir = temp("stacks");
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let write = |p: PathBuf| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+    };
+    let down = dir.join("down");
+    for f in [
+        "pic.png",
+        "clip.mp4",
+        "notes.txt",
+        "a.zip",
+        "x.bin",
+        "sub/inner.png",
+    ] {
+        write(down.join(f));
+    }
+    let docs = dir.join("docs");
+    for f in [
+        "mom_1.pdf",
+        "MOM_2.PDF",
+        "taxes/mom_x.pdf",
+        "invoice_3.pdf",
+        "stuff_faktura.odt",
+        "taxes/2025/t.pdf",
+        "deep.txt",
+        "a/b/deep.txt",
+        "a/b/c/deep.txt",
+        "report.pdf",
+        "photo.jpg",
+        "notes.md",
+        "x.bin",
+        ".secret/hidden.pdf",
+    ] {
+        write(docs.join(f));
+    }
+    std::fs::create_dir_all(docs.join("old.pdf")).unwrap();
+    let pics = dir.join("pics");
+    write(pics.join("a.png"));
+    write(pics.join("b.txt"));
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let state = dir.join("state.json");
+    let p = Plugin::new(serde_json::json!({
+        "pins": [
+            { "path": s(&down), "stacks": true },
+            { "path": s(&docs), "depth": 2, "stacks": [
+                { "name": "Mom", "match": "mom_*.pdf", "color": "#f7768e" },
+                { "name": "Invoices", "match": ["invoice*", "*FAKTURA*"] },
+                { "name": "Taxes", "match": "taxes/**" },
+                { "name": "Deep", "match": "**/deep.txt" },
+                { "name": "PDFs", "match": "*.pdf", "kind": "document" },
+                { "name": "Pictures", "kind": "image" },
+                "documents",
+            ]},
+            { "path": s(&pics), "stacks": ["images"], "rest": false },
+            { "path": s(&empty), "stacks": true },
+        ],
+        "tumbler": false,
+        "state": s(&state),
+    }));
+    let key = |p: &Path, stack: &str| format!("pin:{}#{stack}", s(p));
+    let file = |p: &Path| format!("file:{}", s(p));
+
+    // The built-ins, in their order, without the empty `Audio`; a folder
+    // is in `Folders`, and depth 0 doesn't look into it.
+    let items = p.items();
+    let mut want: Vec<(String, String)> = [
+        ("Folders", 1),
+        ("Images", 1),
+        ("Videos", 1),
+        ("Documents", 1),
+        ("Archives", 1),
+        ("Other", 1),
+    ]
+    .iter()
+    .map(|(n, c)| (key(&down, n), format!("{n} · {c}")))
+    .collect();
+    // The first group that matches wins (`Mom` over `PDFs`, by name at
+    // any depth, case ignored); `taxes/**` by path; `**/` none or any
+    // folders, down to `depth`; `kind` and `match` both (the folder
+    // `old.pdf` isn't a document); folders only at the top, in `Other`;
+    // dot folders not gone into.
+    want.extend(
+        [
+            ("Mom", 3),
+            ("Invoices", 2),
+            ("Taxes", 1),
+            ("Deep", 2),
+            ("PDFs", 1),
+            ("Pictures", 1),
+            ("Documents", 1),
+            ("Other", 4),
+        ]
+        .iter()
+        .map(|(n, c)| (key(&docs, n), format!("{n} · {c}"))),
+    );
+    // `rest = false`: `b.txt` is nowhere.
+    want.push((key(&pics, "Images"), "Images · 1".into()));
+    let got: Vec<(String, String)> = (items.iter())
+        .map(|i| (i.key.clone(), counted(&items, &i.key)))
+        .collect();
+    // A folder with no stack to show: one pin, as without stacks.
+    let kempty = format!("pin:{}", s(&empty));
+    want.push((kempty.clone(), "empty · 0".into()));
+    assert_eq!(got, want);
+    assert!(items.iter().all(|i| i.movable && i.target));
+    // A stack is no folder: its name, and its folder's under it; the
+    // folder's own pin has its count in its label.
+    assert_eq!(label(&items, &key(&docs, "Mom")), ["Mom", "docs"]);
+    assert_eq!(label(&items, &key(&down, "Other")), ["Other", "down"]);
+    assert!(badge(&find(&items, &kempty).tree).is_empty());
+
+    // A stack's place, by `path#stack`.
+    let mom = key(&docs, "Mom");
+    p.moved(&mom, 0.5, 0.5);
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(saved["pins"][format!("{}#Mom", s(&docs))]["x"], 0.5);
+
+    // An empty stack comes once it has a file; the folder's own pin goes.
+    write(down.join("song.mp3"));
+    write(empty.join("a.png"));
+    p.wait("audio", &Vec::new(), |i| {
+        keys(i).contains(&key(&down, "Audio"))
+            && keys(i).contains(&key(&empty, "Images"))
+            && !keys(i).contains(&kempty)
+    });
+
+    // Opened: its files, flat, from the subfolders too (under their
+    // names); the crumbs are the folder's and the stack's.
+    p.click("left", &mom);
+    let invoices = key(&docs, "Invoices");
+    let down_images = key(&down, "Images");
+    let shown: Shown = vec![
+        (mom.clone(), [400.0, 200.0, 136.0, 140.0]),
+        (invoices.clone(), [0.0, 0.0, 136.0, 140.0]),
+        (down_images.clone(), [0.0, 600.0, 136.0, 140.0]),
+    ];
+    let (items, _) = p.list(&shown);
+    let panel = find(&items, "panel");
+    assert_eq!(panel.parent.as_deref(), Some(mom.as_str()));
+    let header = texts(&panel.tree);
+    assert!(header.contains(&"docs".into()) && header.contains(&"Mom".into()));
+    let x = file(&docs.join("taxes/mom_x.pdf"));
+    assert_eq!(
+        tile_keys(&items),
+        [
+            file(&docs.join("mom_1.pdf")),
+            file(&docs.join("MOM_2.PDF")),
+            x.clone()
+        ]
+    );
+    assert_eq!(find(&items, &x).from, Some(Toward::Item(mom.clone())));
+    assert_eq!(label(&items, &x), ["mom_x.pdf", "taxes"]);
+
+    // Onto another stack of its folder: back to its slot.
+    let mut onto = shown.clone();
+    onto.push((x.clone(), [0.0, 0.0, 100.0, 120.0]));
+    p.list(&onto);
+    p.moved(&x, 0.0, 0.0);
+    let (items, leaving) = p.list(&onto);
+    assert!(keys(&items).contains(&x));
+    assert_ne!(leaving, Leaving::To(Toward::Item(invoices.clone())));
+    assert!(docs.join("taxes/mom_x.pdf").exists());
+
+    // Onto another folder's: into that folder, where it is a document.
+    let mut onto = shown.clone();
+    onto.push((x.clone(), [0.0, 612.0, 100.0, 120.0]));
+    p.list(&onto);
+    p.moved(&x, 0.0, 0.9);
+    let (items, leaving) = p.list(&onto);
+    assert_eq!(leaving, Leaving::To(Toward::Item(down_images.clone())));
+    assert!(!keys(&items).contains(&x));
+    let end = Instant::now() + WAIT;
+    while !down.join("mom_x.pdf").exists() || docs.join("taxes/mom_x.pdf").exists() {
+        assert!(Instant::now() < end, "not moved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let down_docs = key(&down, "Documents");
+    // Mom is open: its pile has lifted off (no badge), its tiles say.
+    p.wait("moved", &shown, |i| {
+        counted(i, &down_docs) == "Documents · 2" && badge(&find(i, &mom).tree).is_empty()
+    });
+    assert_eq!(tile_keys(&p.list(&shown).0).len(), 2);
+
+    // The `Folders` stack: a folder opens in the panel, unfiltered.
+    let folders = key(&down, "Folders");
+    p.click("left", &folders);
+    let shown: Shown = vec![(folders.clone(), [400.0, 200.0, 136.0, 140.0])];
+    let (items, _) = p.list(&shown);
+    assert_eq!(tile_keys(&items), [file(&down.join("sub"))]);
+    p.click("left", &file(&down.join("sub")));
+    let (items, _) = p.list(&shown);
+    assert_eq!(tile_keys(&items), [file(&down.join("sub/inner.png"))]);
+    let header = texts(&find(&items, "panel").tree);
+    for crumb in ["down", "Folders", "sub"] {
+        assert!(header.contains(&crumb.into()), "{header:?}");
+    }
+    // Back: the stack again.
+    p.click("right", "panel");
+    let (items, _) = p.list(&shown);
+    assert_eq!(tile_keys(&items), [file(&down.join("sub"))]);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `shell/thumbs.lua` names thumbnails as before it used `shell.md5`
+/// (and as wl-dock does).
+#[test]
+fn thumbnail_names() {
+    let dir = temp("thumbs");
+    let probe = dir.join("probe.lua");
+    std::fs::write(
+        &probe,
+        r#"
+local thumbs = require("shell.thumbs")
+local P = { api = 1 }
+function P.desktop()
+	return shell.ui.text({ thumbs.cached("/tmp/a b/ü & ö (1).png", "normal") })
+end
+return P
+"#,
+    )
+    .unwrap();
+    let p = Plugin::of(probe, serde_json::json!({}));
+    let Reply::Desktop(Some(tree)) = p.ask(RequestKind::Desktop(Plugin::frame())) else {
+        panic!("no tree");
+    };
+    let name = wl_shell_render::files::thumbnail_name(Path::new("/tmp/a b/ü & ö (1).png"));
+    let text = &texts(&tree)[0];
+    assert!(
+        text.ends_with(&format!("/normal/{name}")),
+        "{text} vs {name}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `stacks.lua`'s globs, as Lua patterns.
+#[test]
+fn globs() {
+    let dir = temp("globs");
+    let probe = dir.join("probe.lua");
+    std::fs::write(
+        &probe,
+        r#"
+local stacks = require("folders.stacks")
+local P = { api = 1 }
+local function matches(glob, s)
+	for _, p in ipairs(stacks.compile(glob)) do
+		if s:lower():find(p) then
+			return true
+		end
+	end
+	return false
+end
+local cases = {
+	{ "*.pdf", "a.pdf", true }, { "*.pdf", "a/b.pdf", false },
+	{ "**/x.txt", "x.txt", true }, { "**/x.txt", "a/b/x.txt", true },
+	{ "taxes/**", "taxes/a/b", true }, { "taxes/**", "taxes", false },
+	{ "/taxes/*", "taxes/a", true },
+	{ "a?c", "abc", true }, { "a?c", "a/c", false },
+	{ "[ab]x", "bx", true }, { "[!ab]x", "cx", true }, { "[!ab]x", "ax", false },
+	{ "[!a]x", "/x", false }, { "[a-c]1", "B1", true },
+	{ "a.b", "axb", false }, { "%(1)+.txt", "%(1)+.txt", true }, { "[%^]", "^", true },
+	{ "**/a/**/b", "a/b", true }, { "**/a/**/b", "x/a/y/z/b", true },
+	{ "*FAKTURA*", "Stuff_Faktura.odt", true }, { "[", "[", true }, { "a]", "a]", true },
+}
+function P.desktop()
+	local failed = {}
+	for _, c in ipairs(cases) do
+		if matches(c[1], c[2]) ~= c[3] then
+			failed[#failed + 1] = c[1] .. " " .. c[2]
+		end
+	end
+	assert(stacks.compile("") == nil)
+	return shell.ui.text({ #failed == 0 and "ok" or table.concat(failed, "; ") })
+end
+return P
+"#,
+    )
+    .unwrap();
+    let p = Plugin::of(probe, serde_json::json!({}));
+    let Reply::Desktop(Some(tree)) = p.ask(RequestKind::Desktop(Plugin::frame())) else {
+        panic!("no tree");
+    };
+    assert_eq!(texts(&tree), ["ok"]);
     std::fs::remove_dir_all(dir).unwrap();
 }

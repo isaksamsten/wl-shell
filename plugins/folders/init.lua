@@ -1,8 +1,12 @@
--- folders: folders pinned to the desktop, drawn as small stacks of what is
--- in them. A click opens a pin into a glass panel that grows out of it,
--- and its files fly out of the folder into their places; folders open in
--- the same panel, a page at a time. Dragging a file onto a pin or a
--- folder moves it there. (wl-wallpaper's PLAN-folders.md.)
+-- folders: folders pinned to the desktop, drawn as folders with their
+-- newest files peeking out. A click opens a pin into a glass panel that
+-- grows out of it, and its files fly out of the folder into their places;
+-- folders open in the same panel, a page at a time. Dragging a file onto
+-- a pin or a folder moves it there. A folder can also be shown as stacks:
+-- a pin for each group of its files, from its subfolders too, drawn as a
+-- pile of them (no folder: they are its files, not one) with how many on
+-- a badge and the folder's name under. (wl-wallpaper's PLAN-folders.md
+-- and PLAN-stacks.md.)
 --
 -- [desktop.folders]
 -- width = "100%"
@@ -13,12 +17,25 @@
 -- [[desktop.folders.pins]]
 -- path = "~/Downloads"
 -- sort = "newest"
+-- stacks = true                  # Folders, Images, Videos, Audio, Documents, Archives, Other
 --
 -- [[desktop.folders.pins]]
 -- path = "~/projects/wl-shell"
 -- name = "wl-shell"
 -- color = "#7aa2f7"
 -- git = true
+--
+-- [[desktop.folders.pins]]
+-- path = "~/Documents"
+-- depth = 2
+-- rest = "Other"
+-- stacks = [
+--   { name = "Letters to mom", match = "mom_*.pdf", color = "#f7768e" },
+--   { name = "Invoices", match = ["invoice*", "*faktura*"], sort = "newest" },
+--   { name = "Taxes", match = "taxes/**" },
+--   "documents",
+--   "images",
+-- ]
 --
 -- The placement's options are every pin's defaults; a pin's own override
 -- them (`path` without `pins` is one pin):
@@ -37,6 +54,13 @@
 --   columns, rows  The panel's page (5, 4; at most 30 tiles)
 --   glass          A glass panel, else a card (true)
 --   close_on_open  Opening a file closes the panel (true)
+--   stacks         A pin per group of the folder's files instead of one:
+--                  true for the built-in groups, or a list of groups (a
+--                  table, or a built-in's name) (false)
+--   depth          How many levels of subfolders the stacks take files
+--                  from (0, 0-8); without stacks it does nothing
+--   rest           The stack of the files no group took ("Other"); false
+--                  leaves them out
 -- And for the placement only:
 --   open           The argv that opens a file, the path after it
 --                  ({ "xdg-open" })
@@ -46,20 +70,42 @@
 --   state          Where the pins' places are kept
 --                  ("$XDG_STATE_HOME/wl-shell/folders.json")
 --
+-- A group (stacks.lua):
+--   name           The stack's label; required, unique in the pin
+--   match          A pattern or a list of them, any of which matches. One
+--                  with a `/` matches the path below the pin, else the
+--                  name: `*`, `?`, `[abc]`, `[!abc]`, `**` across folders;
+--                  case is ignored
+--   kind           folder, image, video, audio, document (spreadsheets and
+--                  presentations too), archive, code, font
+--   color, sort, peek   The pin's own, for this stack
+-- Every key a group sets must match, and a file is in the first group
+-- that matches it: in one stack. The built-ins, in this order: "folders",
+-- "images", "videos", "audio", "documents", "archives"; each is
+-- `{ name = "Images", kind = "image" }` and so on. Folders only go into
+-- stacks from the pin's own folder; below it, they are gone into, not
+-- shown. An empty stack is hidden; a folder with none to show (missing,
+-- or empty) is one pin, as without stacks. The pins count stacks: past
+-- 32, the rest are left out.
+--
 -- A click on a pin opens it (and closes it again), the middle button
--- shows it in the file manager, the right one closes it. In the panel, a
--- file opens with a click, a folder opens in the panel; the header goes
--- back, to a part of the path, to a page, or closes; the wheel turns
--- pages, and the right button goes back (or closes). Pins move with a
--- drag, the panel with them. A file dragged onto a pin or a folder moves
--- there, never over another file (`name (2).ext`); anywhere else it
--- springs back. Nothing is copied, deleted or trashed.
+-- shows it in the file manager, the right one closes it. A stack opens on
+-- its files, flat, each from a subfolder with that folder under its name.
+-- In the panel, a file opens with a click, a folder opens in the panel;
+-- the header goes back, to a part of the path, to a page, or closes; the
+-- wheel turns pages, and the right button goes back (or closes). Pins
+-- move with a drag, the panel with them. A file dragged onto a pin or a
+-- folder moves there (onto a stack: into its folder, not a subfolder),
+-- never over another file (`name (2).ext`); onto another stack of the
+-- stack it came from, or anywhere else, it springs back. Nothing is
+-- copied, deleted or trashed.
 --
 -- Lua runs once per click, page, folder or change in a folder: the
 -- wallpaper moves everything in between, on springs.
 
 local ui, theme = shell.ui, shell.theme
 local list = require("folders.list")
+local stacks = require("folders.stacks")
 local face = require("folders.face")
 local tile = require("folders.tile")
 local panel = require("folders.panel")
@@ -67,7 +113,8 @@ local thumbs = require("shell.thumbs")
 
 local D = { api = 1 }
 
--- The most pins: pins, the panel and a page of tiles fit in a list's 64.
+-- The most pins (stacks count): pins, the panel and a page of tiles fit
+-- in a list's 64.
 local MAX_PINS = 32
 local PANEL = "panel"
 -- How far the panel is from its pin, and how long a motion's way of
@@ -87,32 +134,45 @@ local defaults = {
 	rows = 4,
 	glass = true,
 	close_on_open = true,
+	groups = false,
+	depth = 0,
+	rest = "Other",
 }
 
 -- State ----------------------------------------------------------------------
 
--- The pins, in config order: their options, and
---   entries, missing, err   the folder's listing
---   papers, newest, fresh   its newest files, and whether one came in
+-- The folders, in config order: their options (`groups` with stacks), and
+--   entries, missing, err   the listing (down to `depth` with stacks)
 --   branch, dirty           with `git`
-local pins = {}
+--   watch, watching         what is watched for it
+--   pins                    what is drawn of it, in order
+--   made                    every pin it ever had, by id
+local folders = {}
 local by_path = {}
--- Where the user left each pin, by path: { output, x, y }.
+-- The pins drawn, in order (MAX_PINS at most), and by key. A pin reads
+-- its folder's options and state through it (`p.path`, `p.missing`, ...),
+-- and has
+--   folder, id, key         its folder; `path` or `path#stack`, `pin:<id>`
+--   stack                   its group, nil for the whole folder
+--   name, color, sort, peek its own (a stack's over its folder's)
+--   entries                 the folder's, or its stack's
+--   papers, newest, fresh   its newest files, and whether one came in
+local pins, by_key = {}, {}
+-- The pins left out (past MAX_PINS), as last said.
+local left_out = ""
+-- Where the user left each pin, by id: { output, x, y }.
 local places = {}
 local state_file
 local open_argv, files_argv = { "xdg-open" }, { "xdg-open" }
 local thumbs_of
 local last_frame
--- What is open: { pin, path (the folder shown), entries, err, page }.
+-- What is open: { pin, path (the folder shown; at the pin's own path, the
+-- pin's entries), entries, err, page }.
 local opened = nil
 -- Files being moved: not shown meanwhile.
 local moving = {}
 -- How the next list moves (`set_motion`).
 local motion = nil
-
-local function pin_key(p)
-	return "pin:" .. p.path
-end
 
 local function file_key(path)
 	return "file:" .. path
@@ -140,9 +200,9 @@ local function load_places()
 		print("folders: " .. state_file .. " isn't a folders state file; starting over")
 		return
 	end
-	for path, p in pairs(type(t.pins) == "table" and t.pins or {}) do
-		if type(path) == "string" and type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
-			places[path] = { output = type(p.output) == "string" and p.output or nil, x = p.x, y = p.y }
+	for id, p in pairs(type(t.pins) == "table" and t.pins or {}) do
+		if type(id) == "string" and type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
+			places[id] = { output = type(p.output) == "string" and p.output or nil, x = p.x, y = p.y }
 		end
 	end
 end
@@ -189,61 +249,158 @@ local function nearest(path)
 	return nil
 end
 
-local refresh_pin, load_opened
+-- How far into subfolders `f` is listed.
+local function depth_of(f)
+	return f.groups and f.depth or 0
+end
 
--- Watch `p`'s folder (or, while it is missing, the nearest one above it).
-local function watch_pin(p)
-	local target = p.missing and nearest(p.path) or p.path
-	if p.watch and p.watching == target then
+-- Folder `f`'s pin for stack `g` (nil: the whole folder), the same one
+-- each time.
+local function pin_for(f, g)
+	local id = g and (f.path .. "#" .. g.name) or f.path
+	local p = f.made[id]
+	if not p then
+		p = setmetatable({ folder = f, id = id, key = "pin:" .. id, stack = g }, { __index = f })
+		p.name = g and g.name or f.name
+		if g then
+			p.color, p.sort, p.peek = g.color, g.sort, g.peek
+		end
+		f.made[id] = p
+	end
+	return p
+end
+
+-- Pin `p` shows `entries`: its newest files (a new one drops in).
+local function set_entries(p, entries)
+	local was = p.newest
+	p.entries = entries
+	p.papers = list.newest(entries, p.peek)
+	local first = p.papers[1]
+	p.newest = first and (first.path .. "@" .. tostring(first.mtime)) or ""
+	if was ~= nil and was ~= p.newest and first then
+		p.fresh = true
+	end
+end
+
+-- The pins drawn, from the folders' (in order, MAX_PINS at most).
+local function rebuild()
+	pins, by_key = {}, {}
+	local left = {}
+	for _, f in ipairs(folders) do
+		for _, p in ipairs(f.pins or {}) do
+			if #pins < MAX_PINS then
+				pins[#pins + 1] = p
+				by_key[p.key] = p
+			else
+				left[#left + 1] = p.id
+			end
+		end
+	end
+	local said = table.concat(left, ", ")
+	if said ~= "" and said ~= left_out then
+		print("folders: more than " .. MAX_PINS .. " pins and stacks; left out: " .. said)
+	end
+	left_out = said
+end
+
+local refresh_folder, load_opened, drop_opened
+
+-- Whether every one of `paths` is deeper in `f` than its stacks look
+-- (where a change changes nothing).
+local function too_deep(f, paths)
+	local below = f.path == "/" and "/" or (f.path .. "/")
+	for _, path in ipairs(paths or {}) do
+		if path:sub(1, #below) ~= below then
+			return false
+		end
+		local parts = 0
+		for _ in path:sub(#below + 1):gmatch("[^/]+") do
+			parts = parts + 1
+		end
+		if parts <= depth_of(f) + 1 then
+			return false
+		end
+	end
+	return paths ~= nil and #paths > 0
+end
+
+-- Watch `f`'s folder (with its subfolders, with stacks that look into
+-- them), or, while it is missing, the nearest one above it.
+local function watch_folder(f)
+	local target = f.missing and nearest(f.path) or f.path
+	local recursive = not f.missing and depth_of(f) > 0
+	local what = target and (target .. (recursive and "/**" or ""))
+	if f.watch and f.watching == what then
 		return
 	end
-	if p.watch then
-		p.watch:cancel()
+	if f.watch then
+		f.watch:cancel()
 	end
-	p.watch, p.watching = nil, target
+	f.watch, f.watching = nil, what
 	if not target then
 		return
 	end
-	local w, err = shell.watch(target, function()
-		refresh_pin(p)
-	end)
+	local w, err = shell.watch(target, function(paths)
+		if not f.missing and recursive and too_deep(f, paths) then
+			return
+		end
+		refresh_folder(f)
+	end, { recursive = recursive })
 	if not w then
 		print("folders: watching " .. target .. ": " .. tostring(err))
 		return
 	end
-	p.watch = w
+	f.watch = w
 end
 
--- Read `p`'s folder again: its entries, its newest files (a new one drops
--- in), and whether it is there at all.
-function refresh_pin(p)
-	local entries, err = list.read(p.path, p.sort, p.hidden)
-	local was = p.newest
-	p.missing = entries == nil
-	p.err = err
-	p.entries = entries or {}
-	p.papers = list.newest(p.entries, p.peek)
-	local first = p.papers[1]
-	p.newest = first and (first.name .. "@" .. tostring(first.mtime)) or ""
-	if was ~= nil and was ~= p.newest and first then
-		p.fresh = true
+-- Read `f`'s folder again: its entries, split into its stacks, whether it
+-- is there at all, and its pins.
+function refresh_folder(f)
+	local entries, err = list.read(f.path, f.sort, f.hidden, depth_of(f))
+	f.missing = entries == nil
+	f.err = err
+	f.entries = entries or {}
+	local shown = {}
+	if f.groups and not f.missing then
+		for _, s in ipairs(stacks.split(f.entries, f.groups, f.rest)) do
+			if #s.entries > 0 then
+				local p = pin_for(f, s.group)
+				if p.sort ~= f.sort then
+					list.sort(s.entries, p.sort)
+				end
+				set_entries(p, s.entries)
+				shown[#shown + 1] = p
+			end
+		end
 	end
-	watch_pin(p)
-	if opened and opened.pin == p and opened.path == p.path then
-		load_opened()
+	if #shown == 0 then
+		-- Missing, empty, or without stacks: the whole folder.
+		local p = pin_for(f, nil)
+		set_entries(p, f.entries)
+		shown[1] = p
+	end
+	f.pins = shown
+	watch_folder(f)
+	rebuild()
+	if opened then
+		if by_key[opened.pin.key] ~= opened.pin then
+			drop_opened()
+		elseif opened.pin.folder == f and opened.path == f.path then
+			load_opened()
+		end
 	end
 	redraw()
 end
 
 -- With `git`: the branch, and whether anything is uncommitted.
-local function git_status(p)
-	if p.git_running then
-		p.git_again = true
+local function git_status(f)
+	if f.git_running then
+		f.git_again = true
 		return
 	end
-	p.git_running = true
+	f.git_running = true
 	local branch, dirty = nil, false
-	local ok, err = pcall(shell.spawn, { "git", "-C", p.path, "status", "--porcelain=v2", "--branch" }, {
+	local ok, err = pcall(shell.spawn, { "git", "-C", f.path, "status", "--porcelain=v2", "--branch" }, {
 		on_line = function(line)
 			local b = line:match("^# branch%.head (.+)$")
 			if b then
@@ -253,36 +410,36 @@ local function git_status(p)
 			end
 		end,
 		on_exit = function(code)
-			p.git_running = false
+			f.git_running = false
 			if code == 0 then
-				p.branch, p.dirty = branch, dirty
+				f.branch, f.dirty = branch, dirty
 			else
-				p.branch, p.dirty = nil, false
+				f.branch, f.dirty = nil, false
 			end
 			redraw()
-			if p.git_again then
-				p.git_again = false
-				git_status(p)
+			if f.git_again then
+				f.git_again = false
+				git_status(f)
 			end
 		end,
 	})
 	if not ok then
-		p.git_running = false
+		f.git_running = false
 		print("folders: git: " .. tostring(err))
 	end
 end
 
 -- With `git`: its status again when `.git/HEAD` or `.git/index` changes.
-local function watch_git(p)
-	local w = shell.watch(p.path .. "/.git", function(paths)
+local function watch_git(f)
+	local w = shell.watch(f.path .. "/.git", function(paths)
 		for _, path in ipairs(paths) do
 			local name = list.basename(path)
-			if name == "HEAD" or name == "index" or path == p.path .. "/.git" then
-				return git_status(p)
+			if name == "HEAD" or name == "index" or path == f.path .. "/.git" then
+				return git_status(f)
 			end
 		end
 	end)
-	p.git_watch = w
+	f.git_watch = w
 end
 
 -- The open folder ---------------------------------------------------------------
@@ -309,7 +466,7 @@ local function pages()
 	return math.max(1, math.ceil(n / panel.per_page(look(opened.pin), n)))
 end
 
--- Read the open folder again (the pin's own listing, for its folder).
+-- Read the open folder again (the pin's own entries, at its path).
 function load_opened()
 	if not opened then
 		return
@@ -345,12 +502,21 @@ local function close()
 		return
 	end
 	-- Back into the pin they came out of.
-	set_motion({ from = { 0, 12 }, leaving = pin_key(opened.pin), stagger = 0 })
+	set_motion({ from = { 0, 12 }, leaving = opened.pin.key, stagger = 0 })
 	if opened.watch then
 		opened.watch:cancel()
 	end
 	opened = nil
 	redraw()
+end
+
+-- Closed as its pin went (an emptied stack): what was in it fades.
+function drop_opened()
+	set_motion({ from = { 0, 12 }, leaving = { 0, 0 }, stagger = 0 })
+	if opened.watch then
+		opened.watch:cancel()
+	end
+	opened = nil
 end
 
 local function open_pin(p)
@@ -361,7 +527,7 @@ local function open_pin(p)
 	opened = { pin = p, path = p.path, page = 1 }
 	load_opened()
 	-- Out of the folder, one after the other; the other pin's go home.
-	set_motion({ from = pin_key(p), leaving = before and pin_key(before) or { 0, 0 }, stagger = 20 })
+	set_motion({ from = p.key, leaving = before and before.key or { 0, 0 }, stagger = 20 })
 	redraw()
 end
 
@@ -433,11 +599,13 @@ local function exists(path)
 	return false
 end
 
--- Read again what shows `dir`: its pin, and the open folder.
+-- Read again what shows `dir`: the folders it is in (as deep as their
+-- stacks look), and the open folder.
 local function reread(dir)
-	for _, p in ipairs(pins) do
-		if p.path == dir then
-			refresh_pin(p)
+	for _, f in ipairs(folders) do
+		local below = f.path .. "/"
+		if f.path == dir or (depth_of(f) > 0 and dir:sub(1, #below) == below) then
+			refresh_folder(f)
 		end
 	end
 	if opened and opened.path == dir then
@@ -492,7 +660,8 @@ end
 
 -- The file `path` was dropped at fractions (`x`, `y`) of its area: onto a
 -- folder on the page or a pin (by where their centers are, as the frame
--- said), it moves there; anywhere else it springs back to its slot.
+-- said), it moves there (a stack's: into its folder); anywhere else, or
+-- onto a stack of the one it is shown in, it springs back to its slot.
 local function dropped(path, x, y)
 	local f = last_frame or {}
 	local items = f.items or {}
@@ -513,14 +682,22 @@ local function dropped(path, x, y)
 	end
 	if not target then
 		for k = #pins, 1, -1 do
-			local i = items[pin_key(pins[k])]
-			if i and inside(i.rect, cx, cy) and not pins[k].missing then
-				target = { dir = pins[k].path, key = pin_key(pins[k]) }
+			local q = pins[k]
+			local i = items[q.key]
+			if i and inside(i.rect, cx, cy) and not q.missing then
+				target = { dir = q.path, key = q.key, pin = q }
 				break
 			end
 		end
 	end
-	if not target or target.dir == list.dirname(path) then
+	-- Stacks group by name: onto another stack of the folder whose stack
+	-- is open, it would land where it is.
+	local sibling = target
+		and target.pin
+		and target.pin.stack
+		and opened.pin.folder == target.pin.folder
+		and opened.path == opened.pin.path
+	if not target or sibling or target.dir == list.dirname(path) then
 		-- Back to its slot.
 		return redraw()
 	end
@@ -529,52 +706,76 @@ end
 
 -- Drawing ----------------------------------------------------------------------
 
--- A pin: its folder, its name and how many, and with `git` its branch.
+-- A pin: its folder and its name and how many, and with `git` its branch;
+-- or a stack: its pile (how many on its badge), its name, and its folder's
+-- under it.
 local function pin_tree(p, is_open)
 	local papers = {}
 	for _, e in ipairs(p.papers or {}) do
 		papers[#papers + 1] = { thumb = thumbs_of:get(e.path, e.mtime), icon = e.icon }
 	end
 	local label = p.name
-	if not p.missing then
+	if not p.missing and not p.stack then
 		label = label .. " · " .. #p.entries
 	end
 	local under
 	if p.missing then
 		under = ui.text({ "Not found", size = 11, color = theme.muted, max_lines = 1 })
-	elseif p.git and p.branch then
+	elseif p.stack or (p.git and p.branch) then
+		local where = p.stack and p.folder.name or nil
+		local branch = p.git and p.branch or nil
+		local dirty = branch and p.dirty
 		under = ui.row({
 			gap = 4,
 			align = "center",
-			ui.text({ p.branch, size = 11, color = theme.muted, max_lines = 1 }),
-			p.dirty and ui.box({ key = "dirty", width = 7, height = 7, radius = 4, background = theme.accent }) or nil,
+			ui.text({
+				(where and branch) and (where .. " · " .. branch) or where or branch,
+				size = 11,
+				color = theme.muted,
+				max_lines = 1,
+			}),
+			dirty and ui.box({ key = "dirty", width = 7, height = 7, radius = 4, background = theme.accent }) or nil,
 		})
 	elseif #p.entries == 0 then
 		under = ui.text({ "Empty", size = 11, color = theme.muted, max_lines = 1 })
+	end
+	local drawn = {
+		key = "face:" .. p.id .. ":" .. (p.newest or ""),
+		size = p.size,
+		color = p.color,
+		papers = papers,
+		open = is_open,
+		fresh = p.fresh,
+		missing = p.missing,
+	}
+	local pic
+	if p.stack then
+		drawn.count = #p.entries
+		drawn.rest = p.stack.rest
+		pic = face.stack(drawn)
+	else
+		pic = face.pin(drawn)
 	end
 	return ui.col({
 		align = "center",
 		gap = 2,
 		width = p.size + 40,
 		opacity = p.missing and 0.6 or nil,
-		face.pin({
-			key = "face:" .. p.path .. ":" .. (p.newest or ""),
-			size = p.size,
-			color = p.color,
-			papers = papers,
-			open = is_open,
-			fresh = p.fresh,
-			missing = p.missing,
-		}),
+		pic,
 		ui.text({ label, size = 12, weight = "medium", max_lines = 1, align = "center" }),
 		under,
 	})
 end
 
--- The crumbs of the open folder's path, from its pin's.
+-- The crumbs of the open folder's path, from its pin's: a stack's are its
+-- folder's name (not a button: the folder is its stacks) and its own.
 local function crumbs()
 	local p = opened.pin
-	local out = { { name = p.name, path = p.path } }
+	local out = {}
+	if p.stack then
+		out[1] = { name = p.folder.name }
+	end
+	out[#out + 1] = { name = p.name, path = p.path }
 	local rest = opened.path:sub(#p.path + 2)
 	local at = p.path
 	for part in rest:gmatch("[^/]+") do
@@ -583,8 +784,10 @@ local function crumbs()
 	end
 	for _, c in ipairs(out) do
 		local path = c.path
-		c.go = function()
-			go(path, false)
+		if path then
+			c.go = function()
+				go(path, false)
+			end
 		end
 	end
 	return out
@@ -617,7 +820,7 @@ end
 local function panel_items(frame, items, m)
 	local p = opened.pin
 	local o = look(p)
-	local key = pin_key(p)
+	local key = p.key
 	local entries = shown_entries()
 	local total = #entries
 	local per = panel.per_page(o, total)
@@ -705,10 +908,10 @@ function D.desktop(frame)
 	local m = current_motion()
 	local items = {}
 	for _, p in ipairs(pins) do
-		local place = places[p.path]
+		local place = places[p.id]
 		local is_open = opened ~= nil and opened.pin == p
 		items[#items + 1] = {
-			key = pin_key(p),
+			key = p.key,
 			output = place and place.output or p.output,
 			x = place and place.x,
 			y = place and place.y,
@@ -717,7 +920,9 @@ function D.desktop(frame)
 			animate = true,
 			tree = pin_tree(p, is_open),
 		}
-		thumbs_of:want(p.papers or {}, math.ceil(p.size * 0.4 * (frame.scale or 1)))
+		-- A stack's front card is bigger than a folder's papers.
+		local px = p.size * (p.stack and 0.6 or 0.4) * (frame.scale or 1)
+		thumbs_of:want(p.papers or {}, math.ceil(px))
 	end
 	if opened then
 		panel_items(frame, items, m)
@@ -728,8 +933,7 @@ end
 -- Hooks --------------------------------------------------------------------------
 
 local function pin_of(key)
-	local path = key and key:match("^pin:(.*)$")
-	return path and by_path[path]
+	return key and by_key[key]
 end
 
 local function entry_of(key)
@@ -803,7 +1007,7 @@ end
 function D.on_move(key, x, y, output)
 	local p = pin_of(key)
 	if p then
-		places[p.path] = { output = output, x = x, y = y }
+		places[p.id] = { output = output, x = x, y = y }
 		save()
 		-- The panel goes beside it where it is now.
 		return redraw()
@@ -823,8 +1027,9 @@ local function num(v, lo, hi, d)
 	return math.floor(math.max(lo, math.min(hi, v)))
 end
 
--- A pin's options: its own over `base`.
-local function options(t, base)
+-- A pin's options: its own over `base`; what is wrong is said with
+-- `where` before.
+local function options(t, base, where)
 	local o = {}
 	for k, v in pairs(base) do
 		o[k] = v
@@ -835,7 +1040,7 @@ local function options(t, base)
 	if list.SORTS[t.sort] then
 		o.sort = t.sort
 	elseif t.sort ~= nil then
-		print("folders: sort: expected kind, name or newest")
+		print("folders: " .. where .. "sort: expected kind, name or newest")
 	end
 	for _, k in ipairs({ "hidden", "git", "glass", "close_on_open" }) do
 		if type(t[k]) == "boolean" then
@@ -854,31 +1059,48 @@ local function options(t, base)
 	if type(t.output) == "string" then
 		o.output = t.output
 	end
+	if t.stacks ~= nil then
+		o.groups = stacks.parse(t.stacks, where)
+	end
+	o.depth = num(t.depth, 0, 8, o.depth)
+	if t.rest == false or (type(t.rest) == "string" and t.rest ~= "") then
+		o.rest = t.rest
+	elseif t.rest ~= nil then
+		print("folders: " .. where .. "rest: expected a name or false")
+	end
 	return o
 end
 
 function D.setup(o)
-	local base = options(o, defaults)
+	local base = options(o, defaults, "")
 	local wanted = o.pins
 	if type(wanted) ~= "table" then
 		wanted = type(o.path) == "string" and { { path = o.path, name = o.name } } or {}
 	end
 	for i, t in ipairs(wanted) do
+		local where = "pins[" .. i .. "]: "
 		if type(t) ~= "table" or type(t.path) ~= "string" or t.path == "" then
-			print("folders: pins[" .. i .. "]: a path is required")
+			print("folders: " .. where .. "a path is required")
 		else
 			local path = list.expand(t.path)
 			if by_path[path] then
-				print("folders: pins[" .. i .. "]: " .. path .. " is pinned already")
-			elseif #pins == MAX_PINS then
+				print("folders: " .. where .. path .. " is pinned already")
+			elseif #folders == MAX_PINS then
 				print("folders: more than " .. MAX_PINS .. " pins; " .. path .. " and the rest are left out")
 				break
 			else
-				local p = options(t, base)
-				p.path = path
-				p.name = type(t.name) == "string" and t.name or list.basename(path)
-				pins[#pins + 1] = p
-				by_path[path] = p
+				local f = options(t, base, where)
+				f.path = path
+				f.name = type(t.name) == "string" and t.name or list.basename(path)
+				f.made, f.pins = {}, {}
+				for _, g in ipairs(f.groups or {}) do
+					if f.rest and g.name == f.rest then
+						print("folders: " .. where .. "rest: " .. f.rest .. " is a group's name; the rest are left out")
+						f.rest = false
+					end
+				end
+				folders[#folders + 1] = f
+				by_path[path] = f
 			end
 		end
 	end
@@ -905,13 +1127,14 @@ function D.setup(o)
 	end
 	thumbs_of = thumbs.new({ on_change = redraw, tumbler = o.tumbler ~= false })
 	load_places()
-	for _, p in ipairs(pins) do
-		refresh_pin(p)
-		if p.git then
-			git_status(p)
-			watch_git(p)
+	for _, f in ipairs(folders) do
+		refresh_folder(f)
+		if f.git then
+			git_status(f)
+			watch_git(f)
 		end
 	end
 end
 
 return D
+

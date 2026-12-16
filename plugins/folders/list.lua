@@ -1,85 +1,106 @@
 -- folders: listing a folder (`shell.list`), sorting it, and what kind each
--- file is (a MIME type for tumbler, an icon) by its name.
+-- file is (a MIME type for tumbler, an icon, a group for stacks) by its
+-- name.
 
 local L = {}
 
--- By extension: { MIME type, icon }.
+-- By extension: { MIME type, icon, group }. The groups are what a stack's
+-- `kind` says (folders are `folder`).
 local KINDS = {
-	png = { "image/png", "image-x-generic" },
-	jpg = { "image/jpeg", "image-x-generic" },
-	jpeg = { "image/jpeg", "image-x-generic" },
-	webp = { "image/webp", "image-x-generic" },
-	gif = { "image/gif", "image-x-generic" },
-	svg = { "image/svg+xml", "image-x-generic" },
-	bmp = { "image/bmp", "image-x-generic" },
-	tif = { "image/tiff", "image-x-generic" },
-	tiff = { "image/tiff", "image-x-generic" },
-	heic = { "image/heic", "image-x-generic" },
-	avif = { "image/avif", "image-x-generic" },
-	jxl = { "image/jxl", "image-x-generic" },
-	mp4 = { "video/mp4", "video-x-generic" },
-	mkv = { "video/x-matroska", "video-x-generic" },
-	webm = { "video/webm", "video-x-generic" },
-	mov = { "video/quicktime", "video-x-generic" },
-	avi = { "video/x-msvideo", "video-x-generic" },
-	mp3 = { "audio/mpeg", "audio-x-generic" },
-	flac = { "audio/flac", "audio-x-generic" },
-	ogg = { "audio/ogg", "audio-x-generic" },
-	opus = { "audio/ogg", "audio-x-generic" },
-	wav = { "audio/x-wav", "audio-x-generic" },
-	m4a = { "audio/mp4", "audio-x-generic" },
-	pdf = { "application/pdf", "x-office-document" },
-	epub = { "application/epub+zip", "x-office-document" },
-	odt = { "application/vnd.oasis.opendocument.text", "x-office-document" },
-	doc = { "application/msword", "x-office-document" },
-	docx = { "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "x-office-document" },
-	rtf = { "application/rtf", "x-office-document" },
-	ods = { "application/vnd.oasis.opendocument.spreadsheet", "x-office-spreadsheet" },
-	xls = { "application/vnd.ms-excel", "x-office-spreadsheet" },
-	xlsx = { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "x-office-spreadsheet" },
-	csv = { "text/csv", "x-office-spreadsheet" },
-	odp = { "application/vnd.oasis.opendocument.presentation", "x-office-presentation" },
-	ppt = { "application/vnd.ms-powerpoint", "x-office-presentation" },
-	pptx = { "application/vnd.openxmlformats-officedocument.presentationml.presentation", "x-office-presentation" },
-	zip = { "application/zip", "package-x-generic" },
-	tar = { "application/x-tar", "package-x-generic" },
-	gz = { "application/gzip", "package-x-generic" },
-	xz = { "application/x-xz", "package-x-generic" },
-	zst = { "application/zstd", "package-x-generic" },
-	bz2 = { "application/x-bzip2", "package-x-generic" },
-	["7z"] = { "application/x-7z-compressed", "package-x-generic" },
-	rar = { "application/vnd.rar", "package-x-generic" },
-	deb = { "application/vnd.debian.binary-package", "package-x-generic" },
-	rpm = { "application/x-rpm", "package-x-generic" },
-	iso = { "application/x-cd-image", "media-optical" },
-	html = { "text/html", "text-html" },
-	htm = { "text/html", "text-html" },
-	sh = { "application/x-shellscript", "text-x-script" },
-	py = { "text/x-python", "text-x-script" },
-	lua = { "text/x-lua", "text-x-script" },
-	rs = { "text/rust", "text-x-script" },
-	js = { "application/javascript", "text-x-script" },
-	ttf = { "font/ttf", "font-x-generic" },
-	otf = { "font/otf", "font-x-generic" },
-	woff2 = { "font/woff2", "font-x-generic" },
-	txt = { "text/plain", "text-x-generic" },
-	md = { "text/markdown", "text-x-generic" },
+	png = { "image/png", "image-x-generic", "image" },
+	jpg = { "image/jpeg", "image-x-generic", "image" },
+	jpeg = { "image/jpeg", "image-x-generic", "image" },
+	webp = { "image/webp", "image-x-generic", "image" },
+	gif = { "image/gif", "image-x-generic", "image" },
+	svg = { "image/svg+xml", "image-x-generic", "image" },
+	bmp = { "image/bmp", "image-x-generic", "image" },
+	tif = { "image/tiff", "image-x-generic", "image" },
+	tiff = { "image/tiff", "image-x-generic", "image" },
+	heic = { "image/heic", "image-x-generic", "image" },
+	avif = { "image/avif", "image-x-generic", "image" },
+	jxl = { "image/jxl", "image-x-generic", "image" },
+	mp4 = { "video/mp4", "video-x-generic", "video" },
+	mkv = { "video/x-matroska", "video-x-generic", "video" },
+	webm = { "video/webm", "video-x-generic", "video" },
+	mov = { "video/quicktime", "video-x-generic", "video" },
+	avi = { "video/x-msvideo", "video-x-generic", "video" },
+	mp3 = { "audio/mpeg", "audio-x-generic", "audio" },
+	flac = { "audio/flac", "audio-x-generic", "audio" },
+	ogg = { "audio/ogg", "audio-x-generic", "audio" },
+	opus = { "audio/ogg", "audio-x-generic", "audio" },
+	wav = { "audio/x-wav", "audio-x-generic", "audio" },
+	m4a = { "audio/mp4", "audio-x-generic", "audio" },
+	pdf = { "application/pdf", "x-office-document", "document" },
+	epub = { "application/epub+zip", "x-office-document", "document" },
+	odt = { "application/vnd.oasis.opendocument.text", "x-office-document", "document" },
+	doc = { "application/msword", "x-office-document", "document" },
+	docx = {
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		"x-office-document",
+		"document",
+	},
+	rtf = { "application/rtf", "x-office-document", "document" },
+	ods = { "application/vnd.oasis.opendocument.spreadsheet", "x-office-spreadsheet", "document" },
+	xls = { "application/vnd.ms-excel", "x-office-spreadsheet", "document" },
+	xlsx = { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "x-office-spreadsheet", "document" },
+	csv = { "text/csv", "x-office-spreadsheet", "document" },
+	odp = { "application/vnd.oasis.opendocument.presentation", "x-office-presentation", "document" },
+	ppt = { "application/vnd.ms-powerpoint", "x-office-presentation", "document" },
+	pptx = {
+		"application/vnd.openxmlformats-officedocument.presentationml.presentation",
+		"x-office-presentation",
+		"document",
+	},
+	txt = { "text/plain", "text-x-generic", "document" },
+	md = { "text/markdown", "text-x-generic", "document" },
+	zip = { "application/zip", "package-x-generic", "archive" },
+	tar = { "application/x-tar", "package-x-generic", "archive" },
+	gz = { "application/gzip", "package-x-generic", "archive" },
+	xz = { "application/x-xz", "package-x-generic", "archive" },
+	zst = { "application/zstd", "package-x-generic", "archive" },
+	bz2 = { "application/x-bzip2", "package-x-generic", "archive" },
+	["7z"] = { "application/x-7z-compressed", "package-x-generic", "archive" },
+	rar = { "application/vnd.rar", "package-x-generic", "archive" },
+	deb = { "application/vnd.debian.binary-package", "package-x-generic", "archive" },
+	rpm = { "application/x-rpm", "package-x-generic", "archive" },
+	iso = { "application/x-cd-image", "media-optical", "archive" },
+	html = { "text/html", "text-html", "code" },
+	htm = { "text/html", "text-html", "code" },
+	css = { "text/css", "text-x-script", "code" },
+	sh = { "application/x-shellscript", "text-x-script", "code" },
+	py = { "text/x-python", "text-x-script", "code" },
+	lua = { "text/x-lua", "text-x-script", "code" },
+	rs = { "text/rust", "text-x-script", "code" },
+	js = { "application/javascript", "text-x-script", "code" },
+	ts = { "text/x-typescript", "text-x-script", "code" },
+	c = { "text/x-csrc", "text-x-script", "code" },
+	h = { "text/x-chdr", "text-x-script", "code" },
+	cpp = { "text/x-c++src", "text-x-script", "code" },
+	go = { "text/x-go", "text-x-script", "code" },
+	json = { "application/json", "text-x-script", "code" },
+	toml = { "application/toml", "text-x-script", "code" },
+	yaml = { "application/yaml", "text-x-script", "code" },
+	yml = { "application/yaml", "text-x-script", "code" },
+	ttf = { "font/ttf", "font-x-generic", "font" },
+	otf = { "font/otf", "font-x-generic", "font" },
+	woff = { "font/woff", "font-x-generic", "font" },
+	woff2 = { "font/woff2", "font-x-generic", "font" },
 	desktop = { "application/x-desktop", "application-x-executable" },
 	appimage = { "application/vnd.appimage", "application-x-executable" },
 }
 
--- What kind of file `name` is: its MIME type (nil if unknown) and icon.
--- Folders are `folder`.
+-- What kind of file `name` is: its MIME type (nil if unknown), icon and
+-- group (nil if none). Folders are `folder`.
 function L.kind(name, kind)
 	if kind == "dir" then
-		return "inode/directory", "folder"
+		return "inode/directory", "folder", nil
 	end
 	local ext = name:match("%.([^.]+)$")
 	local k = ext and KINDS[ext:lower()]
 	if k then
-		return k[1], k[2]
+		return k[1], k[2], k[3]
 	end
-	return nil, "text-x-generic"
+	return nil, "text-x-generic", nil
 end
 
 -- `name` for comparing: lower case, numbers padded so "2" comes before
@@ -104,7 +125,10 @@ function L.sort(entries, how)
 		if keys[a] ~= keys[b] then
 			return keys[a] < keys[b]
 		end
-		return a.name < b.name
+		if a.name ~= b.name then
+			return a.name < b.name
+		end
+		return a.path < b.path
 	end
 	table.sort(entries, function(a, b)
 		if how == "newest" then
@@ -122,18 +146,24 @@ function L.sort(entries, how)
 end
 
 -- The folder at `path` (absolute), sorted `how`, with dotfiles if
--- `hidden`: a list of { name, path, kind, size, mtime, link, mime, icon },
--- with `truncated`; or nil and the error.
-function L.read(path, how, hidden)
-	local list, err = shell.list(path)
+-- `hidden`, and the files of its subfolders down to `depth` (0 by
+-- default; their folders are gone into, not listed): a list of { name,
+-- path, dir (the folder below `path`, "" in it), depth, kind, size,
+-- mtime, link, mime, icon, group }, with `truncated`; or nil and the
+-- error.
+function L.read(path, how, hidden, depth)
+	depth = depth or 0
+	local list, err = shell.list(path, { depth = depth, hidden = hidden == true })
 	if not list then
 		return nil, err
 	end
 	local out = { truncated = list.truncated }
+	local base = path == "/" and "" or path
 	for _, e in ipairs(list) do
-		if hidden or not e.hidden then
-			e.path = (path == "/" and "" or path) .. "/" .. e.name
-			e.mime, e.icon = L.kind(e.name, e.kind)
+		e.dir, e.depth = e.dir or "", e.depth or 0
+		if (hidden or not e.hidden) and (e.depth == 0 or e.kind ~= "dir") then
+			e.path = base .. "/" .. (e.dir ~= "" and e.dir .. "/" or "") .. e.name
+			e.mime, e.icon, e.group = L.kind(e.name, e.kind)
 			out[#out + 1] = e
 		end
 	end

@@ -266,8 +266,8 @@ and never makes the wallpaper flash.
 
 **The plugins that come with it.** `clock`, `player` and `calendar` (in
 the checkout's `plugins/`, installed to `/usr/share/wl-shell/plugins/`)
-draw on the desktop as well as on the dock, and `notes` only here:
-
+draw on the desktop as well as on the dock, and `notes` and `folders`
+only here:
 ```toml
 [desktop.clock]                # The time and the date, in large type
 anchor = "top-right"
@@ -295,6 +295,20 @@ width = "100%"
 height = "100%"
 margin = 0
 # sheet_width = 220  sheet_height = 200  tilt = 1.5  tape = true
+
+[desktop.folders]              # Folders pinned to the desktop
+width = "100%"
+height = "100%"
+margin = 0
+
+[[desktop.folders.pins]]
+path = "~/projects/wl-shell"
+git = true                     # The branch, and a dot while anything is uncommitted
+
+[[desktop.folders.pins]]
+path = "~/Downloads"
+sort = "newest"
+stacks = true                  # A pin per kind of file
 ```
 
 The clock redraws once a minute (once a second with seconds in its
@@ -316,6 +330,48 @@ around the other widgets. Where they are is kept in
 `$XDG_STATE_HOME/wl-shell/notes.json` (a note keeps its place while it
 is off the desktop, and loses it once wl-note no longer lists it). They
 change as the notes do, and draw nothing while nothing changes.
+
+`folders` pins folders to the desktop, each a small folder with its
+newest files sticking out of it, its name and how many it holds. A click
+opens it into a glass panel beside it, and its files fly out into their
+places, a page at a time (the wheel turns them); folders open in the
+same panel, and the header goes back up. A file opens with a click, and
+dragging one onto a pin or a folder moves it there (never over another
+file: `name (2).ext`); nothing is copied or deleted. Pins move with a
+drag, and where they are is kept in `$XDG_STATE_HOME/wl-shell/folders.json`.
+
+With `stacks`, a folder is a pin per group of its files instead: `true`
+for the built-in groups (`folders`, `images`, `videos`, `audio`,
+`documents`, `archives`, in that order, and `Other` for the rest), or a
+list of groups of your own. Each file is in the first group that
+matches it, empty stacks are hidden, and `depth` takes files from that
+many levels of subfolders too (their folders are gone into, not shown).
+A stack is drawn as a pile of its newest files, not as a folder, with
+how many on a badge and the folder's name under its own. It opens on
+its files, flat; dropping a file on one moves it into the stack's
+folder, where it lands in whichever stack it matches.
+
+```toml
+[[desktop.folders.pins]]
+path = "~/Documents"
+depth = 2                      # 0-8
+rest = "Other"                 # the files no group took; false hides them
+stacks = [
+  { name = "Letters to mom", match = "mom_*.pdf", color = "#f7768e" },
+  { name = "Invoices", match = ["invoice*", "*faktura*"], sort = "newest" },
+  { name = "Taxes", match = "taxes/**" },
+  "documents",                 # a built-in, by name
+  "images",
+]
+```
+
+A group has a `name`, and matches by `match` (a pattern or a list of
+them: one with a `/` matches the path below the pin, else the name;
+`*`, `?`, `[abc]`, `**` across folders; case is ignored) and `kind`
+(`folder`, `image`, `video`, `audio`, `document`, `archive`, `code`,
+`font`), both if it has both; `color`, `sort` and `peek` are the pin's
+own, for its stack. The top of `plugins/folders/init.lua` has every
+option.
 
 **Contrast.** Each widget's colors follow the wallpaper under it, not the
 desktop's scheme: over a dark area, its theme is `[appearance.dark]`'s,

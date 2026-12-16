@@ -1395,7 +1395,8 @@ runs it: `'dock'` here.
 | `shell.spawn(argv, opts)`           | Run a process. `opts.on_line(line)` gets each line of its stdout, `opts.on_exit(code)` its exit code (`nil` if killed by a signal). Returns a handle with `:kill()` |
 | `shell.run(argv)`                   | Start a detached process. Returns `true`, or `nil, err`                                                                                                             |
 | `shell.read(path)`                  | A file's text (`~/` expands, at most 16 MiB). Returns `text`, or `nil, err`                                                                                         |
-| `shell.list(path)`                  | A folder's entries, sorted by name (`~/` expands, at most 10,000): a list of `{ name, kind, size, mtime, hidden, link }` (`kind`: `file`, `dir` or `other`; links followed) with `truncated`. Returns the list, or `nil, err`|
+| `shell.list(path, opts)`            | A folder's entries (`~/` expands, at most 10,000), with its subfolders' down to `opts.depth`: a list of `{ name, dir, depth, kind, size, mtime, hidden, link }` with `truncated`. Returns the list, or `nil, err`. See [Listing folders](#listing-folders) |
+| `shell.md5(s)`                      | The MD5 of `s`'s bytes, as 32 lowercase hex digits (as thumbnail names are made)                                                                                    |
 | `shell.watch(path, fn, opts)`       | Call `fn(paths)` when a file, or anything in a folder, changes. Returns a handle with `:cancel()`, or `nil, err`. See [Watching files](#watching-files)             |
 | `shell.searchpath(name)`            | The file module `name` is in along the search path, as `require` finds it, without loading it. Returns the path, or `nil, why` (where it looked). See [Modules](#modules) |
 | `shell.json.decode(s)`              | JSON to Lua (`null` becomes `nil`). Raises an error on bad JSON                                                                                                     |
@@ -1457,6 +1458,28 @@ ms from the first one and delivered as one call. If the system drops events,
 A plugin can have at most 256 watches at a time. They end when the plugin
 reloads or stops, or when you call `:cancel()`.
 
+#### Listing folders
+
+```lua
+local entries, err = shell.list('~/Documents', { depth = 2, hidden = false })
+-- { { name = 'a.pdf', dir = 'taxes/2025', depth = 2, kind = 'file', size = 1234,
+--     mtime = 1765800000, hidden = false, link = false }, ..., truncated = false }
+```
+
+`kind` is `file`, `dir` or `other` (a broken link, a socket, ...); links
+are followed for their kind, size and time, and `link` says one was.
+`hidden` is a name starting with `.`. Entries are sorted by `dir` (the
+folder below `path` they are in, `""` in it), then by name, as bytes.
+
+`opts.depth` (0 by default, at most 8) is how many levels of subfolders
+to list as well; `depth` is how far down an entry is. Dot folders are
+not gone into unless `opts.hidden` (their entries are listed either
+way; leave out those with `hidden` yourself), nor are symlinked folders,
+to stay out of cycles. A subfolder that can't be read is skipped. At most
+10,000 entries are listed in all, then `truncated` is true. Without
+`opts`, it lists the folder alone, every entry with `dir = ""` and
+`depth = 0`.
+
 #### Modules
 
 `require('name')` works as in Lua with `package.path` set to
@@ -1469,7 +1492,9 @@ in full. Nothing is built in.
 
 The libraries that come with wl-shell are under `shell.`:
 [`shell.mpris`](#the-mpris-module), `shell.anim` (spinners, rings,
-pulses and bars for animated canvases) and `shell.backlight` (the
+pulses and bars for animated canvases), `shell.thumbs` (files'
+thumbnails from the freedesktop.org cache, named with `shell.md5`, and
+tumbler) and `shell.backlight` (the
 screen's backlight, read from sysfs and set through logind; see the top
 of its file). They are files in
 `wl-shell/plugins/shell/`, installed with the plugins, and the same in

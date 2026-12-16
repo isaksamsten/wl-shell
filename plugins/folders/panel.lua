@@ -105,9 +105,9 @@ local function button(key, icon, on_click, enabled, tooltip)
 end
 
 -- The panel's tree: `o.w`, `o.h`, `o.glass`; `o.crumbs` ({ name, go }, the
--- pin's folder first), `o.back` (nil: at the pin's folder), `o.page` of
--- `o.pages` and `o.turn(page)`, `o.close`, and `o.note` (shown in the body:
--- "Empty", "Not found").
+-- pin's folder first; one without `go` isn't a button), `o.back` (nil: at
+-- the pin's own), `o.page` of `o.pages` and `o.turn(page)`, `o.close`, and
+-- `o.note` (shown in the body: "Empty", "Not found").
 function P.tree(o)
 	local header = { gap = 2, align = "center", height = HEADER - 8 }
 	header[#header + 1] = button("back", "go-previous-symbolic", o.back, o.back ~= nil, "Back")
@@ -117,12 +117,13 @@ function P.tree(o)
 			path[#path + 1] = ui.text({ "›", color = theme.muted, size = 13 })
 		end
 		local last = i == #o.crumbs
+		local go = not last and crumb.go or nil
 		path[#path + 1] = ui.box({
 			key = "crumb:" .. i,
 			padding = { 3, 6 },
 			radius = 6,
-			hover = not last and { background = theme.hover } or nil,
-			on_click = not last and crumb.go or nil,
+			hover = go and { background = theme.hover } or nil,
+			on_click = go,
 			ui.text({ crumb.name, weight = last and "bold" or nil, max_lines = 1, size = 13 }),
 		})
 	end
@@ -168,3 +169,4 @@ function P.tree(o)
 end
 
 return P
+
