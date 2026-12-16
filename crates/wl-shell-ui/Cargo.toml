@@ -11,6 +11,8 @@ wl-shell-core.workspace = true
 wl-shell-log.workspace = true
 wl-shell-render.workspace = true
 
+# Kept buffers' pixels: mapped without holding their files open.
+rustix = { workspace = true, features = ["mm"] }
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

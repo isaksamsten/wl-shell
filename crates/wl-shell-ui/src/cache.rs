@@ -17,6 +17,8 @@
 //! about to be with the next parent commit.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 
 use smithay_client_toolkit::shm::raw::RawPool;
 use wayland_client::{
@@ -320,15 +322,34 @@ pub fn shm_buffer<P: Program>(
 }
 
 /// `shm_buffer`, with its memory kept mapped, so what it shows can be read
-/// back without a copy (and without the memory a copy would take).
+/// back without a copy (and without the memory a copy would take). Only
+/// the mapping is kept, not the file: a view may hold hundreds of these,
+/// and a descriptor each would run out of them.
 pub fn shm_buffer_kept<P: Program>(
     g: &Globals,
     img: &Image,
     qh: &QueueHandle<Shell<P>>,
 ) -> std::io::Result<(WlBuffer, Kept)> {
     let (buffer, pool) = shm_pool(g, img, qh)?;
+    let len = img.data.len();
+    // SAFETY: a new shared read-only mapping of the pool's `len` bytes
+    // (its file is at least that long, and only we could shrink it);
+    // unmapped on drop, and only read through `with_data`. It outlives
+    // the file, closed when `pool` drops.
+    let ptr = unsafe {
+        rustix::mm::mmap(
+            std::ptr::null_mut(),
+            len,
+            rustix::mm::ProtFlags::READ,
+            rustix::mm::MapFlags::SHARED,
+            &pool,
+            0,
+        )?
+    };
+    let map = NonNull::new(ptr).ok_or_else(|| std::io::Error::other("mmap returned null"))?;
     let kept = Kept {
-        pool: std::cell::RefCell::new(pool),
+        map,
+        len,
         width: img.width,
         height: img.height,
     };
@@ -360,18 +381,39 @@ fn shm_pool<P: Program>(
 
 /// The pixels of a buffer made by `shm_buffer_kept`: premultiplied BGRA,
 /// `width * 4` bytes a row.
-#[derive(Debug)]
 pub struct Kept {
-    pool: std::cell::RefCell<RawPool>,
+    map: NonNull<c_void>,
+    len: usize,
     pub width: u32,
     pub height: u32,
 }
 
+// SAFETY: a read-only mapping, owned alone and never written through.
+unsafe impl Send for Kept {}
+unsafe impl Sync for Kept {}
+
 impl Kept {
     /// Read the pixels.
     pub fn with_data<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        let len = self.width as usize * self.height as usize * 4;
-        f(&self.pool.borrow_mut().mmap()[..len])
+        // SAFETY: the mapping is `len` readable bytes and lives as long
+        // as `self`; nothing writes the buffer's memory after it is made.
+        f(unsafe { std::slice::from_raw_parts(self.map.as_ptr().cast::<u8>(), self.len) })
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `shm_buffer_kept`, unmapped once;
+        // `with_data`'s borrows end with `self`.
+        unsafe {
+            let _ = rustix::mm::munmap(self.map.as_ptr(), self.len);
+        }
+    }
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Kept({}x{})", self.width, self.height)
     }
 }
 
