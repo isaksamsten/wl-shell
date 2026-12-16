@@ -16,6 +16,8 @@
 //!   of body text and a button's padding tall, stretching along a column
 //!   (at least 160 px wide; else 160 px wide).
 //! - Buttons and cards get the theme's padding, badges a small one.
+//! - A flip is a column as big as its front (its first child); its back
+//!   (the second) is laid out in exactly that rect, taking no room.
 
 use taffy::prelude::*;
 use taffy::{LayoutInput, Overflow, Point as TPoint, compute_leaf_layout};
@@ -150,7 +152,7 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
     let row_parent = parent.is_some_and(in_row);
     // What each kind is.
     match &n.kind {
-        Kind::Col | Kind::Box { .. } | Kind::Scroll { .. } => {
+        Kind::Col | Kind::Box { .. } | Kind::Scroll { .. } | Kind::Flip { .. } => {
             s.display = Display::Flex;
             s.flex_direction = FlexDirection::Column;
             s.align_items = AlignItems::STRETCH;
@@ -382,6 +384,25 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
             bottom: w,
         };
     }
+    // A flip's back is laid out in the front's rect, whatever its size:
+    // the flip is as big as its front.
+    let back = |p: &Node| {
+        matches!(p.kind, Kind::Flip { .. }) && p.children.get(1).is_some_and(|b| std::ptr::eq(b, n))
+    };
+    if parent.is_some_and(back) {
+        s.position = Position::Absolute;
+        s.inset = taffy::Rect {
+            left: LengthPercentageAuto::length(0.0),
+            right: LengthPercentageAuto::auto(),
+            top: LengthPercentageAuto::length(0.0),
+            bottom: LengthPercentageAuto::auto(),
+        };
+        s.size = Size::auto();
+        s.min_size = Size::auto();
+        s.max_size = Size::auto();
+        s.margin = taffy::Rect::zero();
+        s.flex_grow = 0.0;
+    }
     s
 }
 
@@ -528,6 +549,37 @@ pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureT
             }
         }
         if !cut {
+            break;
+        }
+        if let Err(e) = taffy.compute_layout_with_measure(root_id, available, &mut measured) {
+            wl_shell_log::warn!("ui layout: {e}");
+        }
+    }
+    // A flip's back is given its front's size (a column sizes an absolute
+    // child along its cross axis by its content, insets or not); again
+    // for flips whose front that changes.
+    for _ in 0..4 {
+        let mut sized = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if !matches!(n.kind, Kind::Flip { .. }) || n.children.len() < 2 {
+                continue;
+            }
+            let back = i + 1 + n.children[0].count();
+            let Ok(front) = taffy.layout(ids[i + 1]) else {
+                continue;
+            };
+            let size = Size {
+                width: Dimension::length(front.size.width),
+                height: Dimension::length(front.size.height),
+            };
+            let mut s = taffy.style(ids[back]).cloned().unwrap_or_default();
+            if s.size != size {
+                s.size = size;
+                let _ = taffy.set_style(ids[back], s);
+                sized = true;
+            }
+        }
+        if !sized {
             break;
         }
         if let Err(e) = taffy.compute_layout_with_measure(root_id, available, &mut measured) {
@@ -821,5 +873,35 @@ mod tests {
         assert_eq!((l.rects[1].w, l.rects[1].h), TOGGLE_SIZE);
         assert_eq!((l.rects[2].w, l.rects[2].h), (120.0, SLIDER_HEIGHT));
         assert_eq!((l.rects[3].w, l.rects[3].h), (1.0, SLIDER_HEIGHT));
+    }
+
+    #[test]
+    fn a_flips_back_takes_its_fronts_rect() {
+        // A back much bigger than the front, in a row after a sibling.
+        let flip = Node::new(Kind::Flip { flipped: None }).with_children(vec![
+            sized(Node::new(Kind::Col), 60.0, 40.0),
+            Node::new(Kind::Col).with_children(vec![sized(Node::new(Kind::Col), 200.0, 300.0)]),
+        ]);
+        let mut row =
+            Node::new(Kind::Row).with_children(vec![sized(Node::new(Kind::Col), 10.0, 10.0), flip]);
+        row.layout.gap = Some(5.0);
+        let l = lay(
+            &row,
+            Bounds::Content {
+                max_w: 400.0,
+                max_h: 400.0,
+            },
+        );
+        let front = Rect {
+            x: 15.0,
+            y: 0.0,
+            w: 60.0,
+            h: 40.0,
+        };
+        // The flip is its front's size, and so the row.
+        assert_eq!(l.rects[2], front);
+        assert_eq!(l.rects[3], front);
+        assert_eq!(l.rects[4], front, "the back");
+        assert_eq!(l.size(), (75.0, 40.0));
     }
 }

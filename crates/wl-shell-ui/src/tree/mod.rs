@@ -46,6 +46,16 @@
 //! hears the text at most every `CHANGE_EVERY` (the last change always
 //! goes, from the timer), `on_submit` hears Enter. What the timer or the
 //! keys tell the plugin waits in `take_events`.
+//!
+//! Flips (`ui.flip`) turn here too (gesture.rs): a right press on one, a
+//! `flip = true` button, a click on its back's buttons, the pointer
+//! leaving it, Escape (`key` takes it while one is on its back). Their
+//! turns are painted on ticks, as gliding scroll areas are; `on_flip`
+//! hears them through `take_events`. Nodes shown on hover show while
+//! the pointer is inside their tracked ancestor (`State::inside`). A
+//! left press on a node with `drag` that moves `TreeStyle::drag_threshold`
+//! is no click but a drag (`TreeOutput::Drag`): the owner starts it,
+//! with `drag_icon` under the pointer.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -71,8 +81,10 @@ use crate::field::{Field, FieldKey};
 use crate::{Rect, Spring, Sub};
 
 pub mod anim;
+pub mod gesture;
 
 use anim::{Pacer, Sheets};
+use gesture::{FlipClick, Flips};
 
 /// A dragged slider's `on_change` at most this often.
 const CHANGE_EVERY: Duration = Duration::from_millis(33);
@@ -90,6 +102,7 @@ const SNAP_RESPONSE: f64 = 220.0;
 /// The most time one step of a glide covers, seconds.
 const GLIDE_MAX_STEP: f64 = 0.05;
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const ROW_SWIPE: f32 = 40.0;
 
 /// The caret's blink: shown, then hidden, this long each, seconds; it
@@ -142,6 +155,57 @@ pub enum TreeKey {
     /// Read the clipboard and `paste` it.
     Paste,
 }
+
+/// What a pointer event on a tree means for its owner.
+#[derive(Debug, PartialEq)]
+pub enum TreeOutput {
+    /// Tell the plugin: node `key` heard this.
+    Event(String, PopupEvent),
+    /// A press on a node with `drag` moved far enough: drag it out.
+    Drag(DragStart),
+}
+
+impl TreeOutput {
+    /// The event for the plugin, if it is one (for owners that don't
+    /// drag out).
+    pub fn event(self) -> Option<(String, PopupEvent)> {
+        match self {
+            TreeOutput::Event(key, event) => Some((key, event)),
+            TreeOutput::Drag(_) => None,
+        }
+    }
+}
+
+/// A drag out of a node, for its owner to start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragStart {
+    /// The node's key: its `drag.on_done` hears how it ended
+    /// (`PopupEvent::DragDone`), if `notify`.
+    pub key: String,
+    /// The file it offers; it exists.
+    pub path: std::path::PathBuf,
+    pub notify: bool,
+    /// The press's serial.
+    pub serial: u32,
+    /// Where the press went down on the node, logical pixels from its
+    /// top left.
+    pub hotspot: (f32, f32),
+}
+
+/// A drag's icon: the node as painted.
+pub struct DragImage {
+    pub image: Image,
+    /// The image's scale.
+    pub scale: i32,
+    /// Its logical size on screen (smaller than the image over the
+    /// scale, if the node is big).
+    pub size: (i32, i32),
+    /// Where the pointer is on it, logical pixels.
+    pub hotspot: (i32, i32),
+}
+
+/// The largest a drag's icon is, logical pixels.
+const DRAG_ICON_MAX: f32 = 128.0;
 /// Tags of tree requests, unique in the process.
 pub fn next_tag() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1 << 52);
@@ -157,6 +221,9 @@ struct Painted {
     size: (f64, f64),
     buffer: WlBuffer,
     time_due: Option<i64>,
+    /// The image, if the tree has nodes that drag out (their icons are
+    /// cut from it).
+    pixels: Option<Image>,
 }
 
 /// A live node on its own subsurface.
@@ -253,6 +320,9 @@ pub struct TreeStyle {
     /// The picture behind it, for its glass boxes (None: they are
     /// cards).
     pub glass: Option<ui::Glass>,
+    /// How far a press on a node with `drag` moves before it drags,
+    /// logical pixels.
+    pub drag_threshold: f32,
 }
 
 pub struct TreeView<P: Program> {
@@ -325,6 +395,16 @@ pub struct TreeView<P: Program> {
     kept: Option<KeptMap>,
     /// Held hovered from outside (`hold_hover`).
     held: bool,
+    /// The flips' sides and turns.
+    flips: Flips,
+    /// Turns made by input, for `on_flip`.
+    turned: Vec<gesture::Turn>,
+    /// The tree has nodes shown on hover: `State::inside` changing
+    /// repaints it.
+    reveals: bool,
+    /// A left press on a node with `drag`: its key, where, and its
+    /// serial.
+    drag_press: Option<(String, f32, f32, u32)>,
 }
 
 impl<P: Program> TreeView<P> {
@@ -340,6 +420,7 @@ impl<P: Program> TreeView<P> {
     ) -> Result<Self, String> {
         let mut t = Self::unpainted(g, assets, qh, tree, style, scale)?;
         t.sync_typed();
+        t.sync_flips();
         t.paint();
         Ok(t)
     }
@@ -364,6 +445,10 @@ impl<P: Program> TreeView<P> {
             assets,
             qh: qh.clone(),
             player: ui::Player::new(style.animations),
+            flips: Flips::new(style.animations),
+            turned: Vec::new(),
+            reveals: tree.reveals(),
+            drag_press: None,
             armed: style.initially_armed,
             style,
             scale: scale.max(1),
@@ -414,9 +499,30 @@ impl<P: Program> TreeView<P> {
     pub fn set_tree(&mut self, tree: Arc<ui::Node>) {
         if self.tree != tree {
             self.tree = tree;
+            self.reveals = self.tree.reveals();
             self.sync_typed();
+            self.sync_flips();
             self.paint();
         }
+    }
+
+    /// The flips of the tree: kept by key, turned where `flipped`
+    /// changed.
+    fn sync_flips(&mut self) {
+        let turned = self.flips.sync(&self.tree, anim::now());
+        self.turned.extend(turned);
+        self.flips_turned();
+    }
+
+    /// Flips turned (`self.turned`): their `on_flip` hears it, and the
+    /// state shows where they are.
+    fn flips_turned(&mut self) {
+        for (key, back) in std::mem::take(&mut self.turned) {
+            if self.handlers(&key).flip {
+                self.outbox.push((key, PopupEvent::Flip(back)));
+            }
+        }
+        self.state.flips = self.flips.shown();
     }
 
     /// The remote image `src` arrived: paint again if the tree shows it.
@@ -473,6 +579,8 @@ impl<P: Program> TreeView<P> {
         if on != self.style.animations {
             self.style.animations = on;
             self.player.set_enabled(on);
+            self.flips.set_animations(on);
+            self.state.flips = self.flips.shown();
             self.paint();
         }
     }
@@ -562,12 +670,14 @@ impl<P: Program> TreeView<P> {
         self.unsent = other.unsent.clone();
         self.text_sent = other.text_sent;
         self.gliding = other.gliding.clone();
+        self.flips = other.flips.clone();
         self.state = ui::State {
             pressed: None,
             sliders: Vec::new(),
             ..other.state.clone()
         };
         self.sync_typed();
+        self.sync_flips();
         if before != self.state {
             self.paint();
         }
@@ -736,10 +846,19 @@ impl<P: Program> TreeView<P> {
         (self.outbox).push((key.to_string(), PopupEvent::Text(text.into())));
     }
 
-    /// A key, while the surface has the keyboard: the focused input's.
+    /// A key, while the surface has the keyboard: the focused input's;
+    /// Escape, while a flip is on its back, turns them back.
     pub fn key(&mut self, event: &KeyEvent, mods: Modifiers) -> TreeKey {
         if self.frozen {
             return TreeKey::Ignored;
+        }
+        if event.keysym == Keysym::Escape && self.flips.any_back() {
+            let before = self.state.clone();
+            let turned = self.flips.all_front(anim::now());
+            self.turned.extend(turned);
+            self.flips_turned();
+            self.repaint(&before);
+            return TreeKey::Taken;
         }
         let Some(key) = self.focus_key() else {
             return TreeKey::Ignored;
@@ -1033,6 +1152,7 @@ impl<P: Program> TreeView<P> {
             ),
             buffer,
             time_due: r.time_due,
+            pixels: request.tree.drags().then(|| r.image.clone()),
         };
         if let Some(old) = self.content.replace(painted) {
             self.stale.push(old.buffer);
@@ -1189,6 +1309,7 @@ impl<P: Program> TreeView<P> {
             || self.blink_due(now).is_some()
             || self.unsent.is_some()
             || !self.gliding.is_empty()
+            || self.flips.moving()
     }
 
     /// When the gliding scroll areas move next, if they do and the tree
@@ -1257,7 +1378,16 @@ impl<P: Program> TreeView<P> {
             .map(|at| (at as f64 - now).clamp(0.001, 1.0));
         let inputs = self.blink_due(now).into_iter().chain(self.unsent_due());
         let glide = self.glide_due(now);
-        let due = (due.into_iter().chain(time).chain(inputs).chain(glide)).reduce(f64::min);
+        // A turning flip's next step, like a glide's, after the last
+        // one's paint; or the pointer's grace off one running out.
+        let flips = self.flips.due(now).filter(|_| self.wanted.is_none());
+        let due = (due
+            .into_iter()
+            .chain(time)
+            .chain(inputs)
+            .chain(glide)
+            .chain(flips))
+        .reduce(f64::min);
         self.pacer.arm(due)
     }
 
@@ -1294,6 +1424,9 @@ impl<P: Program> TreeView<P> {
         // scroll areas glide.
         let before = self.state.clone();
         self.glide(now);
+        let turned = self.flips.advance(now);
+        self.turned.extend(turned);
+        self.flips_turned();
         let shown = self.caret_shown(now);
         if let Some(c) = self.state.focus.as_mut() {
             c.shown = shown;
@@ -1327,6 +1460,12 @@ impl<P: Program> TreeView<P> {
     pub fn takes_press(&self, x: f32, y: f32) -> bool {
         (self.content.as_ref())
             .is_some_and(|c| (c.hits.iter()).any(|h| (h.press || h.swipe) && h.rect.contains(x, y)))
+    }
+
+    /// Whether a right press at (`x`, `y`) turns a flip (so it is no
+    /// right click for the owner).
+    pub fn turns_at(&self, x: f32, y: f32) -> bool {
+        (self.content.as_ref()).is_some_and(|c| gesture::right_press(&c.hits, x, y).is_some())
     }
 
     /// Whether the wheel at (`x`, `y`) is a node's: one with `on_scroll`,
@@ -1389,6 +1528,7 @@ impl<P: Program> TreeView<P> {
         self.state.pressed = None;
         self.pressed_link = None;
         self.swipe = None;
+        self.drag_press = None;
         self.repaint(&before);
     }
 
@@ -1451,26 +1591,89 @@ impl<P: Program> TreeView<P> {
     }
 
     /// A pointer event at (`x`, `y`) in the tree. Repaints what it
-    /// changes; returns what to tell the plugin: a node's key and what
-    /// happened to it.
-    pub fn pointer(
-        &mut self,
-        kind: &PointerEventKind,
-        x: f32,
-        y: f32,
-    ) -> Option<(String, PopupEvent)> {
+    /// changes; returns what to tell the plugin (a node's key and what
+    /// happened to it), or a drag to start.
+    pub fn pointer(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> Option<TreeOutput> {
         if self.frozen || self.held {
             return None;
         }
         let before = self.state.clone();
         let action = match self.pointer_input(kind, x, y) {
             true => None,
-            false => self.input(kind, x, y),
+            false => match self.drag_motion(kind, x, y) {
+                Some(drag) => Some(TreeOutput::Drag(drag)),
+                None => (self.input(kind, x, y)).map(|(key, ev)| TreeOutput::Event(key, ev)),
+            },
         };
+        if !self.turned.is_empty() {
+            self.flips_turned();
+        }
         if before != self.state {
             self.repaint(&before);
         }
         action
+    }
+
+    /// A press on a node with `drag` that has moved far enough: the drag,
+    /// its press cancelled (no click, no pressed look). A file that isn't
+    /// there isn't dragged.
+    fn drag_motion(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> Option<DragStart> {
+        if !matches!(kind, PointerEventKind::Motion { .. }) {
+            return None;
+        }
+        let (key, px, py, serial) = self.drag_press.as_ref()?;
+        if !gesture::drags((*px, *py), (x, y), self.style.drag_threshold) {
+            return None;
+        }
+        let (key, px, py, serial) = (key.clone(), *px, *py, *serial);
+        self.drag_press = None;
+        let c = self.content.as_ref()?;
+        let rect = c.hits.iter().find(|h| h.key == key && h.drag)?.rect;
+        let spec = (c.request.tree.walk().into_iter())
+            .find(|n| n.key.as_ref() == Some(&key))
+            .and_then(|n| n.drag.clone())?;
+        if !spec.path.exists() {
+            return None;
+        }
+        self.state.pressed = None;
+        self.pressed_link = None;
+        self.swipe = None;
+        Some(DragStart {
+            key,
+            path: spec.path,
+            notify: spec.notify,
+            serial,
+            hotspot: (px - rect.x, py - rect.y),
+        })
+    }
+
+    /// Node `key`'s icon for a drag (`start`): the node as painted, at
+    /// most `DRAG_ICON_MAX` big (shrunk on screen if it is bigger), with
+    /// the pointer where the press went down on it.
+    pub fn drag_icon(&self, start: &DragStart) -> Option<DragImage> {
+        let c = self.content.as_ref()?;
+        let img = c.pixels.as_ref()?;
+        let rect = c.hits.iter().find(|h| h.key == start.key)?.rect;
+        let s = self.scale.max(1) as f32;
+        let x0 = ((rect.x * s).floor().max(0.0) as u32).min(img.width);
+        let y0 = ((rect.y * s).floor().max(0.0) as u32).min(img.height);
+        let x1 = (((rect.x + rect.w) * s).ceil().max(0.0) as u32).min(img.width);
+        let y1 = (((rect.y + rect.h) * s).ceil().max(0.0) as u32).min(img.height);
+        let image = crop(img, x0, y0, x1, y1)?;
+        let (w, h) = (image.width as f32 / s, image.height as f32 / s);
+        let k = (DRAG_ICON_MAX / w.max(h)).min(1.0);
+        Some(DragImage {
+            image,
+            scale: self.scale.max(1),
+            size: (
+                (w * k).round().max(1.0) as i32,
+                (h * k).round().max(1.0) as i32,
+            ),
+            hotspot: (
+                (start.hotspot.0 * k).round() as i32,
+                (start.hotspot.1 * k).round() as i32,
+            ),
+        })
     }
 
     /// A press on an input puts the caret there, and a drag from it
@@ -1526,9 +1729,27 @@ impl<P: Program> TreeView<P> {
             .find(|h| h.press && h.rect.contains(x, y));
         let state = &mut self.state;
         state.hovered = hit.filter(|h| h.enabled).map(|h| h.key.clone());
+        // Every tracked node under it, for what shows on hover; a flip on
+        // its back that it is off turns back soon.
+        let now = anim::now();
+        state.inside = match kind {
+            PointerEventKind::Leave { .. } => Vec::new(),
+            _ => gesture::inside(&c.hits, x, y),
+        };
+        self.flips.track(&state.inside, now);
         match kind {
             PointerEventKind::Leave { .. } => {
                 state.hovered = None;
+                return None;
+            }
+            // A right press turns the flip under it over (or back).
+            PointerEventKind::Press {
+                button: BTN_RIGHT, ..
+            } => {
+                if let Some(key) = gesture::right_press(&c.hits, x, y) {
+                    let turned = self.flips.toggle(&key, &self.tree, now);
+                    self.turned.extend(turned);
+                }
                 return None;
             }
             PointerEventKind::Axis {
@@ -1633,7 +1854,9 @@ impl<P: Program> TreeView<P> {
                 return None;
             }
             PointerEventKind::Press {
-                button: BTN_LEFT, ..
+                button: BTN_LEFT,
+                serial,
+                ..
             } => {
                 state.pressed = press
                     .filter(|h| {
@@ -1643,8 +1866,12 @@ impl<P: Program> TreeView<P> {
                     })
                     .map(|h| h.key.clone());
                 self.pressed_link = press.and_then(|h| h.link.clone());
+                // A press on a node that drags out may become a drag.
+                self.drag_press =
+                    (press.filter(|h| h.drag && h.enabled)).map(|h| (h.key.clone(), x, y, *serial));
                 self.swipe = if press.is_some_and(|h| {
                     matches!(h.kind, "slider" | "toggle" | "link")
+                        || h.drag
                         || (h.kind == "button" && (!h.swipe || !h.enabled))
                 }) {
                     None
@@ -1665,6 +1892,9 @@ impl<P: Program> TreeView<P> {
             _ => return None,
         }
         let release = matches!(kind, PointerEventKind::Release { .. });
+        if release {
+            self.drag_press = None;
+        }
         if release
             && let Some((swipe, sx, sy)) = self.swipe.take()
             && (x - sx).hypot(y - sy) >= ROW_SWIPE
@@ -1714,6 +1944,21 @@ impl<P: Program> TreeView<P> {
             }
             Kind::Toggle { value, .. } if release && over => PopupEvent::Toggle(!value),
             Kind::Input { .. } => return None,
+            Kind::Button { .. } if release && over => {
+                // On a flip, it may turn it: after the click, which the
+                // plugin hears unless it only turns it.
+                if let Some((flip, what)) = gesture::button_flip(h) {
+                    let turned = match what {
+                        FlipClick::Toggle => self.flips.toggle(&flip, &self.tree, now),
+                        FlipClick::Front => self.flips.turn(&flip, false, &self.tree, now),
+                    };
+                    self.turned.extend(turned);
+                }
+                if !gesture::click_heard(h.flip, n.handlers.click) {
+                    return None;
+                }
+                PopupEvent::Click
+            }
             _ if release && over => PopupEvent::Click,
             _ => return None,
         };
@@ -1764,6 +2009,8 @@ impl<P: Program> TreeView<P> {
             .collect();
         let whole = before.scroll != after.scroll
             || refocused
+            || before.flips != after.flips
+            || (self.reveals && before.inside != after.inside)
             || (touched.iter()).any(|k| k.is_some() && !lives.contains(k));
         if whole {
             // The live layers follow once it's in.
@@ -2002,6 +2249,27 @@ fn shortcut_matches(s: &str, sym: Keysym, mods: Modifiers) -> bool {
 /// Whether `tree` has an input that takes text.
 pub fn takes_text(tree: &ui::Node) -> bool {
     (tree.walk().into_iter()).any(|n| matches!(n.kind, Kind::Input { enabled: true, .. }))
+}
+
+/// The pixels of `img` from (`x0`, `y0`) to (`x1`, `y1`), exclusive;
+/// None if that is empty.
+fn crop(img: &Image, x0: u32, y0: u32, x1: u32, y1: u32) -> Option<Image> {
+    let (x1, y1) = (x1.min(img.width), y1.min(img.height));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let stride = img.width as usize * 4;
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in y0..y1 {
+        let from = y as usize * stride + x0 as usize * 4;
+        data.extend_from_slice(img.data.get(from..from + w as usize * 4)?);
+    }
+    Some(Image {
+        width: w,
+        height: h,
+        data,
+    })
 }
 
 /// `n` with its buttons disabled.

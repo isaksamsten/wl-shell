@@ -64,7 +64,7 @@ use wl_shell_ui::{IRect, Rect, Spring, Sub};
 
 use crate::app::WlDock;
 use crate::banners::{BannerId, Timer};
-use crate::config::{SideAlign, Position};
+use crate::config::{Position, SideAlign};
 use crate::view::DockPlace;
 use wl_shell_ui::tree::{self as treeview, TreeStyle};
 
@@ -802,15 +802,24 @@ impl BannerView {
                 BannerInput::None
             }
             PointerEventKind::Press { button, .. } => {
-                let Some(i) = over.filter(|_| button == BTN_LEFT) else {
+                let Some(i) = over else {
                     return BannerInput::None;
                 };
+                if button != BTN_LEFT {
+                    // A right press turns a flip under it.
+                    let (lx, ly) = self.local(i, x, y);
+                    self.cards[i].tree.pointer(&e.kind, lx, ly);
+                    return BannerInput::None;
+                }
                 let (lx, ly) = self.local(i, x, y);
                 // An OSD is never swiped, and has no `×`.
                 let osd = self.cards[i].osd;
                 let on_close = on_close && !osd;
                 let locked = osd || self.cards[i].tree.locks_swipe(lx, ly);
-                if !on_close && let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
+                if !on_close
+                    && let Some((key, ev)) = (self.cards[i].tree.pointer(&e.kind, lx, ly))
+                        .and_then(treeview::TreeOutput::event)
+                {
                     self.pressed = Some(Press {
                         id: self.cards[i].id.clone(),
                         at: (x, y),
@@ -851,7 +860,9 @@ impl BannerView {
                 }
                 if let Some(i) = over {
                     let (lx, ly) = self.local(i, x, y);
-                    if let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
+                    if let Some((key, ev)) = (self.cards[i].tree.pointer(&e.kind, lx, ly))
+                        .and_then(treeview::TreeOutput::event)
+                    {
                         return BannerInput::Event(self.cards[i].id.clone(), key, ev);
                     }
                 }
@@ -893,7 +904,9 @@ impl BannerView {
                 }
                 if !p.on_close {
                     let (lx, ly) = self.local(i, x, y);
-                    if let Some((key, ev)) = self.cards[i].tree.pointer(&e.kind, lx, ly) {
+                    if let Some((key, ev)) = (self.cards[i].tree.pointer(&e.kind, lx, ly))
+                        .and_then(treeview::TreeOutput::event)
+                    {
                         return BannerInput::Event(p.id, key, ev);
                     }
                 }
@@ -1163,6 +1176,8 @@ fn tree_style(style: &BannerStyle, max: (f32, f32)) -> TreeStyle {
         animations: style.animations,
         initially_armed: true,
         glass: None,
+        // It drags nothing out (yet).
+        drag_threshold: 6.0,
     }
 }
 

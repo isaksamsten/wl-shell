@@ -1033,6 +1033,8 @@ impl State {
             Scroll(_) => "on_scroll",
             Submit(_) => "on_submit",
             Toggle(_) | Change(_) | Text(_) => "on_change",
+            Flip(_) => "on_flip",
+            DragDone(_) => "on_drag_done",
         };
         self.enter(name, || {
             let all: Table = self.lua.named_registry_value(HANDLERS)?;
@@ -1061,6 +1063,8 @@ impl State {
                 Link(url) => f.call::<()>(url.as_ref()),
                 Swipe(dir) | Scroll(dir) => f.call::<()>(dir.name()),
                 Text(s) | Submit(s) => f.call::<()>(s.as_ref()),
+                Flip(back) => f.call::<()>(back),
+                DragDone(action) => f.call::<()>(action),
             };
             self.lua.remove_app_data::<crate::channel::Activation>();
             result

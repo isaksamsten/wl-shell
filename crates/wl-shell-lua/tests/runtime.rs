@@ -562,6 +562,51 @@ fn popup_handlers_run_on_the_instance() {
 }
 
 #[test]
+fn flips_and_drags_reach_their_handlers() {
+    use wl_shell_lua::channel::PopupEvent;
+    let (rt, recv) = runtime();
+    rt.configure(vec![code(
+        "f",
+        "local log = {}
+         local ui = shell.ui
+         return {
+           popup = function()
+             return ui.flip{ key = 'cell', on_flip = function(back) log[#log + 1] = 'flip:' .. tostring(back) end,
+               ui.col{ key = 'front', drag = { path = '/tmp/x.png', on_done = function(a)
+                 log[#log + 1] = 'done:' .. tostring(a) end } },
+               ui.col{},
+             }
+           end,
+           label = function() return table.concat(log, ',') end,
+         }",
+    )]);
+    loaded(&recv, "f");
+    let request = |kind| {
+        let ticket = rt.request("f", kind, WAIT).unwrap();
+        next(&recv, |e| match e {
+            Event::Answer(a) if a.id == ticket.id => Some(a.result.unwrap()),
+            _ => None,
+        })
+    };
+    assert!(matches!(request(RequestKind::Popup), Reply::Popup(Some(_))));
+    for (key, event) in [
+        ("cell", PopupEvent::Flip(true)),
+        ("front", PopupEvent::DragDone(Some("move"))),
+        ("front", PopupEvent::DragDone(None)),
+    ] {
+        let key = key.into();
+        assert_eq!(
+            request(RequestKind::Interaction { key, event }),
+            Reply::Done
+        );
+    }
+    assert_eq!(
+        label(&rt, &recv, "f").unwrap().as_deref(),
+        Some("flip:true,done:move,done:nil")
+    );
+}
+
+#[test]
 fn notification_ui_and_input_handlers() {
     use wl_shell_lua::channel::{Activation, PopupEvent, Swipe};
     use wl_shell_lua::ui::{Kind, TextStyle};

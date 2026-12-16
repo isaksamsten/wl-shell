@@ -1651,3 +1651,129 @@ fn a_box_alone_is_its_background() {
     assert_eq!(whole.data[below..], boxed.data[below..]);
     assert_ne!(whole.data[..below], boxed.data[..below], "the title");
 }
+
+/// A flip: a red front with a click, a back with a button and a blue
+/// block much bigger than the front.
+fn flip_tree() -> Node {
+    let front = with(block(0xff0000ff, 40.0, 20.0), |n| {
+        n.key = Some("front".into());
+        n.handlers.click = true;
+    });
+    let back = with(
+        Node::new(Kind::Col).with_children(vec![
+            with(block(0x0000ffff, 200.0, 200.0), |n| {
+                n.layout.min_height = Some(Length::Px(200.0));
+            }),
+            button(ButtonVariant::Plain, "btn", vec![]),
+        ]),
+        |n| n.look.background = Some(Color::Rgba(0x0000ffff)),
+    );
+    with(
+        Node::new(Kind::Flip { flipped: None }).with_children(vec![front, back]),
+        |n| n.key = Some("f".into()),
+    )
+}
+
+fn flipped(t: f32) -> ui::Rendered {
+    let state = State {
+        flips: vec![("f".into(), t)],
+        ..State::default()
+    };
+    let bounds = ui::Bounds::Content {
+        max_w: 400.0,
+        max_h: 400.0,
+    };
+    paint(flip_tree(), bounds, 1, state)
+}
+
+#[test]
+fn a_flip_shows_one_side_in_its_fronts_size() {
+    let px = |r: &ui::Rendered, x: u32, y: u32| {
+        let i = ((y * r.image.width + x) * 4) as usize;
+        [0, 1, 2, 3].map(|k| r.image.data[i + k])
+    };
+    let keys = |r: &ui::Rendered| r.hits.iter().map(|h| h.key.clone()).collect::<Vec<_>>();
+    // The front, and its hits.
+    let front = flipped(0.0);
+    assert_eq!((front.width, front.height), (40.0, 20.0));
+    assert_eq!(px(&front, 20, 10), [0, 0, 255, 255], "red");
+    assert_eq!(keys(&front), ["f", "front"]);
+    assert_eq!(front.hits[1].flip_of.as_deref(), Some("f"));
+    assert!(!front.hits[1].back);
+    // The back: cut to the front's size; its button on the back.
+    let back = flipped(1.0);
+    assert_eq!((back.width, back.height), (40.0, 20.0));
+    assert_eq!(px(&back, 20, 10), [255, 0, 0, 255], "blue");
+    assert_eq!(keys(&back), ["f"], "the button is cut off");
+    // Turning: only the flip's own hit, and squeezed toward its middle.
+    let turning = flipped(0.25);
+    assert_eq!(keys(&turning), ["f"]);
+    assert_eq!(px(&turning, 1, 10)[3], 0, "the edge is bare");
+    assert!(px(&turning, 20, 10)[2] > 150, "red in the middle");
+    let turning = flipped(0.75);
+    assert_eq!(px(&turning, 1, 10)[3], 0);
+    assert!(px(&turning, 20, 10)[0] > 150, "blue in the middle");
+}
+
+#[test]
+fn a_flips_back_has_hits_where_it_fits() {
+    // A back that fits: its button is hit, on the back.
+    let mut tree = flip_tree();
+    tree.children[1].children.remove(0);
+    let state = State {
+        flips: vec![("f".into(), 1.0)],
+        ..State::default()
+    };
+    let bounds = ui::Bounds::Content {
+        max_w: 400.0,
+        max_h: 400.0,
+    };
+    let r = paint(tree, bounds, 1, state);
+    let btn = r.hits.iter().find(|h| h.key == "btn").expect("the button");
+    assert_eq!(btn.flip_of.as_deref(), Some("f"));
+    assert!(btn.back);
+}
+
+#[test]
+fn hover_nodes_show_inside_their_tracked_ancestor() {
+    let more = with(
+        button(ButtonVariant::Filled, "more", vec![icon("x")]),
+        |n| {
+            n.shown = ui::Shown::Hover;
+        },
+    );
+    let cell = with(
+        Node::new(Kind::Stack {
+            place: Place {
+                x: Align::End,
+                y: Align::Start,
+            },
+        })
+        .with_children(vec![block(0x00ff00ff, 60.0, 40.0), more]),
+        |n| {
+            n.key = Some("cell".into());
+            n.handlers.click = true;
+        },
+    );
+    let bounds = ui::Bounds::Content {
+        max_w: 400.0,
+        max_h: 400.0,
+    };
+    let at = |inside: Vec<String>| {
+        let state = State {
+            inside,
+            ..State::default()
+        };
+        paint(cell.clone(), bounds, 1, state)
+    };
+    let hidden = at(Vec::new());
+    let shown = at(vec!["cell".into()]);
+    // It takes its room either way.
+    assert_eq!((hidden.width, hidden.height), (shown.width, shown.height));
+    assert!(hidden.hits.iter().all(|h| h.key != "more"));
+    assert!(shown.hits.iter().any(|h| h.key == "more"));
+    assert_ne!(hidden.image, shown.image);
+    // Inside something else, it stays hidden.
+    let elsewhere = at(vec!["other".into()]);
+    assert_eq!(elsewhere.image, hidden.image);
+}

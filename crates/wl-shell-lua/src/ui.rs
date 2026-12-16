@@ -24,10 +24,10 @@ use wl_shell_render::ui::canvas::MAX_COMMANDS;
 pub use wl_shell_render::ui::*;
 
 /// The constructors, by kind.
-pub const KINDS: [&str; 20] = [
+pub const KINDS: [&str; 21] = [
     "col", "row", "grid", "stack", "box", "scroll", "spacer", "divider", "text", "icon",
     "app_icon", "image", "canvas", "button", "slider", "toggle", "progress", "code", "time",
-    "input",
+    "input", "flip",
 ];
 
 /// The most nodes a tree may have, and how deep it may be.
@@ -147,6 +147,10 @@ pub(crate) struct Builder<'a> {
     /// Handlers by node key: `{ on_click = fn, ... }`.
     handlers: Table,
     nodes: usize,
+    /// How many tracked nodes (`Node::tracked`) and flips the node being
+    /// read is in.
+    tracked: usize,
+    flips: usize,
 }
 
 type R<T> = Result<T, String>;
@@ -442,6 +446,8 @@ impl<'a> Builder<'a> {
             lua,
             handlers: lua.create_table()?,
             nodes: 0,
+            tracked: 0,
+            flips: 0,
         })
     }
 
@@ -531,6 +537,26 @@ impl<'a> Builder<'a> {
             ),
         };
         node.reveal = p.bool("reveal")?.unwrap_or(false);
+        node.shown = (p.pick(
+            "shown",
+            &[("always", Shown::Always), ("hover", Shown::Hover)],
+        )?)
+        .unwrap_or_default();
+        if node.shown == Shown::Hover && self.tracked == 0 {
+            return Err(p.err(
+                "shown",
+                "'hover' needs a keyed ancestor with a handler or hover",
+            ));
+        }
+        node.flip = p.bool("flip")?;
+        if node.flip.is_some() {
+            if kind != "button" {
+                return Err(p.err("flip", "only a button has it"));
+            }
+            if self.flips == 0 {
+                return Err(p.err("flip", "needs a ui.flip around the button"));
+            }
+        }
         // Handlers, kept by key.
         let mut found = Vec::new();
         for field in [
@@ -541,6 +567,7 @@ impl<'a> Builder<'a> {
             "swipe",
             "on_submit",
             "on_scroll",
+            "on_flip",
         ] {
             match p.get(field)? {
                 Value::Nil => {}
@@ -550,6 +577,9 @@ impl<'a> Builder<'a> {
                     }
                     if field == "on_submit" && !matches!(node.kind, Kind::Input { .. }) {
                         return Err(p.err(field, "only an input has it"));
+                    }
+                    if field == "on_flip" && kind != "flip" {
+                        return Err(p.err(field, "only a ui.flip has it"));
                     }
                     found.push((field, f));
                 }
@@ -561,8 +591,20 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // Dragging out: `drag = { path = ..., on_done = fn }`.
+        if let Some((spec, done)) = drag(&p)? {
+            if found.iter().any(|(f, _)| *f == "swipe") {
+                return Err(p.err("drag", "a node can't have both `drag` and `swipe`"));
+            }
+            node.drag = Some(spec);
+            node.handlers.drag = true;
+            found.extend(done.map(|f| ("on_drag_done", f)));
+        }
         let tracked = node.kind.interactive() || node.kind.animated();
-        if node.key.is_none() && (tracked || node.reveal || !found.is_empty()) {
+        let given_key = node.key.is_some();
+        if node.key.is_none()
+            && (tracked || node.reveal || node.drag.is_some() || !found.is_empty())
+        {
             node.key = Some(format!("#{at}"));
         }
         if !found.is_empty() {
@@ -578,6 +620,8 @@ impl<'a> Builder<'a> {
                     "swipe" => node.handlers.swipe = true,
                     "on_submit" => node.handlers.submit = true,
                     "on_scroll" => node.handlers.scroll = true,
+                    "on_flip" => node.handlers.flip = true,
+                    "on_drag_done" => {}
                     _ => unreachable!(),
                 }
             }
@@ -593,15 +637,31 @@ impl<'a> Builder<'a> {
                 })
                 .max()
                 .unwrap_or(0);
-            for i in 1..=last {
-                let v: Value = t.raw_get(i).map_err(|e| e.to_string())?;
-                if matches!(v, Value::Nil | Value::Boolean(false)) {
-                    continue;
+            // What the children are in, for `shown` and `flip`.
+            let (tracked, flip) = (node.tracked() as usize, (kind == "flip") as usize);
+            self.tracked += tracked;
+            self.flips += flip;
+            let mut read = || -> R<()> {
+                for i in 1..=last {
+                    let v: Value = t.raw_get(i).map_err(|e| e.to_string())?;
+                    if matches!(v, Value::Nil | Value::Boolean(false)) {
+                        continue;
+                    }
+                    let name = format!("{path}[{i}]");
+                    let at = format!("{at}.{i}");
+                    children.push(self.node(v, &name, &at, depth + 1)?);
                 }
-                let name = format!("{path}[{i}]");
-                let at = format!("{at}.{i}");
-                children.push(self.node(v, &name, &at, depth + 1)?);
-            }
+                Ok(())
+            };
+            let read = read();
+            self.tracked -= tracked;
+            self.flips -= flip;
+            read?;
+        }
+        if kind == "flip" && (!given_key || children.len() != 2) {
+            return Err(format!(
+                "{path}: ui.flip needs a key and two children: its front and its back"
+            ));
         }
         if kind == "code" {
             children = self.code(&p)?;
@@ -786,6 +846,9 @@ impl<'a> Builder<'a> {
                 live: live(p)?,
                 indeterminate: p.bool("indeterminate")?.unwrap_or(false),
                 transition: transition(p)?,
+            },
+            "flip" => Kind::Flip {
+                flipped: p.bool("flipped")?,
             },
             "input" => {
                 // One line: control characters (line breaks) as spaces.
@@ -1046,6 +1109,61 @@ fn pixels(p: &Props) -> R<Option<Arc<Image>>> {
             .ok_or_else(|| p.err("pixels", "invalid RGB(A)8 image data"))
         }
         _ => Err(p.err("pixels", "expected an image handle or a pixel tuple")),
+    }
+}
+
+/// `drag = { path = '/a/file' or '~/a/file', on_done = function(action) }`:
+/// what dragging the node out offers, and its `on_done`.
+fn drag(p: &Props) -> R<Option<(DragSpec, Option<Function>)>> {
+    let t = match p.get("drag")? {
+        Value::Nil | Value::Boolean(false) => return Ok(None),
+        Value::Table(t) => t,
+        v => {
+            return Err(p.err(
+                "drag",
+                &format!("expected a table with `path`, got {}", v.type_name()),
+            ));
+        }
+    };
+    let path = format!("{}.drag", p.path);
+    let d = Props { t: &t, path: &path };
+    let file = match d.get("path")? {
+        Value::String(s) => s.to_string_lossy(),
+        v => {
+            return Err(d.err("path", &format!("expected a string, got {}", v.type_name())));
+        }
+    };
+    let file = expand_home(&file);
+    if !file.is_absolute() {
+        return Err(d.err("path", "expected an absolute path or ~/…"));
+    }
+    let done = match d.get("on_done")? {
+        Value::Nil => None,
+        Value::Function(f) => Some(f),
+        v => {
+            return Err(d.err(
+                "on_done",
+                &format!("expected a function, got {}", v.type_name()),
+            ));
+        }
+    };
+    let spec = DragSpec {
+        path: file,
+        notify: done.is_some(),
+    };
+    Ok(Some((spec, done)))
+}
+
+/// `path` with a leading `~` as the home folder.
+fn expand_home(path: &str) -> std::path::PathBuf {
+    let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match path.strip_prefix('~') {
+        Some("") => home().unwrap_or_else(|| path.into()),
+        Some(rest) if rest.starts_with('/') => match home() {
+            Some(h) => h.join(rest.trim_start_matches('/')),
+            None => path.into(),
+        },
+        _ => path.into(),
     }
 }
 
@@ -1735,5 +1853,92 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn flips_hover_reveals_and_drags() {
+        let (_lua, tree, handlers) = build(
+            "local ui = shell.ui
+             return ui.flip{ key = 'shot', flipped = true, on_flip = function(back) end,
+               ui.col{ key = 'front', on_click = function() end,
+                 drag = { path = '/tmp/a.png', on_done = function(a) end },
+                 ui.button{ key = 'more', icon = 'view-more', shown = 'hover', flip = true },
+               },
+               ui.col{ ui.button{ key = 'copy', flip = false, on_click = function() end },
+                       ui.button{ flip = true, drag = { path = '/tmp/b' } } },
+             }",
+        );
+        let tree = tree.unwrap().unwrap();
+        assert_eq!(
+            tree.kind,
+            Kind::Flip {
+                flipped: Some(true)
+            }
+        );
+        assert!(tree.handlers.flip);
+        let front = &tree.children[0];
+        assert_eq!(
+            front.drag,
+            Some(DragSpec {
+                path: "/tmp/a.png".into(),
+                notify: true
+            })
+        );
+        assert!(front.handlers.drag && front.handlers.click);
+        let more = &front.children[0];
+        assert_eq!((more.shown, more.flip), (Shown::Hover, Some(true)));
+        let back = &tree.children[1];
+        assert_eq!(back.children[0].flip, Some(false));
+        // A drag without `on_done` still gets a key, and doesn't notify.
+        let b = &back.children[1];
+        assert_eq!(b.key.as_deref(), Some("#1.2.2"));
+        assert_eq!(b.drag.as_ref().map(|d| d.notify), Some(false));
+        let entry = |k: &str| handlers.raw_get::<Table>(k).unwrap();
+        assert!(entry("shot").raw_get::<Function>("on_flip").is_ok());
+        assert!(entry("front").raw_get::<Function>("on_drag_done").is_ok());
+        // `~` is the home folder.
+        let (_lua, tree, _) =
+            build("return shell.ui.col{ key = 'a', drag = { path = '~/Pictures/x.png' } }");
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            tree.unwrap().unwrap().drag.unwrap().path,
+            std::path::Path::new(&home).join("Pictures/x.png")
+        );
+    }
+
+    #[test]
+    fn gesture_errors() {
+        let err = |code: &str| {
+            build(&format!("local ui = shell.ui return {code}"))
+                .1
+                .unwrap_err()
+        };
+        let needs = "needs a key and two children";
+        assert!(err("ui.flip{ ui.col{}, ui.col{} }").contains(needs));
+        assert!(err("ui.flip{ key = 'f', ui.col{} }").contains(needs));
+        assert!(err("ui.flip{ key = 'f', ui.col{}, ui.col{}, ui.col{} }").contains(needs));
+        assert!(err("ui.col{ ui.button{ flip = true } }").contains("ui.flip around"));
+        assert!(
+            err("ui.flip{ key = 'f', ui.col{ flip = true }, ui.col{} }").contains("only a button")
+        );
+        assert!(err("ui.col{ on_flip = function() end }").contains("only a ui.flip"));
+        assert!(err("ui.col{ ui.icon{ 'x', shown = 'hover' } }").contains("keyed ancestor"));
+        assert!(err("ui.col{ key = 'k', ui.icon{ 'x', shown = 'hover' } }").contains("keyed"));
+        assert!(err("ui.col{ shown = 'sometimes' }").contains("not one of"));
+        assert!(err("ui.col{ drag = { path = '/a' }, swipe = function() end }").contains("both"));
+        assert!(err("ui.col{ drag = { path = 3 } }").contains("col.drag.path: expected a string"));
+        assert!(err("ui.col{ drag = { path = 'rel/a' } }").contains("absolute"));
+        assert!(err("ui.col{ drag = '/a' }").contains("col.drag"));
+        // A tracked ancestor: a handler, a hover look, or interactive.
+        for ok in [
+            "ui.col{ on_click = function() end, ui.icon{ 'x', shown = 'hover' } }",
+            "ui.col{ key = 'k', hover = { opacity = 1 }, ui.icon{ 'x', shown = 'hover' } }",
+            "ui.flip{ key = 'f', ui.icon{ 'x', shown = 'hover' }, ui.col{} }",
+        ] {
+            assert!(
+                build(&format!("local ui = shell.ui return {ok}")).1.is_ok(),
+                "{ok}"
+            );
+        }
     }
 }

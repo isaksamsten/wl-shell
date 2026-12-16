@@ -308,6 +308,9 @@ struct Incoming {
 enum DragOut {
     Menu(WlOutput),
     Launcher(PathBuf),
+    /// From a widget's popup on the dock on this output: its app, and
+    /// the node's key if its `drag.on_done` wants to hear how it ended.
+    Widget(WlOutput, String, Option<String>),
 }
 
 fn file_drag_offer(path: &Path) -> Vec<(String, Vec<u8>)> {
@@ -1914,6 +1917,8 @@ impl WlDock {
         }
         self.area_events();
         self.widget_events();
+        // Escape may have turned a flip back.
+        self.schedule_ticks(core);
     }
 
     /// Drop the area at once; its dock gets its panel back.
@@ -5478,6 +5483,38 @@ impl WlDock {
         }
     }
 
+    /// A node of `app`'s widget's popup (on `surface`) was dragged out:
+    /// offer its file, with the node as painted under the pointer. The
+    /// popup fades but is held until the drag ends, and so is the dock,
+    /// which drops count on as from outside.
+    fn widget_drag(
+        &mut self,
+        core: &mut Core<Self>,
+        surface: &WlSurface,
+        app: String,
+        start: treeview::DragStart,
+    ) {
+        if self.dragging_out.is_some() {
+            return;
+        }
+        let Some(i) = (self.docks.iter()).position(|d| d.has_widget_surface(surface)) else {
+            return;
+        };
+        let output = self.docks[i].output.clone();
+        let icon = self.docks[i].widget_drag_icon(&start);
+        if !start_file_drag(core, surface, start.serial, &start.path, icon) {
+            return;
+        }
+        // What its inputs hadn't told yet goes before it closes.
+        self.widget_events();
+        let key = start.notify.then_some(start.key);
+        self.dragging_out = Some(DragOut::Widget(output, app, key));
+        let dock = &mut self.docks[i];
+        dock.hold_widget();
+        dock.hold_shown(true);
+        self.hide_widget(core);
+    }
+
     // -- the menu --------------------------------------------------------------
 
     /// Open the menu of the item `pressed` was on, once its desktop entry
@@ -6406,6 +6443,20 @@ impl Program for WlDock {
                     });
                 }
             }
+            Some(DragOut::Widget(output, app, key)) => {
+                if let Some(dock) = self.dock_mut(&output) {
+                    dock.release_widget();
+                    dock.hold_shown(false);
+                }
+                if let Some(key) = key {
+                    let done = action.map(|a| match a.contains(DndAction::Move) {
+                        true => "move",
+                        false => "copy",
+                    });
+                    let event = wl_shell_lua::channel::PopupEvent::DragDone(done);
+                    self.widgets.popup_event(&app, key, event, None);
+                }
+            }
             None => {}
         }
     }
@@ -6770,7 +6821,9 @@ impl Program for WlDock {
                 AreaInput::Dismiss => self.dismiss_area(core),
                 AreaInput::None => {}
             }
-            // The wheel may have set a scroll area gliding.
+            // A flip it turned may tell its plugin; the wheel may have
+            // set a scroll area gliding.
+            self.area_events();
             self.schedule_ticks(core);
             return;
         }
@@ -6798,10 +6851,18 @@ impl Program for WlDock {
                     dock.drop_menu(core);
                 }
             }
-            if let Some((app, key, ev)) = event_out {
-                let activation = crate::activation_token::for_event(core, &event.surface, &ev);
-                self.widgets.popup_event(&app, key, ev, activation);
+            match event_out {
+                Some((app, treeview::TreeOutput::Event(key, ev))) => {
+                    let activation = crate::activation_token::for_event(core, &event.surface, &ev);
+                    self.widgets.popup_event(&app, key, ev, activation);
+                }
+                Some((app, treeview::TreeOutput::Drag(start))) => {
+                    return self.widget_drag(core, &event.surface, app, start);
+                }
+                None => {}
             }
+            // A flip it turned may tell its plugin.
+            self.widget_events();
             // On the popup, it stays; off it, it closes unless the
             // pointer comes back (to it or the dock) soon, or it grabs.
             self.widget_grace = self.widget_grace.wrapping_add(1);

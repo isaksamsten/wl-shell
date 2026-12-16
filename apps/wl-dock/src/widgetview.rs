@@ -38,6 +38,7 @@ use wayland_client::{
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use wl_shell_core::Shell;
+use wl_shell_core::dnd::DragIcon;
 use wl_shell_core::globals::{Globals, Ignore};
 use wl_shell_core::popup::{self, ConstraintAdjustment, PopupConfigure};
 use wl_shell_log::warn;
@@ -120,6 +121,11 @@ pub struct WidgetView {
     open: Spring,
     shown: bool,
     closing: bool,
+    /// A node was dragged out: it is the drag's origin, kept until the
+    /// drag ends (`release`) though it fades.
+    held: bool,
+    /// The drag's icon, alive as long as the drag can show it.
+    drag_buffer: Option<WlBuffer>,
 }
 
 impl WidgetView {
@@ -155,6 +161,7 @@ impl WidgetView {
             animations,
             initially_armed: true,
             glass: None,
+            drag_threshold: style.drag_threshold as f32,
         };
         let tree = TreeView::new(g.clone(), assets.clone(), qh, tree, tree_style, scale)?;
         Ok(Self {
@@ -180,6 +187,8 @@ impl WidgetView {
             open: Spring::new(0.0, OPEN_RESPONSE),
             shown: false,
             closing: false,
+            held: false,
+            drag_buffer: None,
         })
     }
 
@@ -284,9 +293,44 @@ impl WidgetView {
         self.closing
     }
 
-    /// Faded out (or closed before it showed): it can go.
+    /// Faded out (or closed before it showed): it can go, unless a drag
+    /// from it still needs its surface.
     pub fn gone(&self) -> bool {
-        self.closing && (!self.shown || self.open.settled())
+        self.closing && !self.held && (!self.shown || self.open.settled())
+    }
+
+    /// A node was dragged out of it: fade out, but stay until `release`
+    /// (Mutter cancels a drag whose origin goes).
+    pub fn hold(&mut self) {
+        self.held = true;
+        self.close();
+    }
+
+    /// The drag from it ended: it can go.
+    pub fn release(&mut self) {
+        self.held = false;
+    }
+
+    /// The icon for a drag out of node `start.key`: the node as painted,
+    /// in a buffer it keeps.
+    pub fn drag_icon(&mut self, start: &treeview::DragStart) -> Option<DragIcon<'_>> {
+        let icon = self.tree.drag_icon(start)?;
+        let buffer = match cache::shm_buffer(&self.g, &icon.image, &self.qh) {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                warn!("drag icon buffer: {e}");
+                return None;
+            }
+        };
+        if let Some(old) = self.drag_buffer.replace(buffer) {
+            old.destroy();
+        }
+        Some(DragIcon {
+            buffer: self.drag_buffer.as_ref()?,
+            scale: icon.scale,
+            size: Some(icon.size),
+            hotspot: icon.hotspot,
+        })
     }
 
     /// Fade out; the dock drops it after. The pointer goes through it
@@ -591,7 +635,7 @@ impl WidgetView {
 
     /// A pointer event on the popup. Repaints what it changes; returns
     /// what to tell the plugin: a node's key and what happened to it.
-    pub fn pointer(&mut self, e: &PointerEvent) -> Option<(String, PopupEvent)> {
+    pub fn pointer(&mut self, e: &PointerEvent) -> Option<treeview::TreeOutput> {
         if self.closing {
             return None;
         }
@@ -672,6 +716,9 @@ impl Drop for WidgetView {
             buffer.destroy();
         }
         self.transparent.destroy();
+        if let Some(buffer) = self.drag_buffer.take() {
+            buffer.destroy();
+        }
     }
 }
 

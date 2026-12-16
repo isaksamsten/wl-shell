@@ -513,6 +513,10 @@ pub struct Handlers {
     pub submit: bool,
     /// `on_scroll`: hears the wheel over it (see `Hit::wheel`).
     pub scroll: bool,
+    /// A flip's `on_flip`: hears it turn.
+    pub flip: bool,
+    /// It can be dragged out (`Node::drag`).
+    pub drag: bool,
 }
 
 impl Handlers {
@@ -524,6 +528,8 @@ impl Handlers {
             || self.swipe
             || self.submit
             || self.scroll
+            || self.flip
+            || self.drag
     }
 }
 
@@ -656,6 +662,13 @@ pub enum Kind {
         /// Takes the caret when its surface gets the keyboard.
         autofocus: bool,
     },
+    /// An item with a front and a back (its two children), turning over
+    /// to show the other; the front sizes it, the back is laid out in
+    /// the front's rect and cut to it. The host keeps which side shows,
+    /// by its key; `flipped`, when it changes, turns it from the plugin.
+    Flip {
+        flipped: Option<bool>,
+    },
 }
 
 impl Kind {
@@ -681,6 +694,7 @@ impl Kind {
             Kind::Toggle { .. } => "toggle",
             Kind::Progress { .. } => "progress",
             Kind::Input { .. } => "input",
+            Kind::Flip { .. } => "flip",
         }
     }
 
@@ -694,6 +708,7 @@ impl Kind {
                 | Kind::Toggle { .. }
                 | Kind::Scroll { .. }
                 | Kind::Input { .. }
+                | Kind::Flip { .. }
         )
     }
 
@@ -728,6 +743,25 @@ impl Kind {
     }
 }
 
+/// When a node shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shown {
+    #[default]
+    Always,
+    /// Only while the pointer is inside its nearest tracked ancestor (a
+    /// keyed node that takes the pointer). It still takes its room.
+    Hover,
+}
+
+/// What dragging a node out offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragSpec {
+    /// A file, its `~` expanded.
+    pub path: std::path::PathBuf,
+    /// The plugin hears how it ended (`drag.on_done`).
+    pub notify: bool,
+}
+
 /// One node of a tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
@@ -743,6 +777,14 @@ pub struct Node {
     /// Scroll the scroll area it is in to show it when it starts asking
     /// (`State::revealed`), by its key (generated if none is given).
     pub reveal: bool,
+    /// When it shows.
+    pub shown: Shown,
+    /// A button's `flip`: true turns its flip over when clicked; false
+    /// keeps the flip's back showing when it is clicked there (else a
+    /// click on the back turns it back).
+    pub flip: Option<bool>,
+    /// It can be dragged out, offering this.
+    pub drag: Option<DragSpec>,
     pub children: Vec<Node>,
 }
 
@@ -756,6 +798,9 @@ impl Node {
             key: None,
             handlers: Handlers::default(),
             reveal: false,
+            shown: Shown::Always,
+            flip: None,
+            drag: None,
             children: Vec::new(),
         }
     }
@@ -763,6 +808,27 @@ impl Node {
     pub fn with_children(mut self, children: Vec<Node>) -> Self {
         self.children = children;
         self
+    }
+
+    /// Whether the host tracks it (it gets a hit when painted): it has a
+    /// key and takes the pointer, has a handler or a hover look, or moves
+    /// when hovered.
+    pub fn tracked(&self) -> bool {
+        self.key.is_some()
+            && (self.kind.interactive()
+                || self.handlers.any()
+                || self.hover.is_some()
+                || self.kind.hovers())
+    }
+
+    /// Whether any node in it shows only on hover (`Shown::Hover`).
+    pub fn reveals(&self) -> bool {
+        self.shown == Shown::Hover || self.children.iter().any(Node::reveals)
+    }
+
+    /// Whether any node in it can be dragged out.
+    pub fn drags(&self) -> bool {
+        self.drag.is_some() || self.children.iter().any(Node::drags)
     }
 
     /// The nodes in it, itself included.

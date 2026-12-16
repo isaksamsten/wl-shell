@@ -216,6 +216,8 @@ impl AreaView {
             animations: style.animations,
             initially_armed: armed,
             glass: None,
+            // It drags nothing out (yet).
+            drag_threshold: 6.0,
         };
         let mut tree = TreeView::new(g.clone(), assets, &qh, tree, tree_style, 1)?;
         tree.attach(&parent);
@@ -608,7 +610,11 @@ impl AreaView {
             return AreaInput::Dismiss;
         }
         let (lx, ly) = ((x - r.x - PAD) as f32, (y - r.y - PAD) as f32);
-        match self.tree.pointer(&e.kind, lx, ly) {
+        match self
+            .tree
+            .pointer(&e.kind, lx, ly)
+            .and_then(treeview::TreeOutput::event)
+        {
             Some((key, ev)) => AreaInput::Event(key, ev),
             None => AreaInput::None,
         }

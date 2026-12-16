@@ -31,7 +31,7 @@ const WHEEL_SWIPE: f64 = 50.0;
 pub const MOVE_START: f64 = 6.0;
 
 pub const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
+pub const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
 /// A button's name for `on_click`; None for the others.

@@ -126,7 +126,7 @@ use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::IRect;
 use wl_shell_ui::Rect as UiRect;
 use wl_shell_ui::cache::{color_buffer, shm_buffer_kept};
-use wl_shell_ui::tree::{TreeStyle, TreeView, next_tag};
+use wl_shell_ui::tree::{TreeOutput, TreeStyle, TreeView, next_tag};
 
 use crate::config::{self, Config};
 use crate::contrast::{self, Backdrop, Dim};
@@ -1767,6 +1767,7 @@ impl WlWallpaper {
                             animations,
                             initially_armed: true,
                             glass,
+                            drag_threshold: crate::pointer::MOVE_START as f32,
                         };
                         let g = core.g.clone();
                         match TreeView::new(g, assets.clone(), &core.qh, tree, style, out.scale) {
@@ -1890,6 +1891,7 @@ impl WlWallpaper {
                         animations,
                         initially_armed: true,
                         glass,
+                        drag_threshold: crate::pointer::MOVE_START as f32,
                     };
                     let g = core.g.clone();
                     match TreeView::new(g, assets.clone(), &core.qh, tree, style, out.scale) {
@@ -2283,7 +2285,13 @@ impl WlWallpaper {
         let mut steps = Vec::new();
         match &event.kind {
             PointerEventKind::Press { button, .. } => {
-                let node = *button == pointer::BTN_LEFT && view.takes_press(lx, ly);
+                // A left press on a node's, a right press on a flip's
+                // (which turns it), is no click on the widget.
+                let node = match *button {
+                    pointer::BTN_LEFT => view.takes_press(lx, ly),
+                    pointer::BTN_RIGHT => view.turns_at(lx, ly),
+                    _ => false,
+                };
                 let moves = movable && view.lets_move(lx, ly);
                 (self.pointer).press(target.clone(), *button, !node, (x, y), moves);
                 told = view.pointer(&event.kind, lx, ly);
@@ -2307,7 +2315,7 @@ impl WlWallpaper {
             PointerEventKind::Motion { .. } if moving => {}
             _ => told = view.pointer(&event.kind, lx, ly),
         }
-        if let Some((key, ev)) = told {
+        if let Some((key, ev)) = told.and_then(TreeOutput::event) {
             let activation = match ev {
                 PopupEvent::Click | PopupEvent::Link(_) | PopupEvent::Toggle(_) => {
                     activation(core, &event.surface)

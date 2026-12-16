@@ -18,6 +18,11 @@ pub enum PopupEvent {
     Text(Arc<str>),
     /// Enter on an input (its `on_submit`), with its text.
     Submit(Arc<str>),
+    /// A flip turned (its `on_flip`): true to its back.
+    Flip(bool),
+    /// A drag out of the node ended (its `drag.on_done`): `"copy"`,
+    /// `"move"`, or None if it was cancelled.
+    DragDone(Option<&'static str>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

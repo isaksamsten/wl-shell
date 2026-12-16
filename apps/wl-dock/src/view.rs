@@ -776,6 +776,9 @@ pub struct DockView {
     menu: Option<MenuView>,
     /// A widget's popup, while open (or closing).
     widget: Option<WidgetView>,
+    /// A widget's popup a node was dragged out of: faded, kept as the
+    /// drag's origin until it ends (`release_widget`).
+    held_widget: Option<WidgetView>,
     /// The strip, while open (or closing).
     strip: Option<StripView>,
     /// The attentions' lights, `MAX_LIGHTS` of three slices, under the
@@ -996,6 +999,7 @@ impl DockView {
         let mut dock = Self {
             menu: None,
             widget: None,
+            held_widget: None,
             strip: None,
             lights,
             panel,
@@ -2908,6 +2912,7 @@ impl DockView {
         self.strip.as_ref().is_some_and(StripView::moving)
             || self.menu.as_ref().is_some_and(MenuView::moving)
             || self.widget.as_ref().is_some_and(WidgetView::moving)
+            || self.held_widget.as_ref().is_some_and(WidgetView::moving)
             || !self.pointer.settled()
             || !self.hover.settled()
             || !self.shown.settled()
@@ -2977,6 +2982,9 @@ impl DockView {
                 self.widget = None;
             }
         }
+        if let Some(w) = &mut self.held_widget {
+            moving |= w.advance(dt);
+        }
         if !moving {
             self.clock.stop();
         }
@@ -3004,6 +3012,9 @@ impl DockView {
         self.render_strip();
         self.render_menu();
         if let Some(w) = &mut self.widget {
+            w.render();
+        }
+        if let Some(w) = &mut self.held_widget {
             w.render();
         }
     }
@@ -4008,10 +4019,44 @@ impl DockView {
 
     /// A pointer event on the widget's popup: its app, and a node's key
     /// and what happened to it, for the plugin.
-    pub fn widget_pointer(&mut self, e: &PointerEvent) -> Option<(String, String, PopupEvent)> {
+    pub fn widget_pointer(
+        &mut self,
+        e: &PointerEvent,
+    ) -> Option<(String, wl_shell_ui::tree::TreeOutput)> {
         let w = self.widget.as_mut()?;
-        let (key, event) = w.pointer(e)?;
-        Some((w.app.clone(), key, event))
+        let out = w.pointer(e)?;
+        Some((w.app.clone(), out))
+    }
+
+    /// The icon for a drag out of the widget's popup (`start`), in a
+    /// buffer the popup keeps.
+    pub fn widget_drag_icon(
+        &mut self,
+        start: &wl_shell_ui::tree::DragStart,
+    ) -> Option<wl_shell_core::dnd::DragIcon<'_>> {
+        self.widget.as_mut()?.drag_icon(start)
+    }
+
+    /// A node was dragged out of the widget's popup: it fades, but is
+    /// kept until the drag ends (`release_widget`); another may open
+    /// meanwhile.
+    pub fn hold_widget(&mut self) {
+        let Some(mut w) = self.widget.take() else {
+            return;
+        };
+        w.hold();
+        self.held_widget = Some(w);
+        self.sync_autohide();
+        self.update_label();
+        self.kick();
+    }
+
+    /// The drag out of the widget's popup ended: the popup goes.
+    pub fn release_widget(&mut self) {
+        if let Some(mut w) = self.held_widget.take() {
+            w.release();
+        }
+        self.kick();
     }
 
     pub fn has_popup(&self, popup: &Popup) -> bool {

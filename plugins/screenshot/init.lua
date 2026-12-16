@@ -34,9 +34,11 @@
 --
 -- The widget shows the newest screenshot as its icon (a camera while
 -- there is none). A click opens the popup: Screen and Area buttons, the
--- recent screenshots (a click opens one), and the folder. A middle click
--- draws an area at once. The popup's Screen takes the display the dock is
--- on.
+-- recent screenshots, and the folder. A click on a screenshot opens it,
+-- a drag drags the file out (into a chat, a mail, a file manager); a
+-- right click, or its ⋯, turns it over to Copy Path, Show in Folder and
+-- Move to Trash. A middle click on the widget draws an area at once. The
+-- popup's Screen takes the display the dock is on.
 
 local ui, theme = shell.ui, shell.theme
 local thumbs = require("shell.thumbs")
@@ -448,18 +450,79 @@ function P.on_click(button)
 	end
 end
 
-local function shot_cell(s, i)
-	return ui.col({
-		key = "shot" .. i,
-		gap = 3,
-		padding = 3,
-		radius = 6,
-		hover = { background = theme.hover },
-		on_click = function()
-			open(s.path)
-		end,
-		ui.image({ src = picture(s), fit = "cover", width = "100%", height = 58, radius = 4 }),
-		ui.text({ ago(s.mtime), style = "caption", color = theme.muted, max_lines = 1, align = "center" }),
+-- Move `s` to the Trash; the folder's watch rescans.
+local function trash(s)
+	run({ "gio", "trash", "--", s.path })
+end
+
+-- A recent screenshot: its front opens it (a click) or drags the file out
+-- (a drag); a right click, or the ⋯ that shows on hover, turns it over to
+-- its actions.
+local function shot_cell(s)
+	return ui.flip({
+		key = "shot:" .. s.name,
+		ui.col({
+			key = "front:" .. s.name,
+			gap = 3,
+			padding = 3,
+			radius = 6,
+			hover = { background = theme.hover },
+			on_click = function()
+				open(s.path)
+			end,
+			drag = { path = s.path },
+			ui.stack({
+				align = "top-right",
+				ui.image({ src = picture(s), fit = "cover", width = "100%", height = 58, radius = 4 }),
+				ui.button({
+					key = "more:" .. s.name,
+					shown = "hover",
+					flip = true,
+					icon = "view-more-symbolic",
+					variant = "filled",
+					padding = 2,
+					tooltip = "More",
+				}),
+			}),
+			ui.text({ ago(s.mtime), style = "caption", color = theme.muted, max_lines = 1, align = "center" }),
+		}),
+		-- The back: the actions, in the front's size.
+		ui.grid({
+			columns = 2,
+			gap = 2,
+			padding = 3,
+			align = "center",
+			ui.button({
+				key = "copy:" .. s.name,
+				icon = "edit-copy-symbolic",
+				tooltip = "Copy Path",
+				on_click = function()
+					shell.clipboard(s.path)
+				end,
+			}),
+			ui.button({
+				key = "show:" .. s.name,
+				icon = "folder-symbolic",
+				tooltip = "Show in Folder",
+				on_click = function()
+					show(s.path)
+				end,
+			}),
+			ui.button({
+				key = "trash:" .. s.name,
+				icon = "user-trash-symbolic",
+				tooltip = "Move to Trash",
+				on_click = function()
+					trash(s)
+				end,
+			}),
+			ui.button({
+				key = "back:" .. s.name,
+				icon = "go-previous-symbolic",
+				tooltip = "Back",
+				flip = true,
+			}),
+		}),
 	})
 end
 
@@ -500,7 +563,7 @@ function P.popup()
 				if i > recent_count then
 					break
 				end
-				grid[#grid + 1] = shot_cell(s, i)
+				grid[#grid + 1] = shot_cell(s)
 			end
 			body[#body + 1] = ui.grid(grid)
 		end

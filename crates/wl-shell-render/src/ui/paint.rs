@@ -33,6 +33,13 @@
 //!   text on it reads, and a thin light rim inside its edge, brightest at
 //!   the top, so it stands off the wallpaper (unless it has a `border`);
 //!   without a picture, it is a card.
+//! - A flip shows its front, or its back (cut to its rect) once it has
+//!   turned (`State::flips`). Turning, the side showing is painted on a
+//!   layer squeezed sideways toward its middle (the front for the first
+//!   half, the back growing out after), shaded on the narrowing side,
+//!   and only the flip itself has a hit.
+//! - A node shown on hover (`Shown::Hover`) is painted, and hit, only
+//!   while its nearest tracked ancestor's key is in `State::inside`.
 //!
 //! The result is an image and, per node the host tracks (interactive
 //! ones, and keyed ones with a `hover` look), its key and rect.
@@ -41,15 +48,16 @@ use std::sync::Arc;
 
 use cosmic_text::{Align as TAlign, Attrs, Buffer, Metrics, Shaping, Weight, Wrap};
 use resvg::tiny_skia::{
-    Color as SkColor, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint,
-    PathBuilder, Pattern, Pixmap, PixmapPaint, Point, SpreadMode, Stroke, Transform,
+    BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, LinearGradient, Mask,
+    Paint, PathBuilder, Pattern, Pixmap, PixmapPaint, Point, Rect as SkRect, SpreadMode, Stroke,
+    Transform,
 };
 
 use super::canvas::{self, pixmap_of};
 use super::layout::{self, Bounds, Laid, Rect};
 use super::tree::{
-    BoxVariant, ButtonVariant, Color, Fit, IconShadow, Kind, Live, Node, TextAlign, TextStyle,
-    Theme, ThemeColor,
+    BoxVariant, ButtonVariant, Color, Fit, IconShadow, Kind, Live, Node, Shown, TextAlign,
+    TextStyle, Theme, ThemeColor,
 };
 use super::{markup, time};
 use crate::image::Image;
@@ -102,6 +110,12 @@ pub struct State {
     pub inputs: Vec<(String, String)>,
     /// The input with the caret.
     pub focus: Option<Caret>,
+    /// The keys of every tracked node under the pointer, outermost first
+    /// (`hovered` is only the topmost): their `Shown::Hover` nodes show.
+    pub inside: Vec<String>,
+    /// Flips turned or turning, by key: 0 the front, 1 the back, and
+    /// between, how far it has turned.
+    pub flips: Vec<(String, f32)>,
 }
 
 /// The caret in an input: where it is, what is selected, and how far
@@ -287,6 +301,14 @@ pub struct Hit {
     pub wheel: bool,
     /// Tracks a press independently of its hover or swipe handlers.
     pub press: bool,
+    /// It can be dragged out (`Node::drag`).
+    pub drag: bool,
+    /// A button's `flip`.
+    pub flip: Option<bool>,
+    /// The innermost flip it is in (a flip's own key, for a flip).
+    pub flip_of: Option<String>,
+    /// It is on `flip_of`'s back.
+    pub back: bool,
 }
 
 /// A painted tree.
@@ -359,6 +381,8 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
             w,
             h,
         },
+        revealed: true,
+        flip: None,
     };
     let mut index = 0;
     let fg = theme.get(ThemeColor::Text);
@@ -997,7 +1021,8 @@ struct Painter<'a> {
     apart: bool,
     /// Only animated canvases.
     sheets_only: bool,
-    /// How many scroll areas the node being painted is in.
+    /// How many scroll areas (or flips painted on a layer) the node
+    /// being painted is in.
     scrolled: u32,
     live: Vec<LivePart>,
     /// Scroll areas revealing moved, and their offsets.
@@ -1008,6 +1033,12 @@ struct Painter<'a> {
     /// The picture behind the tree, and where the tree is on it.
     glass: Option<(&'a Glass, (f32, f32))>,
     visible: Rect,
+    /// The node being painted shows: it isn't shown on hover, or the
+    /// pointer is inside its nearest tracked ancestor.
+    revealed: bool,
+    /// The innermost flip the node being painted is in, and whether on
+    /// its back.
+    flip: Option<(String, bool)>,
 }
 
 impl Painter<'_> {
@@ -1232,7 +1263,8 @@ impl Painter<'_> {
             look = look.with(h);
         }
         let alpha = alpha * look.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
-        if alpha <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+        let hidden = n.shown == Shown::Hover && !self.revealed;
+        if alpha <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 || hidden {
             return self.skip_children(index, n);
         }
         let enabled = match n.kind {
@@ -1244,7 +1276,7 @@ impl Painter<'_> {
         };
         if live
             && let Some(key) = key
-            && (n.kind.interactive() || n.handlers.any() || n.hover.is_some() || n.kind.hovers())
+            && n.tracked()
             && let Some(visible) = intersect(
                 self.visible,
                 Rect {
@@ -1261,6 +1293,13 @@ impl Painter<'_> {
                     j += c.count();
                 }
             }
+            let (flip_of, back) = match n.kind {
+                Kind::Flip { .. } => (Some(key.to_string()), false),
+                _ => match &self.flip {
+                    Some((k, back)) => (Some(k.clone()), *back),
+                    None => (None, false),
+                },
+            };
             self.hits.push(Hit {
                 key: key.to_string(),
                 kind: n.kind.name(),
@@ -1272,6 +1311,7 @@ impl Painter<'_> {
                 swipe: n.handlers.swipe,
                 wheel: n.handlers.scroll,
                 press: n.handlers.click
+                    || n.drag.is_some()
                     || matches!(
                         n.kind,
                         Kind::Button { .. }
@@ -1279,6 +1319,10 @@ impl Painter<'_> {
                             | Kind::Toggle { .. }
                             | Kind::Input { .. }
                     ),
+                drag: n.drag.is_some(),
+                flip: n.flip,
+                flip_of,
+                back,
             });
         }
         // Painted on its own by the host, as it moves.
@@ -1630,9 +1674,17 @@ impl Painter<'_> {
             Kind::Input { .. } => self.input(pm, n, rect, r, rad, fg, alpha),
             _ => {}
         }
+        // What shows on hover in it, from here on: whether the pointer is
+        // inside this node, if it is tracked.
+        let revealed = self.revealed;
+        if n.tracked() {
+            self.revealed = key.is_some_and(|k| self.state.inside.iter().any(|i| i == k));
+        }
         // The children; a scroll area's on a layer of their own, cut to
-        // it and moved by its offset.
-        if let Kind::Scroll { .. } = n.kind {
+        // it and moved by its offset; a flip's side showing.
+        if let Kind::Flip { .. } = n.kind {
+            self.flip_sides(pm, index, n, rect, r, dy, fg, alpha, live);
+        } else if let Kind::Scroll { .. } = n.kind {
             let content = self.laid.content[i];
             let max = (content - rect.h).max(0.0);
             let was = self.scroll_of(key).clamp(0.0, max);
@@ -1677,6 +1729,91 @@ impl Painter<'_> {
                 self.node(pm, index, dy, fg, alpha, live);
             }
         }
+        self.revealed = revealed;
+    }
+
+    /// Paint flip `n`'s side showing (`rect`; `r`, in pixels): its front
+    /// as it is; its back, or either while it turns, on a layer cut to
+    /// its rect (squeezed sideways, turning). Only a settled side's nodes
+    /// have hits.
+    #[allow(clippy::too_many_arguments)]
+    fn flip_sides(
+        &mut self,
+        pm: &mut Pixmap,
+        index: &mut usize,
+        n: &Node,
+        rect: Rect,
+        r: (f32, f32, f32, f32),
+        dy: f32,
+        fg: u32,
+        alpha: f32,
+        live: bool,
+    ) {
+        let key = n.key.clone();
+        let t = (self.state.flips.iter())
+            .find(|(k, _)| Some(k) == key.as_ref())
+            .map_or(0.0, |(_, t)| t.clamp(0.0, 1.0));
+        let (Some(front), Some(back)) = (n.children.first(), n.children.get(1)) else {
+            // Not a front and a back: whatever it has, as a column.
+            for _ in 0..n.children.len() {
+                self.node(pm, index, dy, fg, alpha, live);
+            }
+            return;
+        };
+        let on_back = t >= 0.5;
+        let outer = std::mem::replace(&mut self.flip, key.map(|k| (k, on_back)));
+        if t <= 0.0 {
+            self.node(pm, index, dy, fg, alpha, live);
+            *index += back.count();
+        } else {
+            let settled = t >= 1.0;
+            if on_back {
+                *index += front.count();
+            }
+            let mut layer = Pixmap::new(pm.width(), pm.height());
+            match (&mut layer, clip(pm, r)) {
+                (Some(layer), Some(mask)) => {
+                    self.scrolled += 1;
+                    let visible = self.visible;
+                    let cut = Rect {
+                        y: rect.y - dy,
+                        ..rect
+                    };
+                    self.visible = intersect(visible, cut).unwrap_or_default();
+                    self.node(layer, index, dy, fg, alpha, live && settled);
+                    self.visible = visible;
+                    self.scrolled -= 1;
+                    // Squeezed toward its middle: the front from whole to
+                    // nothing in the first half, the back back out after.
+                    let sx = (std::f32::consts::PI * t).cos().abs();
+                    if settled || sx > 0.01 {
+                        let sx = if settled { 1.0 } else { sx };
+                        if !settled {
+                            shade(layer, r, 1.0 - sx, !on_back);
+                        }
+                        let cx = r.0 + r.2 / 2.0;
+                        let xf = Transform::from_row(sx, 0.0, 0.0, 1.0, cx * (1.0 - sx), 0.0);
+                        let paint = PixmapPaint {
+                            quality: FilterQuality::Bilinear,
+                            ..PixmapPaint::default()
+                        };
+                        pm.draw_pixmap(0, 0, layer.as_ref(), &paint, xf, Some(&mask));
+                    }
+                }
+                _ => match on_back {
+                    true => *index += back.count(),
+                    false => *index += front.count(),
+                },
+            }
+            if !on_back {
+                *index += back.count();
+            }
+        }
+        // Anything after a front and a back isn't shown.
+        for c in &n.children[2..] {
+            *index += c.count();
+        }
+        self.flip = outer;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1729,6 +1866,10 @@ impl Painter<'_> {
                     && let Some(url) = style.link.checked_sub(1).and_then(|i| urls.get(i))
                     && let Some(rect) = intersect(self.visible, hit)
                 {
+                    let (flip_of, back) = match &self.flip {
+                        Some((k, back)) => (Some(k.clone()), *back),
+                        None => (None, false),
+                    };
                     self.hits.push(Hit {
                         key: key.clone(),
                         kind: "link",
@@ -1740,6 +1881,10 @@ impl Painter<'_> {
                         swipe: false,
                         wheel: false,
                         press: true,
+                        drag: false,
+                        flip: None,
+                        flip_of,
+                        back,
                     });
                 }
             }
@@ -1765,6 +1910,44 @@ fn clip(pm: &Pixmap, r: (f32, f32, f32, f32)) -> Option<Mask> {
     let path = crate::doc::rounded(r.0, r.1, r.2, r.3, 0.0)?;
     mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
     Some(mask)
+}
+
+/// How dark a turning flip's narrowing edge gets, at most.
+const FLIP_SHADE: f32 = 0.15;
+
+/// Darken what is painted on `layer` in rect `r` (pixels), as a side
+/// turning away: from nothing at one edge to `FLIP_SHADE` times `depth`
+/// (0 to 1) at the other, the right one if `right`.
+fn shade(layer: &mut Pixmap, r: (f32, f32, f32, f32), depth: f32, right: bool) {
+    let a = (FLIP_SHADE * depth.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let (Some(clear), Some(dark), Some(rect)) = (
+        SkColor::from_rgba(0.0, 0.0, 0.0, 0.0),
+        SkColor::from_rgba(0.0, 0.0, 0.0, a),
+        SkRect::from_xywh(r.0, r.1, r.2.max(1.0), r.3.max(1.0)),
+    ) else {
+        return;
+    };
+    let (from, to) = match right {
+        true => (clear, dark),
+        false => (dark, clear),
+    };
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(r.0, r.1),
+        Point::from_xy(r.0 + r.2, r.1),
+        vec![GradientStop::new(0.0, from), GradientStop::new(1.0, to)],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+    let paint = Paint {
+        shader,
+        anti_alias: false,
+        // Only over what is there.
+        blend_mode: BlendMode::SourceAtop,
+        ..Paint::default()
+    };
+    layer.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
 /// An input's `text` as shown: on one line (control characters as

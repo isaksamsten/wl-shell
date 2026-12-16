@@ -1627,11 +1627,12 @@ color`. A tree may have at most 5000 nodes and be at most 64 levels deep.
 | `ui.app_icon{}`        | An app's icon. `app`: an app ID (default: the widget's app). `size`, `shadow`                                                                                                                                                                     |
 | `ui.image{src = …}`    | A file path (`~/` expands), a `file://` URL or an `http(s)://` URL. `fit`: `cover`, `contain`, `fill`. `radius`, `blur` (0–100), `opacity`, `shadow`. Supports PNG, JPEG, WebP and SVG                                                            |
 | `ui.canvas{draw = fn}` | Vector drawing, see [Canvas](#canvas). `viewbox = {w, h}` (default `{100, 100}`)                                                                                                                                                                  |
-| `ui.button{}`          | `label`, `icon`, `variant` (`plain` (default), `filled`, `ghost`), `enabled`, `selected`, `tooltip`, `on_click`. Children go after the icon and label                                                                                             |
+| `ui.button{}`          | `label`, `icon`, `variant` (`plain` (default), `filled`, `ghost`), `enabled`, `selected`, `tooltip`, `on_click`, `flip` (in a `ui.flip`). Children go after the icon and label                                                                    |
 | `ui.slider{}`          | `value`, `min` (0), `max` (1), `enabled`, `live`, `on_change`, `on_commit`                                                                                                                                                                        |
 | `ui.toggle{}`          | `value` (boolean), `enabled`, `on_change`                                                                                                                                                                                                         |
 | `ui.progress{}`        | `value`, `max` (1), `live`, `transition` (ms), `indeterminate`, `orientation` (`'horizontal'` by default, or `'vertical'` to fill from the bottom) |
 | `ui.input{}`           | A one-line text field. `value`, `placeholder`, `secret` (bullets, never copied), `enabled`, `autofocus`, `on_change`, `on_submit`. See [Text input](#text-input)                                                                                   |
+| `ui.flip{}`            | An item with a back: `key` and two children, its front and its back. `flipped`, `on_flip`. See [Interaction](#interaction)                                                                                                                         |
 
 Values for the layout props:
 
@@ -1686,6 +1687,8 @@ Values for the layout props:
 | `hover`                                              | `background`, `radius`, `border` and `opacity` to use while hovered                           |
 | `key`                                                | A stable name for the node (see below)                                                        |
 | `reveal`                                             | `true`: scroll the `ui.scroll` it is in to show it whole, when it becomes `true` (see below)  |
+| `shown`                                              | `'always'` (default), or `'hover'`: only while the pointer is in its tracked ancestor (below) |
+| `drag`                                               | `{ path = '~/a.png', on_done = fn }`: dragging the node drags the file out (below)            |
 
 Sizes are logical pixels. Images and icons are rendered at the output's
 scale.
@@ -1717,6 +1720,7 @@ wl-wallpaper's desktop widgets (see its
 | `toggle` | `on_change(on)`    | When flipped                              |
 | `input`  | `on_change(text)`  | As it is typed, at most 30 times a second |
 | `input`  | `on_submit(text)`  | On Enter                                  |
+| `flip`   | `on_flip(back)`    | When it turns: `true` to its back         |
 
 Any node can have an `on_click`, which makes it clickable.
 
@@ -1760,6 +1764,51 @@ the area). It does so once, when the node starts asking (by its key), so the
 user can scroll it away again. For example, an expanding row sets
 `reveal = expanded` to bring its new content into view.
 
+**Flipping items over.** `ui.flip{ key = …, front, back }` is an item
+with a back: a second side with more actions, in the same place. It needs
+a `key` and exactly two children. The front sizes it, and the back is laid
+out in the front's size and cut to it, so turning never moves anything
+around it. A **right click** on the front turns it over (on the back, it
+turns back), and so does a click on a button with `flip = true` inside it,
+which needs no `on_click`. A click on any other button on the back runs
+its `on_click` and turns the item back; a button that should leave it
+showing says `flip = false`. It also turns back when the pointer has been
+off it for 400 ms, when another flip turns over (one back at a time), on
+Escape in a popup with the keyboard, and when the popup closes. The dock
+turns it without waiting for the plugin (240 ms, or at once with
+animations off). `flipped = true` turns it from Lua when the value
+changes (a new item can start on its back), and `on_flip(back)` hears
+each turn.
+
+**Shown on hover.** `shown = 'hover'` shows a node only while the
+pointer is inside its nearest tracked ancestor: a keyed node with a
+handler, a `hover` look, an interactive one, or a `ui.flip`. Without one
+it is an error. It keeps its room while hidden, and takes no clicks or
+shortcuts. Put it on a layer of a `ui.stack` to lay it over something:
+
+```lua
+ui.flip{ key = 'shot:' .. s.name,
+  ui.col{ key = 'front:' .. s.name, on_click = function() open(s.path) end,
+    drag = { path = s.path },
+    ui.stack{ align = 'top-right',
+      ui.image{ src = s.path, fit = 'cover', width = '100%', height = 58 },
+      ui.button{ key = 'more:' .. s.name, icon = 'view-more-symbolic',
+        shown = 'hover', flip = true, variant = 'filled' } } },
+  ui.grid{ columns = 2,
+    ui.button{ key = 'copy:' .. s.name, icon = 'edit-copy-symbolic',
+      on_click = function() shell.clipboard(s.path) end },
+    ui.button{ key = 'back:' .. s.name, icon = 'go-previous-symbolic', flip = true } } }
+```
+
+**Dragging files out.** A node with `drag = { path = … }` (absolute, or
+`~/…`) can be dragged out of a widget's popup into another app, a dock
+folder or the Trash: a left press that moves `drag-threshold` before its
+release drags the file (copy or move), shown as the node is drawn, and is
+no click. A file that doesn't exist isn't dragged. The popup fades but
+stays until the drop. `on_done(action)` hears how it ended: `'copy'`,
+`'move'`, or `nil` if it was cancelled. A node can't have both `drag` and
+`swipe`; a `drag` node in a swipe row takes the press. Banners, areas and
+desktop widgets don't drag out yet.
 **Live sliders and progress bars.** A seek bar for a playing track would
 otherwise need a redraw every frame. Instead, give it
 `live = { rate = 1, at = t }`: it moves on its own from `value` at time `at`

@@ -30,7 +30,7 @@ pub use paint::{
 };
 pub use time::unix_now;
 pub use tree::{
-    Align, Border, BoxVariant, ButtonVariant, Color, Drive, Easing, Edges, Fit, Frames, Handlers,
-    IconShadow, Justify, Kind, Layout, Length, Live, Look, Node, Place, TextAlign, TextStyle,
-    Theme, ThemeColor, Track,
+    Align, Border, BoxVariant, ButtonVariant, Color, DragSpec, Drive, Easing, Edges, Fit, Frames,
+    Handlers, IconShadow, Justify, Kind, Layout, Length, Live, Look, Node, Place, Shown, TextAlign,
+    TextStyle, Theme, ThemeColor, Track,
 };

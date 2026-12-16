@@ -283,6 +283,36 @@ fn screenshots_from_topics() {
     assert!(matches!(icon.kind, Kind::Canvas { .. }));
     assert!(format!("{icon:?}").contains("File("), "{icon:?}");
 
+    // Each is a flip: its front drags the file out, and has a ⋯ shown on
+    // hover that turns it; its back's Copy Path copies the path.
+    let popup = dock.popup();
+    let flips: Vec<&Node> = (popup.walk().into_iter())
+        .filter(|n| matches!(n.kind, Kind::Flip { .. }))
+        .collect();
+    assert_eq!(flips.len(), 2);
+    for (flip, path) in flips.iter().zip([&second, &first]) {
+        let front = &flip.children[0];
+        assert_eq!(front.drag.as_ref().map(|d| &d.path), Some(path));
+        assert!(
+            front
+                .walk()
+                .into_iter()
+                .any(|n| { n.shown == wl_shell_lua::ui::Shown::Hover && n.flip == Some(true) })
+        );
+    }
+    let copy = (flips[0].children[1].walk().into_iter())
+        .find_map(|n| n.key.clone().filter(|k| k.starts_with("copy:")))
+        .expect("Copy Path");
+    let event = wl_shell_lua::channel::PopupEvent::Click;
+    let kind = RequestKind::Interaction { key: copy, event };
+    // (The clipboard goes out before the answer.)
+    dock.rt.request(ID, kind, WAIT).unwrap();
+    let copied = dock.next("clipboard", |e| match e {
+        Event::Clipboard { text, .. } => Some(text),
+        _ => None,
+    });
+    assert_eq!(copied, second.to_string_lossy());
+
     // A plain string names the display; cancelled, the ask has no answer.
     let id = dock.ask("screenshot.screen", serde_json::json!(" DP-2 \n"));
     let (ask, request) = dock.wanted();

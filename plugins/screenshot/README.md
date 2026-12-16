@@ -112,8 +112,17 @@ The label says when it was taken. A click opens the popup:
 
 - **Screen** takes the display the dock is on, **Area** lets you draw
   one;
-- the recent screenshots, newest first: a click opens one;
+- the recent screenshots, newest first: a click opens one, and a drag
+  drags the file out of the popup, into a chat, a mail, a file manager,
+  a dock folder or the Trash (the popup stays until you drop it);
 - the folder, and **Open folder**.
+
+Each screenshot has a back. A right click on it, or the **⋯** that shows
+while the pointer is on it, turns it over to **Copy Path**, **Show in
+Folder** (the file manager's `ShowItems`, else the folder opened),
+**Move to Trash** (`gio trash`) and **Back**. Picking one turns it back,
+and so does moving the pointer off it, another one turning over, or
+Escape.
 
 A middle click on the tile draws an area at once. The list follows the
 folder, so screenshots taken by other tools into it show too (PNG,
