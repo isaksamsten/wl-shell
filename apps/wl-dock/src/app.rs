@@ -161,6 +161,13 @@
 //! (`begin_takeover`, as for the launcher); the launcher goes first, and
 //! an area waits while it is open. `wl-dock area --focus` gives the area
 //! the keyboard, and Escape on it (or `--dismiss`) closes it.
+//!
+//! Plugins' screenshots (screenshot.rs, `shell.screenshot{…}`): the
+//! popups close, and once they are gone the outputs are captured (one,
+//! for a `'screen'`); then that output is taken whole, or the overlays
+//! go up to draw an area on (wl-shell-ui's screenshot, as wl-note's).
+//! The PNG is written on a thread, copied if asked (while the overlay
+//! still has the keyboard), and the plugin is answered as for an ask.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -169,7 +176,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     seat::{
@@ -225,6 +232,7 @@ use crate::launcherview::{
 use crate::menu::{self, Action, MenuKey};
 use crate::messages;
 use crate::pins::{self, Pin, Zone};
+use crate::screenshot::{self, Asked, Shot};
 use crate::search::Search;
 use crate::sources::SourceKey;
 use crate::strip::{self, Key};
@@ -233,6 +241,9 @@ use crate::view::{DockView, MenuEvent, Offer, Style};
 use crate::websuggest;
 use crate::widgets::{self, Asker, DockTile, Effect, ItemRun, Widgets};
 use crate::windowsearch;
+use wl_shell_ui::screenshot::{
+    Fonts as ShotFonts, Outcome as ShotOutcome, Phase as ShotPhase, Taken,
+};
 use wl_shell_ui::tree::{self as treeview, TreeKey};
 
 /// How long the launcher (or the activate surface) waits for the
@@ -836,6 +847,10 @@ pub struct WlDock {
     banner_epoch: u64,
     /// The area that shows (or closes).
     area: Option<AreaView>,
+    /// The screenshot a plugin asked for, while it is taken.
+    screenshot: Option<Shot>,
+    /// Fonts for its overlays' pills, loaded when one is first asked for.
+    shot_fonts: Option<ShotFonts>,
 }
 
 impl WlDock {
@@ -937,6 +952,8 @@ impl WlDock {
             banner_views: Vec::new(),
             banner_epoch: 0,
             area: None,
+            screenshot: None,
+            shot_fonts: None,
         })
     }
 
@@ -1156,6 +1173,7 @@ impl WlDock {
             attention,
             banners,
             areas,
+            screenshot,
         } = self.widgets.event(event);
         if attention {
             self.show_attentions();
@@ -1236,6 +1254,244 @@ impl WlDock {
         if let Some((app, title)) = raise {
             self.raise(core, &app, title.as_deref());
         }
+        if let Some(asked) = screenshot {
+            self.start_screenshot(core, asked);
+        }
+    }
+
+    // -- screenshots ---------------------------------------------------------
+
+    /// The fonts for screenshots' pills: loaded on a thread of their own
+    /// the first time (the pills show once they are in).
+    fn shot_fonts(&mut self, core: &Core<Self>) -> ShotFonts {
+        if let Some(fonts) = &self.shot_fonts {
+            return fonts.clone();
+        }
+        let fonts: ShotFonts = Rc::new(RefCell::new(None));
+        self.shot_fonts = Some(fonts.clone());
+        let (send, loaded) = channel::channel::<wl_shell_render::text::Text>();
+        let spawned = std::thread::Builder::new()
+            .name("wl-dock-fonts".into())
+            .spawn(move || {
+                let _ = send.send(wl_shell_render::text::Text::new());
+            });
+        if let Err(e) = spawned {
+            warn!("screenshot: no fonts: {e}");
+            return fonts;
+        }
+        let inserted =
+            (core.loop_handle).insert_source(loaded, |event, _, shell: &mut Shell<Self>| {
+                if let channel::Event::Msg(text) = event {
+                    let program = &mut shell.program;
+                    if let Some(fonts) = &program.shot_fonts {
+                        *fonts.borrow_mut() = Some(text);
+                    }
+                    if let Some(shot) = &mut program.screenshot {
+                        shot.fonts_ready();
+                    }
+                }
+            });
+        if let Err(e) = inserted {
+            warn!("screenshot: no fonts: {e}");
+        }
+        fonts
+    }
+
+    /// A plugin asked for a screenshot: the dock's popups (and the
+    /// launcher) go, and once they are gone, it goes on
+    /// (`advance_screenshot`). One at a time.
+    fn start_screenshot(&mut self, core: &mut Core<Self>, asked: Asked) {
+        let (instance, ask) = (asked.instance.clone(), asked.ask);
+        let refuse =
+            |s: &Self, why: &str| s.widgets.reply_screenshot(&instance, ask, Err(why.into()));
+        if self.screenshot.is_some() {
+            return refuse(self, "a screenshot is being taken already");
+        }
+        if !wl_shell_ui::screenshot::supported(core) {
+            return refuse(self, "the compositor can't capture the screen");
+        }
+        let fonts = self.shot_fonts(core);
+        let shot = match Shot::new(core, asked, screenshot::options(), fonts) {
+            Ok(shot) => shot,
+            Err(e) => return refuse(self, &e),
+        };
+        self.close_popups(core);
+        if self.launcher.as_ref().is_some_and(|l| !l.closing()) {
+            self.cancel_launcher(core);
+        }
+        self.screenshot = Some(shot);
+        self.screenshot_timer(core, screenshot::HIDE_WAIT);
+    }
+
+    /// Look at the screenshot again after `wait`, if nothing else comes.
+    fn screenshot_timer(&self, core: &Core<Self>, wait: Duration) {
+        // A little late, so the wait is over.
+        let wait = wait + Duration::from_millis(10);
+        if let Err(e) = core.timer(wait, |s: &mut Self, core| s.advance_screenshot(core)) {
+            warn!("screenshot: {e}");
+        }
+    }
+
+    /// The output (by key) a whole-screen shot takes: the one the plugin
+    /// named, else the focused window's, else the first.
+    fn screen_output(core: &Core<Self>, named: Option<&str>) -> Option<String> {
+        let focused = (core.focus_stream.running())
+            .then(|| core.mru.first())
+            .flatten()
+            .and_then(|id| core.windows.find(id))
+            .map(|(output, _)| output);
+        let outputs: Vec<String> = core.outputs().into_iter().map(|o| o.key).collect();
+        screenshot::pick_output(named, focused, &outputs)
+    }
+
+    /// Go on with the screenshot: capture once the popups are gone, and
+    /// once the frames are in, take the output whole or put the overlays
+    /// up.
+    fn advance_screenshot(&mut self, core: &mut Core<Self>) {
+        let Some(shot) = &self.screenshot else {
+            return;
+        };
+        let (phase, since) = (shot.phase, shot.since);
+        let request = shot.target.request.clone();
+        let whole = request.mode == wl_shell_lua::ShotMode::Screen;
+        let result = match phase {
+            ShotPhase::Hiding if since.elapsed() >= screenshot::HIDE_WAIT => {
+                let only = match whole {
+                    true => match Self::screen_output(core, request.output.as_deref()) {
+                        Some(o) => Some(o),
+                        None => return self.end_screenshot(Err("no display to capture".into())),
+                    },
+                    false => None,
+                };
+                let Some(shot) = &mut self.screenshot else {
+                    return;
+                };
+                let captured = shot.capture(core, only.as_deref());
+                if captured.is_ok() {
+                    self.screenshot_timer(core, screenshot::CAPTURE_WAIT);
+                }
+                captured
+            }
+            ShotPhase::Capturing if self.screenshot.as_ref().is_some_and(Shot::captured) => {
+                let Some(shot) = &mut self.screenshot else {
+                    return;
+                };
+                match whole {
+                    true => match shot.take_whole() {
+                        Some(taken) => {
+                            self.save_screenshot(core, taken, false);
+                            Ok(())
+                        }
+                        None => Err("could not capture the display".into()),
+                    },
+                    false => shot.show(),
+                }
+            }
+            ShotPhase::Capturing if since.elapsed() >= screenshot::CAPTURE_WAIT => {
+                Err("timed out waiting for the screen capture".into())
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            self.end_screenshot(Err(e));
+        }
+    }
+
+    /// The screenshot is over: the overlays go, and the plugin hears
+    /// what came of it (the shot, or why there is none).
+    fn end_screenshot(&mut self, result: Result<serde_json::Value, String>) {
+        let Some(shot) = self.screenshot.take() else {
+            return;
+        };
+        if let Err(e) = &result
+            && e != wl_shell_lua::SHOT_CANCELLED
+        {
+            warn!("screenshot: {e}");
+        }
+        let Asked { instance, ask, .. } = &shot.target;
+        self.widgets.reply_screenshot(instance, *ask, result);
+    }
+
+    /// What an event on the overlays asked for.
+    fn screenshot_outcome(&mut self, core: &Core<Self>, outcome: ShotOutcome) {
+        let copy = match outcome {
+            ShotOutcome::Nothing => return,
+            ShotOutcome::Cancel => {
+                return self.end_screenshot(Err(wl_shell_lua::SHOT_CANCELLED.into()));
+            }
+            ShotOutcome::Save { copy } => copy,
+        };
+        let Some(shot) = &mut self.screenshot else {
+            return;
+        };
+        // Nothing selected (or nothing left of it): keep selecting.
+        if let Some(taken) = shot.take() {
+            self.save_screenshot(core, taken, copy);
+        }
+    }
+
+    /// Encode and write what was taken on a thread of its own; the
+    /// overlays stay meanwhile (and keep the keyboard, for the
+    /// clipboard). With `copy` (or if the plugin asked), it is copied too.
+    fn save_screenshot(&mut self, core: &Core<Self>, taken: Taken, copy: bool) {
+        let Some(shot) = &self.screenshot else {
+            return;
+        };
+        // Saving since then: what tells this screenshot from a later one.
+        let since = shot.since;
+        let path = shot.target.request.path.clone();
+        let copy = copy || shot.target.request.copy;
+        let (send, result) = channel::channel();
+        let registered =
+            core.loop_handle
+                .insert_source(result, move |event, _, shell: &mut Shell<Self>| {
+                    if let channel::Event::Msg(saved) = event {
+                        shell
+                            .program
+                            .screenshot_saved(&mut shell.core, since, saved, copy);
+                    }
+                });
+        let token = match registered {
+            Ok(token) => token,
+            Err(e) => return self.end_screenshot(Err(e.to_string())),
+        };
+        let started = std::thread::Builder::new()
+            .name("wl-dock-screenshot".into())
+            .spawn(move || {
+                let saved = screenshot::save(&taken, &path).map(|png| {
+                    let shot =
+                        wl_shell_lua::shot_json(&path, taken.width, taken.height, &taken.output);
+                    (png, shot)
+                });
+                let _ = send.send(saved);
+            });
+        if let Err(e) = started {
+            core.loop_handle.remove(token);
+            self.end_screenshot(Err(e.to_string()));
+        }
+    }
+
+    /// The screenshot is written: copy it if asked, and tell the plugin.
+    fn screenshot_saved(
+        &mut self,
+        core: &mut Core<Self>,
+        since: Instant,
+        saved: Result<(Vec<u8>, serde_json::Value), String>,
+        copy: bool,
+    ) {
+        let current = (self.screenshot.as_ref())
+            .is_some_and(|s| s.phase == ShotPhase::Saving && s.since == since);
+        if !current {
+            return;
+        }
+        let result = saved.map(|(png, shot)| {
+            // While an overlay still has the keyboard.
+            if copy && let Err(e) = core.set_selection(vec![("image/png".into(), png)]) {
+                warn!("screenshot: copying: {e}");
+            }
+            shot
+        });
+        self.end_screenshot(result);
     }
 
     /// Bring the most recent window of `app` (any case) forward, one
@@ -6175,6 +6431,11 @@ impl Program for WlDock {
             self.drop_area();
         }
         self.docks.retain(|d| d.output != *output);
+        if let Some(shot) = &mut self.screenshot
+            && !shot.output_removed(output)
+        {
+            self.end_screenshot(Err("the display went away".into()));
+        }
     }
 
     /// The compositor closed a dock, e.g. because its output is going
@@ -6194,6 +6455,9 @@ impl Program for WlDock {
             self.drop_area();
         }
         self.docks.retain(|d| d.surface() != layer.wl_surface());
+        if self.screenshot.as_ref().is_some_and(|s| s.is(layer)) {
+            self.end_screenshot(Err(wl_shell_lua::SHOT_CANCELLED.into()));
+        }
     }
 
     fn layer_configure(
@@ -6217,6 +6481,9 @@ impl Program for WlDock {
         }
         if let Some(area) = (self.area.as_mut()).filter(|a| a.is(layer)) {
             area.configure(width, height);
+        }
+        if let Some(shot) = (self.screenshot.as_mut()).filter(|s| s.is(layer)) {
+            shot.configure(layer, width, height);
         }
     }
 
@@ -6335,6 +6602,13 @@ impl Program for WlDock {
     /// the dock the keyboard).
     fn key(&mut self, core: &mut Core<Self>, event: &KeyEvent, repeat: bool) {
         let focus = core.input.keyboard_focus();
+        // A screenshot's overlay has the keyboard while it is up.
+        if let Some(shot) = &mut self.screenshot
+            && focus.is_some_and(|f| shot.owns_surface(f))
+        {
+            let outcome = shot.key(event, &core.input.modifiers);
+            return self.screenshot_outcome(core, outcome);
+        }
         // Keyboard activation has the keyboard while it is on.
         if self
             .keys
@@ -6432,13 +6706,18 @@ impl Program for WlDock {
 
     fn capture_update(
         &mut self,
-        _: &mut Core<Self>,
+        core: &mut Core<Self>,
         id: CaptureId,
         f: impl FnOnce(&mut Capture, &Globals) -> Option<CaptureEvent>,
     ) {
         // Events of captures a dock (or the launcher) dropped find
         // nothing.
-        if let Some(l) = (self.launcher.as_mut()).filter(|l| l.has_capture(id)) {
+        if let Some(shot) = (self.screenshot.as_mut()).filter(|s| s.has_capture(id)) {
+            shot.capture_update(id, f);
+            if shot.captured() {
+                self.advance_screenshot(core);
+            }
+        } else if let Some(l) = (self.launcher.as_mut()).filter(|l| l.has_capture(id)) {
             l.capture_update(id, f);
         } else if let Some(dock) = self.docks.iter_mut().find(|d| d.has_capture(id)) {
             dock.capture_update(id, f);
@@ -6446,6 +6725,12 @@ impl Program for WlDock {
     }
 
     fn pointer(&mut self, core: &mut Core<Self>, event: &PointerEvent) {
+        if let Some(shot) = &mut self.screenshot
+            && shot.owns_surface(&event.surface)
+        {
+            let outcome = shot.pointer(core, event);
+            return self.screenshot_outcome(core, outcome);
+        }
         if let Some(launcher) = (self.launcher.as_mut()).filter(|l| *l.surface() == event.surface) {
             match launcher.pointer(event) {
                 LauncherInput::Open(i) if launcher.level().is_some() => {

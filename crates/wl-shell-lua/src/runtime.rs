@@ -128,6 +128,16 @@ pub enum Event {
         key: String,
         area: Option<crate::views::Area>,
     },
+    /// `screenshot(opts, fn)`: take a screenshot as asked. The host
+    /// answers it as an ask of the plugin's, with
+    /// [`RequestKind::Replied`] and the id `ask`: Ok with
+    /// [`crate::shot_json`], or Err with why there is none
+    /// ([`crate::SHOT_CANCELLED`] when the user cancelled).
+    Screenshot {
+        instance: InstanceId,
+        ask: u64,
+        request: crate::screenshot::Screenshot,
+    },
 }
 
 /// How the runtime runs.

@@ -32,6 +32,7 @@ mod options;
 mod outputs;
 mod pins;
 mod row;
+mod screenshot;
 mod search;
 mod sources;
 mod stack;

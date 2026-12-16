@@ -3167,7 +3167,7 @@ impl WlNote {
         if self.screenshot.is_some() {
             return Err("A screenshot is already in progress".into());
         }
-        let shot = Screenshot::new(core, target, self.fonts.clone())?;
+        let shot = select::new(core, target, self.fonts.clone())?;
         for column in &mut self.columns {
             column.stow();
         }
@@ -3195,7 +3195,7 @@ impl WlNote {
             Phase::Hiding => {
                 let hidden = self.columns.iter().all(Column::stowed);
                 match hidden || shot.since.elapsed() >= SHOT_HIDE_WAIT {
-                    true => shot.capture(core),
+                    true => shot.capture(core, None),
                     false => Ok(()),
                 }
             }

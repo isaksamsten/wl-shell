@@ -38,8 +38,17 @@ use crate::host::to_lua;
 use crate::runtime::Event;
 use crate::state::host;
 
-/// Named registry table: the callbacks of the plugin's own asks, by id.
+/// Named registry table: the callbacks of the plugin's own asks (and of
+/// its screenshots, which the host answers the same way), by id.
 pub(crate) const ASKS: &str = "wl_shell_asks";
+
+/// A new id for an ask's callback in [`ASKS`]: unique in the process, so
+/// a reply meant for an older state of the plugin finds nothing in a
+/// newer one.
+pub(crate) fn next_ask() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The longest text for a client's stderr.
 const MAX_STDERR: usize = 64 << 10;
@@ -55,10 +64,7 @@ pub(crate) fn install(lua: &Lua, ns: &Table) -> mlua::Result<()> {
     ns.set(
         "ask",
         lua.create_function(|lua, (topic, payload, f): (String, Value, Function)| {
-            // Unique in the process, so a reply meant for an older state
-            // of the plugin finds nothing in a newer one.
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let id = next_ask();
             let asks: Table = lua.named_registry_value(ASKS)?;
             asks.set(id, f)?;
             let sent = send(lua, "ask", topic, payload, Some(id));

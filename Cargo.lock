@@ -2969,6 +2969,7 @@ dependencies = [
 name = "wl-shell-ui"
 version = "0.1.0"
 dependencies = [
+ "png",
  "rustix",
  "smithay-client-toolkit",
  "wayland-client",

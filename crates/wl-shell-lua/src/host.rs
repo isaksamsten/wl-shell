@@ -25,6 +25,7 @@
 //! | `attention{…}`, `attention.clear(key)` | Draws the user's eye to items (its own, apps' or plugins'), or stops (`attention.rs`). |
 //! | `banner.show{…}`, `banner.close(key)` | Shows a banner (its tree from `banner(key)`), or closes it (`views.rs`). |
 //! | `area.open{…}`, `area.close(key)` | Opens an area (its tree from `area(key)`), or closes it (`views.rs`). |
+//! | `screenshot(opts, fn)`            | Asks the host for a screenshot, saved as a PNG; `fn(shot)` or `fn(nil, why)` (`screenshot.rs`). |
 //! | `ui.*`, `theme.*`                 | The UI constructors and the theme's color names (`ui.rs`).            |
 //!
 //! `argv` is a list of strings, or one string run with `sh -c`.
@@ -243,6 +244,7 @@ pub(crate) fn install(lua: &Lua, settings: &crate::runtime::Settings) -> mlua::R
     crate::messages::install(lua, &ns)?;
     crate::attention::install(lua, &ns)?;
     crate::views::install(lua, &ns)?;
+    crate::screenshot::install(lua, &ns)?;
     crate::ui::install(lua, &ns)?;
     ns.set("host", settings.host)?;
     for name in settings.without {

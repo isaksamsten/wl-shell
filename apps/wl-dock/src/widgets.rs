@@ -328,6 +328,8 @@ pub struct Effect {
     pub banners: bool,
     /// The areas changed: which shows, or its tree.
     pub areas: bool,
+    /// A plugin asked for a screenshot (`shell.screenshot`).
+    pub screenshot: Option<crate::screenshot::Asked>,
 }
 
 /// Who waits for an ask's reply.
@@ -1064,6 +1066,21 @@ impl Widgets {
         }
     }
 
+    /// Tell the plugin `instance` what came of its screenshot `ask`: the
+    /// shot (`wl_shell_lua::shot_json`), or why there is none.
+    pub fn reply_screenshot(
+        &self,
+        instance: &str,
+        ask: u64,
+        result: Result<serde_json::Value, String>,
+    ) {
+        let reply = result.map(|out| MessageReply {
+            out,
+            ..MessageReply::default()
+        });
+        self.replied(instance, ask, reply);
+    }
+
     /// `instance`'s sources changed: what they gave goes.
     fn sources_changed(&mut self, instance: &str, fx: &mut Effect) {
         if instance.starts_with("plugin:") {
@@ -1302,6 +1319,17 @@ impl Widgets {
                 }
                 fx.areas = true;
                 fx.attention = true;
+            }
+            Event::Screenshot {
+                instance,
+                ask,
+                request,
+            } => {
+                fx.screenshot = Some(crate::screenshot::Asked {
+                    instance,
+                    ask,
+                    request,
+                });
             }
         }
         fx

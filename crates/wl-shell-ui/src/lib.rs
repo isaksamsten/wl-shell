@@ -12,12 +12,15 @@
 //! - [`field`]: a one-line text field's text, caret, selection and keys.
 //! - [`tree`]: a plugin's UI tree on screen (`TreeView`): its painting,
 //!   live layers, frame sheets ([`tree::anim`]) and interaction.
+//! - [`screenshot`]: outputs captured once, taken whole or selected on
+//!   overlays (wl-note's and wl-dock's screenshots).
 
 pub mod anim;
 pub mod cache;
 pub mod card;
 pub mod field;
 pub mod geom;
+pub mod screenshot;
 pub mod shapes;
 pub mod sub;
 pub mod tree;

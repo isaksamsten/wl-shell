@@ -81,6 +81,10 @@
 //!   ([`RequestKind::ViewInteraction`]) and of their closing by
 //!   themselves ([`RequestKind::Closed`]). A state that goes closes its
 //!   own (see `views.rs`).
+//! - Screenshots: `screenshot(opts, fn)` comes to the host as
+//!   [`Event::Screenshot`] (checked: a [`Screenshot`]); the host takes it
+//!   and answers `fn` as it answers an ask, with
+//!   [`RequestKind::Replied`] (see `screenshot.rs`).
 //! - A `[plugin.<name>]` table ([`Role::Plugin`]) is set up and kept if
 //!   it has launcher actions or sources, takes messages, or declares bus
 //!   names (`services`); a shared widget placement
@@ -96,6 +100,7 @@ mod md5;
 mod messages;
 pub mod modules;
 mod runtime;
+mod screenshot;
 mod service;
 mod spec;
 mod state;
@@ -116,6 +121,7 @@ pub use channel::{
     RequestKind, Ticket, Tile, Topic, Toward, topic_ok,
 };
 pub use runtime::{Event, Runtime, Settings};
+pub use screenshot::{CANCELLED as SHOT_CANCELLED, Screenshot, ShotMode, shot_json};
 pub use spec::{AppInfo, InstanceSpec, Role, Source};
 pub use subject::{
     Choice, Item, ItemKind, MAX_CHOICES, MAX_ITEMS, MAX_RESULTS, Subject, SubjectKind,

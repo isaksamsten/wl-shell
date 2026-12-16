@@ -71,8 +71,17 @@ pub const TREE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Host functions only the dock has: tiles, banners, areas, and what the
 /// wallpaper has no use for (the clipboard, raising windows, lighting
-/// the dock), so a shared plugin can tell (`if shell.banner then`).
-const WITHOUT: &[&str] = &["span", "banner", "area", "clipboard", "raise", "attention"];
+/// the dock, screenshots), so a shared plugin can tell (`if
+/// shell.banner then`).
+const WITHOUT: &[&str] = &[
+    "span",
+    "banner",
+    "area",
+    "clipboard",
+    "raise",
+    "attention",
+    "screenshot",
+];
 
 /// The instance of the placement `name`.
 pub fn instance(name: &str) -> String {

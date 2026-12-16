@@ -1781,6 +1781,107 @@ fn plugins_send_messages() {
     assert_eq!(label(&rt, &recv, "a"), Ok(Some("stopped".into())));
 }
 
+/// `shell.screenshot`: the host hears what to take and where it goes
+/// (checked first), and answers the callback as it answers an ask: with
+/// the shot, or why there is none. A host without it leaves it out.
+#[test]
+fn plugins_ask_for_screenshots() {
+    use wl_shell_lua::{MessageReply, SHOT_CANCELLED, Screenshot, ShotMode, shot_json};
+    let (rt, recv) = runtime();
+    let source = "
+        local got = 'none'
+        return {
+          label = function() return got end,
+          on_click = function(button)
+            if button == 'middle' then
+              assert(not pcall(shell.screenshot, { mode = 'window', path = '/tmp/x.png' }, print))
+              assert(not pcall(shell.screenshot, { path = 'x.png' }, print))
+              assert(not pcall(shell.screenshot, {}, print))
+              shell.screenshot({ mode = 'screen', output = 'DP-1', path = '/tmp/b.png', copy = true },
+                function(shot, why) got = tostring(why) end)
+              return
+            end
+            shell.screenshot({ path = '/tmp/a.png' }, function(shot, why)
+              got = shot and (shot.path .. ' ' .. shot.width .. 'x' .. shot.height .. ' ' .. shot.output)
+                or tostring(why)
+            end)
+          end,
+        }";
+    rt.configure(vec![code("a", source)]);
+    loaded(&recv, "a");
+    let shot = |recv: &Receiver<Event>| {
+        next(recv, |e| match e {
+            Event::Screenshot {
+                instance,
+                ask,
+                request,
+            } => Some((instance, ask, request)),
+            _ => None,
+        })
+    };
+    rt.request("a", RequestKind::Click("left".into()), WAIT)
+        .unwrap();
+    let (instance, ask, request) = shot(&recv);
+    assert_eq!(instance, "a");
+    assert_eq!(
+        request,
+        Screenshot {
+            mode: ShotMode::Area,
+            output: None,
+            path: "/tmp/a.png".into(),
+            copy: false,
+        }
+    );
+    let reply = MessageReply {
+        out: shot_json(std::path::Path::new("/tmp/a.png"), 40, 30, "DP-1"),
+        ..MessageReply::default()
+    };
+    let kind = RequestKind::Replied {
+        ask,
+        reply: Ok(reply),
+    };
+    rt.request("a", kind, WAIT).unwrap();
+    assert_eq!(
+        label(&rt, &recv, "a"),
+        Ok(Some("/tmp/a.png 40x30 DP-1".into()))
+    );
+
+    // Bad requests raise; a good one the user cancels.
+    rt.request("a", RequestKind::Click("middle".into()), WAIT)
+        .unwrap();
+    let (_, ask, request) = shot(&recv);
+    assert_eq!(
+        (request.mode, request.output.as_deref(), request.copy),
+        (ShotMode::Screen, Some("DP-1"), true)
+    );
+    let kind = RequestKind::Replied {
+        ask,
+        reply: Err(SHOT_CANCELLED.into()),
+    };
+    rt.request("a", kind, WAIT).unwrap();
+    assert_eq!(label(&rt, &recv, "a"), Ok(Some("cancelled".into())));
+
+    // The wallpaper has none.
+    let (send, recv) = channel();
+    let send = Mutex::new(send);
+    let settings = Settings {
+        threads: 1,
+        host: "wallpaper",
+        without: &["screenshot"],
+        ..Settings::default()
+    };
+    let rt = Runtime::new(settings, move |e| {
+        let _ = send.lock().unwrap().send(e);
+    })
+    .unwrap();
+    rt.configure(vec![code(
+        "w",
+        "return { label = function() return type(shell.screenshot) end }",
+    )]);
+    loaded(&recv, "w");
+    assert_eq!(label(&rt, &recv, "w"), Ok(Some("nil".into())));
+}
+
 /// A shared placement of a plugin that takes messages uses its plugin
 /// table's state: its requests are answered in its name by that state,
 /// and that state's redraws are its too. Of a plugin that doesn't, it

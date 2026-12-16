@@ -653,6 +653,7 @@ cp -r plugins/workspaces ~/.config/wl-shell/plugins/
 | [`osd`](../../plugins/osd/README.md)                  | System changes (volume, brightness…) in the on-screen display                                                |
 | [`agent`](../../plugins/agent/README.md)              | Claude Code and Codex permission prompts                                                                     |
 | [`tray`](../../plugins/tray/README.md)                | A system tray (StatusNotifierItem): the watcher, a shelf of the apps' icons, their menus in a panel, and each app's item on its own tile |
+| [`screenshot`](../../plugins/screenshot/README.md)    | Screenshots without grim or slurp: topics to take a display or draw an area, and a tile with the recent ones |
 
 The plugins in [`plugins/`](../../plugins) are good starting points for
 your own.
@@ -1148,6 +1149,45 @@ wl-dock area --focus     # Give the area the keyboard (Escape then closes it)
 wl-dock area --dismiss   # Close it, as Escape does
 ```
 
+### Screenshots
+
+A plugin asks the dock for a screenshot, and hears where it went:
+
+```lua
+shell.screenshot({
+  mode = 'area',               -- 'area': the user draws it; 'screen': a display whole, at once
+  output = 'DP-1',             -- 'screen': which display; default the focused window's, else the first
+  path = '~/Pictures/a.png',   -- Required: where the PNG goes (folders are made, the file replaced)
+  copy = false,                -- Also put it on the clipboard (image/png)
+}, function(shot, why)
+  -- shot: { path =, width =, height =, output = } (pixels; the display's name)
+  -- why:  'cancelled' (the user did), or what went wrong
+end)
+```
+
+- **Taking it.** The dock's popups and the launcher close first, and
+  once they are gone the displays are captured, without the pointer.
+  `'screen'` saves that display's frame at once. `'area'` freezes every
+  display under an overlay: a drag draws the area (Shift: a square), its
+  handles and the arrow keys adjust it, and Enter, a double click in it
+  or **✓ Save** takes it; Ctrl+C takes and copies it; a click before
+  drawing takes that display whole; Escape, the right button or **×**
+  cancels. The overlay has the keyboard while it is up.
+- **One at a time**, for the whole dock: asking while one is taken
+  answers at once that one is.
+- **The callback** comes once the file is written (on a thread, so the
+  dock doesn't wait for it), or with why there is none: the compositor
+  can't capture (it needs `ext_output_image_capture_source_manager_v1`),
+  the display isn't there, the file couldn't be written. A state that
+  went meanwhile hears nothing.
+- Errors in the request (an unknown `mode`, a relative `path`) are Lua
+  errors. `shell.screenshot` is `nil` in hosts that don't take them
+  (wl-wallpaper's desktop widgets).
+
+The [`screenshot`](../../plugins/screenshot/README.md) plugin is one such
+plugin: its topics take one into a folder, and its tile keeps the recent
+ones.
+
 ## How a plugin runs
 
 - **One state per placement.** Each `[app.*]` widget and each pinned
@@ -1417,6 +1457,7 @@ runs it: `'dock'` here.
 | `shell.banner.close(key)`           | Close the banner `key`; without one, all of the plugin's                                                                                                            |
 | `shell.area.open{…}`                | Open (or update) an area; returns a handle with `key` and `close()`. See [Areas](#areas)                                                                            |
 | `shell.area.close(key)`             | Close the area `key`; without one, all of the plugin's                                                                                                              |
+| `shell.screenshot(opts, fn)`        | Take a screenshot (a display, or an area the user draws) into a PNG file; `fn(shot)` or `fn(nil, why)`. See [Screenshots](#screenshots)                             |
 
 `argv` is either a list of arguments (`{'notmuch', 'count', 'tag:unread'}`),
 which is safe for arbitrary values, or a single string run with `sh -c`.
