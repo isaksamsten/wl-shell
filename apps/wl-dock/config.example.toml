@@ -271,8 +271,8 @@
 # is looked up as plugins/<name>.lua (or <name>/init.lua) next to this
 # file, then in ~/.config/wl-shell/plugins/, then where packages install
 # them, /usr/share/wl-shell/plugins/ (calc, calendar, clock, convert,
-# downloads, notifications, player, recent, unread, urgency, ...). Plugin
-# files are reloaded on save.
+# downloads, notifications, player, recent, unread, urgency, weather, ...).
+# Plugin files are reloaded on save.
 
 #[app.foot]
 #widget = { plugin = "clock", format = "%H:%M:%S", face = true }  # Or a name: widget = "clock"

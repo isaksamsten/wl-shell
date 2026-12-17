@@ -654,6 +654,7 @@ cp -r plugins/workspaces ~/.config/wl-shell/plugins/
 | [`agent`](../../plugins/agent/README.md)              | Claude Code and Codex permission prompts                                                                     |
 | [`tray`](../../plugins/tray/README.md)                | A system tray (StatusNotifierItem): the watcher, a shelf of the apps' icons, their menus in a panel, and each app's item on its own tile |
 | [`screenshot`](../../plugins/screenshot/README.md)    | Screenshots without grim or slurp: topics to take a display or draw an area, and a tile with the recent ones |
+| [`weather`](../../plugins/weather/README.md)          | The weather from Open-Meteo: a sky that matches the weather and the time of day, the temperature, and a few days ahead; also a desktop card |
 
 The plugins in [`plugins/`](../../plugins) are good starting points for
 your own.

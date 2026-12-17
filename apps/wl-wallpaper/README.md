@@ -264,10 +264,10 @@ dock's alone (a shared plugin checks, as in `if shell.banner then`). A
 plugin is reloaded when its file is saved; one that fails shows nothing,
 and never makes the wallpaper flash.
 
-**The plugins that come with it.** `clock`, `player` and `calendar` (in
-the checkout's `plugins/`, installed to `/usr/share/wl-shell/plugins/`)
-draw on the desktop as well as on the dock, and `notes` and `folders`
-only here:
+**The plugins that come with it.** `clock`, `player`, `calendar` and
+`weather` (in the checkout's `plugins/`, installed to
+`/usr/share/wl-shell/plugins/`) draw on the desktop as well as on the
+dock, and `notes` and `folders` only here:
 ```toml
 [desktop.clock]                # The time and the date, in large type
 anchor = "top-right"
@@ -289,6 +289,11 @@ plugin = "calendar"
 anchor = "top-left"
 month = true                   # The month above them
 # agenda_days = 7  max_events = 8  calendars = ["Work"]  glass = true
+
+[desktop.weather]              # The sky as it is outside, the temperature, days ahead
+anchor = "top-left"
+location = "Stockholm"         # Or "auto"; see plugins/weather/README.md
+# days = 4  size = 320  units = "auto"
 
 [desktop.notes]                # wl-note's notes, as sheets of paper, anywhere
 width = "100%"
