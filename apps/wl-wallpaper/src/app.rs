@@ -2326,6 +2326,9 @@ impl WlWallpaper {
             PointerEventKind::Motion { .. } if moving => {}
             _ => told = view.pointer(&event.kind, lx, ly),
         }
+        // What it tells from its own state (a flip it turned, a page it
+        // goes to) goes now too, not at its next tick.
+        let later = view.take_events();
         if let Some((key, ev)) = told.and_then(TreeOutput::event) {
             let activation = match ev {
                 PopupEvent::Click | PopupEvent::Link(_) | PopupEvent::Toggle(_) => {
@@ -2334,6 +2337,9 @@ impl WlWallpaper {
                 _ => None,
             };
             (self.widgets).interact(&instance, &output, item.clone(), key, ev, activation);
+        }
+        for (key, ev) in later {
+            (self.widgets).interact(&instance, &output, item.clone(), key, ev, None);
         }
         if let Some(button) = click {
             let activation = activation(core, &event.surface);

@@ -520,6 +520,9 @@ pub struct Handlers {
     pub flip: bool,
     /// It can be dragged out (`Node::drag`).
     pub drag: bool,
+    /// A sideways snapping scroll area's `on_page`: hears the page it
+    /// goes to.
+    pub page: bool,
 }
 
 impl Handlers {
@@ -533,6 +536,7 @@ impl Handlers {
             || self.scroll
             || self.flip
             || self.drag
+            || self.page
     }
 }
 
@@ -556,9 +560,13 @@ pub enum Kind {
     },
     /// A column that scrolls vertically past `max_height`; the host owns
     /// the offset. With `snap`, it is cut to the children that fit whole,
-    /// and the wheel moves it a child at a time.
+    /// and the wheel moves it a child at a time. `horizontal`: a row
+    /// that scrolls sideways past its width instead (its children keep
+    /// their widths), which a drag or a touchpad pans; with `snap`, it
+    /// settles with a child at its left edge (pages).
     Scroll {
         snap: bool,
+        horizontal: bool,
     },
     /// Flexible space; `size` fixes its length.
     Spacer {
@@ -788,6 +796,9 @@ pub struct Node {
     pub flip: Option<bool>,
     /// It can be dragged out, offering this.
     pub drag: Option<DragSpec>,
+    /// A sideways snapping scroll area's page dots, in this color (the
+    /// text color if None), over its bottom edge.
+    pub dots: Option<Option<Color>>,
     pub children: Vec<Node>,
 }
 
@@ -804,6 +815,7 @@ impl Node {
             shown: Shown::Always,
             flip: None,
             drag: None,
+            dots: None,
             children: Vec::new(),
         }
     }

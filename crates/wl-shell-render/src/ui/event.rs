@@ -23,6 +23,9 @@ pub enum PopupEvent {
     /// A drag out of the node ended (its `drag.on_done`): `"copy"`,
     /// `"move"`, or None if it was cancelled.
     DragDone(Option<&'static str>),
+    /// A sideways snapping scroll area is going to another page (its
+    /// `on_page`): which, from 1.
+    Page(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -56,6 +56,11 @@
 //! left press on a node with `drag` that moves `TreeStyle::drag_threshold`
 //! is no click but a drag (`TreeOutput::Drag`): the owner starts it,
 //! with `drag_icon` under the pointer.
+//!
+//! Sideways scroll areas pan here too (pan.rs): a press that moves
+//! sideways in one, or a touchpad's sideways scroll over one, moves it
+//! with the pointer, and when it lets go it glides on, as the wheel's
+//! steps do, to a stop if it snaps.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -66,6 +71,7 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::compositor::{FrameCallbackData, Region};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEventKind};
+use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 use wayland_client::{Proxy, QueueHandle, backend::ObjectId};
 
@@ -82,9 +88,11 @@ use crate::{Rect, Spring, Sub};
 
 pub mod anim;
 pub mod gesture;
+pub mod pan;
 
 use anim::{Pacer, Sheets};
 use gesture::{FlipClick, Flips};
+use pan::{Pan, Source, snap_step};
 
 /// A dragged slider's `on_change` at most this often.
 const CHANGE_EVERY: Duration = Duration::from_millis(33);
@@ -383,6 +391,9 @@ pub struct TreeView<P: Program> {
     /// Snapping scroll areas gliding to a stop: their key, offset spring
     /// and when it was last advanced. `state.scroll` follows them.
     gliding: Vec<(String, Spring, f64)>,
+    /// The page each sideways snapping scroll area is on (or gliding
+    /// to), from 0, as last seen: `on_page` hears it change.
+    pages: Vec<(String, usize)>,
     /// What to tell the plugin, from keys and the timer.
     outbox: Vec<(String, PopupEvent)>,
     /// Frame callbacks are asked of the tree's subsurface, not the
@@ -405,6 +416,10 @@ pub struct TreeView<P: Program> {
     /// A left press on a node with `drag`: its key, where, and its
     /// serial.
     drag_press: Option<(String, f32, f32, u32)>,
+    /// A sideways scroll area being panned (or a press that may pan it).
+    pan: Option<Pan>,
+    /// A high-resolution wheel's sideways travel, not yet a step.
+    hwheel_rest: f32,
 }
 
 impl<P: Program> TreeView<P> {
@@ -449,6 +464,8 @@ impl<P: Program> TreeView<P> {
             turned: Vec::new(),
             reveals: tree.reveals(),
             drag_press: None,
+            pan: None,
+            hwheel_rest: 0.0,
             armed: style.initially_armed,
             style,
             scale: scale.max(1),
@@ -472,6 +489,7 @@ impl<P: Program> TreeView<P> {
             snap_rest: 0.0,
             wheel_rest: None,
             gliding: Vec::new(),
+            pages: Vec::new(),
             outbox: Vec::new(),
             own_frames: false,
             probe: false,
@@ -670,6 +688,7 @@ impl<P: Program> TreeView<P> {
         self.unsent = other.unsent.clone();
         self.text_sent = other.text_sent;
         self.gliding = other.gliding.clone();
+        self.pages = other.pages.clone();
         self.flips = other.flips.clone();
         self.state = ui::State {
             pressed: None,
@@ -1381,12 +1400,18 @@ impl<P: Program> TreeView<P> {
         // A turning flip's next step, like a glide's, after the last
         // one's paint; or the pointer's grace off one running out.
         let flips = self.flips.due(now).filter(|_| self.wanted.is_none());
+        // A touchpad's pan, once it has been still long enough to have
+        // let go.
+        let pan = (self.pan.as_ref())
+            .filter(|p| p.source == Source::Touchpad)
+            .map(|p| (p.last() + pan::PAN_IDLE - now).max(0.0));
         let due = (due
             .into_iter()
             .chain(time)
             .chain(inputs)
             .chain(glide)
-            .chain(flips))
+            .chain(flips)
+            .chain(pan))
         .reduce(f64::min);
         self.pacer.arm(due)
     }
@@ -1423,10 +1448,16 @@ impl<P: Program> TreeView<P> {
         // The caret blinks; a change `on_change` hasn't heard goes; the
         // scroll areas glide.
         let before = self.state.clone();
+        if (self.pan.as_ref())
+            .is_some_and(|p| p.source == Source::Touchpad && now - p.last() >= pan::PAN_IDLE)
+        {
+            self.settle_pan(now);
+        }
         self.glide(now);
         let turned = self.flips.advance(now);
         self.turned.extend(turned);
         self.flips_turned();
+        self.tell_pages();
         let shown = self.caret_shown(now);
         if let Some(c) = self.state.focus.as_mut() {
             c.shown = shown;
@@ -1455,11 +1486,15 @@ impl<P: Program> TreeView<P> {
     }
 
     /// Whether a press at (`x`, `y`) is a node's: one that takes presses
-    /// (a button, a slider, a toggle, an input, a link, `on_click`) or
-    /// swipes. Elsewhere it is the owner's.
+    /// (a button, a slider, a toggle, an input, a link, `on_click`),
+    /// swipes, or pans (a sideways scroll area with more than it shows).
+    /// Elsewhere it is the owner's.
     pub fn takes_press(&self, x: f32, y: f32) -> bool {
-        (self.content.as_ref())
-            .is_some_and(|c| (c.hits.iter()).any(|h| (h.press || h.swipe) && h.rect.contains(x, y)))
+        (self.content.as_ref()).is_some_and(|c| {
+            (c.hits.iter()).any(|h| {
+                (h.press || h.swipe || (h.horizontal && overflows(h))) && h.rect.contains(x, y)
+            })
+        })
     }
 
     /// Whether a right press at (`x`, `y`) turns a flip (so it is no
@@ -1473,9 +1508,7 @@ impl<P: Program> TreeView<P> {
     /// owner's.
     pub fn takes_wheel(&self, x: f32, y: f32) -> bool {
         (self.content.as_ref()).is_some_and(|c| {
-            (c.hits.iter()).any(|h| {
-                h.rect.contains(x, y) && (h.wheel || (h.kind == "scroll" && h.content > h.rect.h))
-            })
+            (c.hits.iter()).any(|h| h.rect.contains(x, y) && (h.wheel || overflows(h)))
         })
     }
 
@@ -1501,7 +1534,10 @@ impl<P: Program> TreeView<P> {
     /// the banner. A clickable root may still be dragged to dismiss it.
     pub fn locks_swipe(&self, x: f32, y: f32) -> bool {
         self.content.as_ref().is_some_and(|c| {
-            c.hits
+            let pans =
+                (c.hits.iter()).any(|h| h.horizontal && overflows(h) && h.rect.contains(x, y));
+            pans || c
+                .hits
                 .iter()
                 .rev()
                 .find(|h| h.press && h.rect.contains(x, y))
@@ -1529,6 +1565,8 @@ impl<P: Program> TreeView<P> {
         self.pressed_link = None;
         self.swipe = None;
         self.drag_press = None;
+        self.settle_pan(anim::now());
+        self.tell_pages();
         self.repaint(&before);
     }
 
@@ -1598,7 +1636,7 @@ impl<P: Program> TreeView<P> {
             return None;
         }
         let before = self.state.clone();
-        let action = match self.pointer_input(kind, x, y) {
+        let action = match self.pointer_input(kind, x, y) || self.pan_input(kind, x, y) {
             true => None,
             false => match self.drag_motion(kind, x, y) {
                 Some(drag) => Some(TreeOutput::Drag(drag)),
@@ -1608,10 +1646,333 @@ impl<P: Program> TreeView<P> {
         if !self.turned.is_empty() {
             self.flips_turned();
         }
+        self.tell_pages();
         if before != self.state {
             self.repaint(&before);
         }
         action
+    }
+
+    // -- panning -------------------------------------------------------------
+
+    /// Scroll area `key`'s offset now.
+    fn offset(&self, key: &str) -> f32 {
+        (self.state.scroll.iter())
+            .find(|(k, _)| k == key)
+            .map_or(0.0, |(_, v)| *v)
+    }
+
+    fn set_offset(&mut self, key: &str, v: f32) {
+        match self.state.scroll.iter_mut().find(|(k, _)| k == key) {
+            Some(e) => e.1 = v,
+            None => self.state.scroll.push((key.to_string(), v)),
+        }
+    }
+
+    /// The sideways snapping scroll areas that are now going to another
+    /// page than they were (not while a pan holds them): their
+    /// `on_page` hears which. One seen the first time is on its page
+    /// untold.
+    fn tell_pages(&mut self) {
+        let Some(c) = &self.content else { return };
+        let mut now = Vec::new();
+        for h in (c.hits.iter()).filter(|h| h.kind == "scroll" && h.horizontal) {
+            if h.snaps.is_empty() || self.pan.as_ref().is_some_and(|p| p.key == h.key) {
+                continue;
+            }
+            let max = (h.content - h.rect.w).max(0.0);
+            let to = (self.gliding.iter())
+                .find(|(k, ..)| *k == h.key)
+                .map_or_else(|| self.offset(&h.key), |(_, s, _)| s.target as f32);
+            now.push((h.key.clone(), pan::page(&h.snaps, max, to)));
+        }
+        for (key, page) in now {
+            match self.pages.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, was)) if *was == page => {}
+                Some((_, was)) => {
+                    *was = page;
+                    if self.handlers(&key).page {
+                        self.outbox.push((key, PopupEvent::Page(page + 1)));
+                    }
+                }
+                None => self.pages.push((key, page)),
+            }
+        }
+    }
+
+    /// Stop scroll area `key` gliding, where it is now.
+    fn catch(&mut self, key: &str) -> f32 {
+        self.gliding.retain(|(k, ..)| k != key);
+        self.offset(key)
+    }
+
+    /// Glide scroll area `key` from `at` to `to`, setting off at
+    /// `velocity` (offset a second); there at once with animations off.
+    fn glide_to(&mut self, key: &str, at: f32, to: f32, velocity: f32) {
+        self.gliding.retain(|(k, ..)| k != key);
+        if !self.style.animations || ((to - at).abs() < 0.5 && velocity.abs() < 1.0) {
+            return self.set_offset(key, to);
+        }
+        let mut s = Spring::new(at as f64, SNAP_RESPONSE);
+        s.velocity = velocity as f64;
+        s.retarget(to as f64);
+        self.gliding.push((key.to_string(), s, anim::now()));
+        self.set_offset(key, at);
+    }
+
+    /// The pan ends at `now`: its area glides on to where it settles. A
+    /// press that never panned only lets the area it caught settle.
+    fn settle_pan(&mut self, now: f64) {
+        let Some(mut p) = self.pan.take() else { return };
+        let at = self.offset(&p.key);
+        let v = match p.source {
+            Source::Pointer { engaged: false, .. } => 0.0,
+            // Its fingers lifted after its last scroll.
+            Source::Touchpad => p.velocity(p.last()),
+            Source::Pointer { .. } => p.velocity(now),
+        };
+        if !p.engaged() {
+            p.from = at;
+        }
+        let to = p.target(at, v);
+        self.glide_to(&p.key, at, to, v);
+    }
+
+    /// The touchpad's pan moves its area by `d`.
+    fn pan_by(&mut self, d: f32, now: f64) {
+        let Some((key, max)) = (self.pan.as_ref()).map(|p| (p.key.clone(), p.max)) else {
+            return;
+        };
+        let at = (self.offset(&key) + d).clamp(0.0, max);
+        self.set_offset(&key, at);
+        if let Some(p) = &mut self.pan {
+            p.moved(now, at);
+        }
+    }
+
+    /// A sideways scroll area pans: a press that moves sideways in one,
+    /// or a touchpad's (or a tilting wheel's) sideways scroll over one;
+    /// true if that took the event.
+    fn pan_input(&mut self, kind: &PointerEventKind, x: f32, y: f32) -> bool {
+        let now = anim::now();
+        match kind {
+            PointerEventKind::Leave { .. } => {
+                self.settle_pan(now);
+                false
+            }
+            PointerEventKind::Press {
+                button: BTN_LEFT, ..
+            } => {
+                self.settle_pan(now);
+                let Some(c) = &self.content else {
+                    return false;
+                };
+                // What keeps a press of its own, even in one.
+                let press = (c.hits.iter().rev()).find(|h| h.press && h.rect.contains(x, y));
+                let keeps = press.is_some_and(|h| {
+                    matches!(h.kind, "slider" | "toggle" | "input" | "link") || h.drag
+                });
+                let area = deepest(&c.hits, x, y, |h| h.horizontal && overflows(h))
+                    .map(|i| &c.hits[i])
+                    .filter(|_| !keeps)
+                    .map(|h| {
+                        (
+                            h.key.clone(),
+                            (h.content - h.rect.w).max(0.0),
+                            h.snaps.clone(),
+                        )
+                    });
+                if let Some((key, max, snaps)) = area {
+                    // A press stops it gliding.
+                    let at = self.catch(&key);
+                    let source = Source::Pointer {
+                        x,
+                        y,
+                        at,
+                        engaged: false,
+                    };
+                    self.pan = Some(Pan::new(&key, source, at, max, &snaps, now));
+                }
+                false
+            }
+            PointerEventKind::Motion { .. } => {
+                let Some(Pan {
+                    key,
+                    source:
+                        Source::Pointer {
+                            x: x0,
+                            y: y0,
+                            at,
+                            engaged,
+                        },
+                    max,
+                    ..
+                }) = self.pan.clone()
+                else {
+                    return false;
+                };
+                let x0 = match engaged {
+                    true => x0,
+                    false => match pan::engages(x0, y0, x, y) {
+                        None => return false,
+                        // Up or down: not a pan.
+                        Some(false) => {
+                            self.settle_pan(now);
+                            return false;
+                        }
+                        // A pan: no click, swipe or drag. It moves from
+                        // here, without jumping the way it came.
+                        Some(true) => {
+                            self.state.pressed = None;
+                            self.pressed_link = None;
+                            self.swipe = None;
+                            self.drag_press = None;
+                            if let Some(p) = &mut self.pan {
+                                p.source = Source::Pointer {
+                                    x,
+                                    y: y0,
+                                    at,
+                                    engaged: true,
+                                };
+                            }
+                            x
+                        }
+                    },
+                };
+                let to = (at - (x - x0)).clamp(0.0, max);
+                self.set_offset(&key, to);
+                if let Some(p) = &mut self.pan {
+                    p.moved(now, to);
+                }
+                true
+            }
+            PointerEventKind::Release {
+                button: BTN_LEFT, ..
+            } => {
+                let engaged = self.pan.as_ref().is_some_and(Pan::engaged);
+                if self
+                    .pan
+                    .as_ref()
+                    .is_some_and(|p| p.source != Source::Touchpad)
+                {
+                    self.settle_pan(now);
+                }
+                if engaged {
+                    self.state.pressed = None;
+                }
+                engaged
+            }
+            PointerEventKind::Axis {
+                horizontal,
+                vertical,
+                source,
+                ..
+            } => self.pan_axis(horizontal, vertical, *source, x, y, now),
+            _ => false,
+        }
+    }
+
+    /// The wheel or a touchpad over a sideways scroll area: a touchpad
+    /// pans it, a wheel steps it (a child at a time if it snaps); true if
+    /// that took the event.
+    fn pan_axis(
+        &mut self,
+        horizontal: &AxisScroll,
+        vertical: &AxisScroll,
+        source: Option<AxisSource>,
+        x: f32,
+        y: f32,
+        now: f64,
+    ) -> bool {
+        let clicks = |a: &AxisScroll| a.discrete != 0 || a.value120 != 0;
+        let fingers = match source {
+            Some(AxisSource::Finger | AxisSource::Continuous) => true,
+            Some(_) => false,
+            None => !clicks(horizontal) && !clicks(vertical),
+        };
+        // A touchpad's pan keeps its area until it lets go, wherever the
+        // pointer goes, and up and down are no one else's meanwhile.
+        if self
+            .pan
+            .as_ref()
+            .is_some_and(|p| p.source == Source::Touchpad)
+        {
+            if fingers {
+                self.pan_by(horizontal.absolute as f32, now);
+            }
+            if horizontal.stop || !fingers {
+                self.settle_pan(now);
+            }
+            return true;
+        }
+        let Some(c) = &self.content else {
+            return false;
+        };
+        let Some(i) = deepest(&c.hits, x, y, |h| h.horizontal && overflows(h)) else {
+            return false;
+        };
+        // A node with `on_scroll` in it hears the wheel itself.
+        let wheel = deepest(&c.hits, x, y, |h| h.wheel);
+        if wheel.is_some_and(|w| w > i) {
+            return false;
+        }
+        let h = &c.hits[i];
+        let (key, max, snaps) = (
+            h.key.clone(),
+            (h.content - h.rect.w).max(0.0),
+            h.snaps.clone(),
+        );
+        // Something under it scrolls up and down, or hears the wheel.
+        let upright =
+            wheel.is_some() || deepest(&c.hits, x, y, |h| !h.horizontal && overflows(h)).is_some();
+        if fingers {
+            let (sx, sy) = (horizontal.absolute as f32, vertical.absolute as f32);
+            // Only its main direction counts.
+            if sx == 0.0 || sx.abs() < sy.abs() {
+                return false;
+            }
+            let at = self.catch(&key);
+            self.pan = Some(Pan::new(&key, Source::Touchpad, at, max, &snaps, now));
+            self.pan_by(sx, now);
+            if horizontal.stop {
+                self.settle_pan(now);
+            }
+            return true;
+        }
+        // A wheel tilted, or turned where nothing else scrolls.
+        let a = match (clicks(horizontal), clicks(vertical) && !upright) {
+            (true, _) => horizontal,
+            (false, true) => vertical,
+            (false, false) => return false,
+        };
+        let steps = match a.discrete {
+            0 => {
+                self.hwheel_rest += a.value120 as f32 / 120.0;
+                let n = self.hwheel_rest.trunc();
+                self.hwheel_rest -= n;
+                n as i32
+            }
+            d => {
+                self.hwheel_rest = 0.0;
+                d
+            }
+        };
+        if steps == 0 {
+            return true;
+        }
+        // From where it is gliding to, so quick clicks add up, keeping
+        // its speed.
+        let at = self.offset(&key);
+        let glide = (self.gliding.iter())
+            .find(|(k, ..)| *k == key)
+            .map(|(_, s, _)| (s.target as f32, s.velocity as f32));
+        let (from, v) = glide.unwrap_or((at, 0.0));
+        let to = match snaps.is_empty() {
+            true => (from + steps as f32 * WHEEL_STEP).clamp(0.0, max),
+            false => snap_step(&snaps, from, max, steps),
+        };
+        self.glide_to(&key, at, to, v);
+        true
     }
 
     /// A press on a node with `drag` that has moved far enough: the drag,
@@ -1757,8 +2118,10 @@ impl<P: Program> TreeView<P> {
                 vertical,
                 ..
             } => {
-                let area =
-                    (c.hits.iter().rev()).find(|h| h.kind == "scroll" && h.rect.contains(x, y));
+                // Up and down: the innermost area that scrolls that way
+                // (sideways ones pan, `pan_axis`).
+                let area = (c.hits.iter().rev())
+                    .find(|h| h.kind == "scroll" && !h.horizontal && h.rect.contains(x, y));
                 // A node with `on_scroll` hears the wheel sideways, and up
                 // and down where no scroll area takes them: a notch (or
                 // WHEEL_SWIPE of a touchpad's travel) at a time.
@@ -2189,27 +2552,21 @@ fn button_enabled(tree: &ui::Node, key: &str, armed: bool) -> bool {
     })
 }
 
-/// Snapping scroll area offset `at` moved `steps` stops along (back if
-/// negative). The stops are `snaps` (each child at the top), 0 and `max`.
-fn snap_step(snaps: &[f32], at: f32, max: f32, steps: i32) -> f32 {
-    let mut stops: Vec<f32> = (snaps.iter().map(|s| s.clamp(0.0, max)))
-        .chain([0.0, max])
-        .collect();
-    stops.sort_by(f32::total_cmp);
-    stops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-    let mut at = at.clamp(0.0, max);
-    for _ in 0..steps.unsigned_abs() {
-        at = match steps > 0 {
-            true => stops.iter().copied().find(|&s| s > at + 0.5).unwrap_or(max),
-            false => stops
-                .iter()
-                .rev()
-                .copied()
-                .find(|&s| s < at - 0.5)
-                .unwrap_or(0.0),
-        };
-    }
-    at
+/// The innermost hit at (`x`, `y`) that is `f`: its index (hits are in
+/// tree order, so one in another comes after it).
+fn deepest(hits: &[ui::Hit], x: f32, y: f32, f: impl Fn(&ui::Hit) -> bool) -> Option<usize> {
+    (hits.iter().enumerate().rev())
+        .find(|(_, h)| h.rect.contains(x, y) && f(h))
+        .map(|(i, _)| i)
+}
+
+/// Whether `h` is a scroll area with more than it shows, its way.
+fn overflows(h: &ui::Hit) -> bool {
+    h.kind == "scroll"
+        && match h.horizontal {
+            true => h.content > h.rect.w + 0.5,
+            false => h.content > h.rect.h,
+        }
 }
 
 fn shortcut_matches(s: &str, sym: Keysym, mods: Modifiers) -> bool {
@@ -2293,21 +2650,6 @@ pub fn disarm(n: &ui::Node) -> ui::Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn snapping_steps_a_child_at_a_time() {
-        // Children at 0, 100, 200, 300; 250 of 400 shown: max 150.
-        let snaps = [0.0, 100.0, 200.0, 300.0];
-        assert_eq!(snap_step(&snaps, 0.0, 150.0, 1), 100.0);
-        assert_eq!(snap_step(&snaps, 100.0, 150.0, 1), 150.0);
-        assert_eq!(snap_step(&snaps, 150.0, 150.0, 1), 150.0);
-        assert_eq!(snap_step(&snaps, 150.0, 150.0, -1), 100.0);
-        assert_eq!(snap_step(&snaps, 0.0, 150.0, 2), 150.0);
-        // From between stops: to the next one either way.
-        assert_eq!(snap_step(&snaps, 40.0, 150.0, 1), 100.0);
-        assert_eq!(snap_step(&snaps, 40.0, 150.0, -1), 0.0);
-        assert_eq!(snap_step(&snaps, 40.0, 150.0, 0), 40.0);
-    }
 
     fn seek(w: f32, rate: f64) -> ui::LivePart {
         ui::LivePart {

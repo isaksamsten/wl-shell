@@ -288,11 +288,14 @@ pub struct Hit {
     pub kind: &'static str,
     pub rect: Rect,
     pub enabled: bool,
-    /// A scroll area's content height.
+    /// A scroll area's content height (width, if `horizontal`).
     pub content: f32,
     /// A snapping scroll area's stops: the offsets that put each of its
-    /// children at its top (empty if it doesn't snap).
+    /// children at its top (left edge, if `horizontal`); empty if it
+    /// doesn't snap.
     pub snaps: Vec<f32>,
+    /// A scroll area that scrolls sideways.
+    pub horizontal: bool,
     /// An actual link glyph region or a node with a swipe handler.
     pub link: Option<Arc<str>>,
     pub swipe: bool,
@@ -369,6 +372,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         apart: req.apart,
         sheets_only: req.sheets_only,
         scrolled: 0,
+        dx: 0.0,
         live: Vec::new(),
         scroll: Vec::new(),
         wall: std::cell::OnceCell::new(),
@@ -700,6 +704,14 @@ fn draw_text(t: &mut Text, pm: &mut Pixmap, buffer: &Buffer, x: f32, y: f32, rgb
 
 // -- shapes and images -----------------------------------------------------
 
+/// A sideways scroll area's page dots (`Node::dots`): how big, how far
+/// apart (center to center) and above its bottom edge, logical pixels;
+/// and how faint the pages it isn't on are.
+const DOT: f32 = 6.0;
+const DOT_PITCH: f32 = 12.0;
+const DOT_INSET: f32 = 8.0;
+const DOT_DIM: f32 = 0.35;
+
 /// `rgba` with its alpha times `f`.
 fn fade(rgba: u32, f: f32) -> u32 {
     crate::doc::fade(rgba, f as f64)
@@ -1027,6 +1039,9 @@ struct Painter<'a> {
     /// How many scroll areas (or flips painted on a layer) the node
     /// being painted is in.
     scrolled: u32,
+    /// How far the node being painted is scrolled left (by sideways
+    /// scroll areas it is in), logical pixels; `dy` is up.
+    dx: f32,
     live: Vec<LivePart>,
     /// Scroll areas revealing moved, and their offsets.
     scroll: Vec<(String, f32)>,
@@ -1049,10 +1064,20 @@ impl Painter<'_> {
         self.theme.rgba(c)
     }
 
-    /// Node `index`'s rect, moved up by `dy` (scrolling), in pixels.
+    /// Node `index`'s rect, moved up by `dy` and left by `dx`
+    /// (scrolling), in pixels.
     fn px(&self, r: Rect, dy: f32) -> (f32, f32, f32, f32) {
         let s = self.s;
-        (r.x * s, (r.y - dy) * s, r.w * s, r.h * s)
+        ((r.x - self.dx) * s, (r.y - dy) * s, r.w * s, r.h * s)
+    }
+
+    /// `r` moved up by `dy` and left by `dx` (scrolling), logical.
+    fn moved(&self, r: Rect, dy: f32) -> Rect {
+        Rect {
+            x: r.x - self.dx,
+            y: r.y - dy,
+            ..r
+        }
     }
 
     fn scroll_of(&self, key: Option<&str>) -> f32 {
@@ -1213,7 +1238,7 @@ impl Painter<'_> {
     /// Scroll area `i`'s (`rect`) offset `offset`, moved to show the
     /// nodes in it that start asking to be revealed. Those in a scroll
     /// area inside it are that area's to show.
-    fn reveal(&self, i: usize, rect: Rect, mut offset: f32) -> f32 {
+    fn reveal(&self, i: usize, rect: Rect, mut offset: f32, horizontal: bool) -> f32 {
         let end = i + self.nodes[i].count();
         let mut j = i + 1;
         while j < end {
@@ -1227,9 +1252,12 @@ impl Painter<'_> {
                 && !self.state.revealed.contains(key)
             {
                 let r = self.laid.rects[j];
-                let top = r.y - rect.y;
-                if top + r.h > offset + rect.h {
-                    offset = top + r.h - rect.h;
+                let (top, len, room) = match horizontal {
+                    false => (r.y - rect.y, r.h, rect.h),
+                    true => (r.x - rect.x, r.w, rect.w),
+                };
+                if top + len > offset + room {
+                    offset = top + len - room;
                 }
                 if top < offset {
                     offset = top;
@@ -1280,19 +1308,23 @@ impl Painter<'_> {
         if live
             && let Some(key) = key
             && n.tracked()
-            && let Some(visible) = intersect(
-                self.visible,
-                Rect {
-                    y: rect.y - dy,
-                    ..rect
-                },
-            )
+            && let Some(visible) = intersect(self.visible, self.moved(rect, dy))
         {
             let mut snaps = Vec::new();
-            if let Kind::Scroll { snap: true } = n.kind {
+            let mut horizontal = false;
+            if let Kind::Scroll {
+                snap,
+                horizontal: h,
+            } = n.kind
+            {
+                horizontal = h;
                 let mut j = i + 1;
-                for c in &n.children {
-                    snaps.push(self.laid.rects[j].y - self.laid.rects[i + 1].y);
+                for c in n.children.iter().filter(|_| snap) {
+                    let (at, first) = (self.laid.rects[j], self.laid.rects[i + 1]);
+                    snaps.push(match h {
+                        false => at.y - first.y,
+                        true => at.x - first.x,
+                    });
                     j += c.count();
                 }
             }
@@ -1310,6 +1342,7 @@ impl Painter<'_> {
                 enabled,
                 content: self.laid.content[i],
                 snaps,
+                horizontal,
                 link: None,
                 swipe: n.handlers.swipe,
                 wheel: n.handlers.scroll,
@@ -1461,15 +1494,7 @@ impl Painter<'_> {
             }
             Kind::Time { at } => {
                 let (label, next) = time::label(*at, self.wall.get_or_init(time::local_now));
-                if intersect(
-                    self.visible,
-                    Rect {
-                        y: rect.y - dy,
-                        ..rect
-                    },
-                )
-                .is_some()
-                {
+                if intersect(self.visible, self.moved(rect, dy)).is_some() {
                     self.time_due = self.time_due.into_iter().chain(next).min();
                 }
                 let b = shape(
@@ -1692,11 +1717,12 @@ impl Painter<'_> {
         // it and moved by its offset; a flip's side showing.
         if let Kind::Flip { .. } = n.kind {
             self.flip_sides(pm, index, n, rect, r, dy, fg, alpha, live);
-        } else if let Kind::Scroll { .. } = n.kind {
+        } else if let Kind::Scroll { horizontal, .. } = n.kind {
             let content = self.laid.content[i];
-            let max = (content - rect.h).max(0.0);
+            let room = if horizontal { rect.w } else { rect.h };
+            let max = (content - room).max(0.0);
             let was = self.scroll_of(key).clamp(0.0, max);
-            let offset = self.reveal(i, rect, was).clamp(0.0, max);
+            let offset = self.reveal(i, rect, was, horizontal).clamp(0.0, max);
             if offset != was
                 && let Some(key) = key
             {
@@ -1708,17 +1734,16 @@ impl Painter<'_> {
                 (Some(layer), Some(mask)) => {
                     self.scrolled += 1;
                     let visible = self.visible;
-                    self.visible = intersect(
-                        visible,
-                        Rect {
-                            y: rect.y - dy,
-                            ..rect
-                        },
-                    )
-                    .unwrap_or_default();
+                    self.visible = intersect(visible, self.moved(rect, dy)).unwrap_or_default();
+                    let (dx, dy) = match horizontal {
+                        true => (self.dx + offset, dy),
+                        false => (self.dx, dy + offset),
+                    };
+                    let outer = std::mem::replace(&mut self.dx, dx);
                     for _ in 0..n.children.len() {
-                        self.node(layer, index, dy + offset, fg, alpha, live);
+                        self.node(layer, index, dy, fg, alpha, live);
                     }
+                    self.dx = outer;
                     self.visible = visible;
                     self.scrolled -= 1;
                     pm.draw_pixmap(
@@ -1732,12 +1757,56 @@ impl Painter<'_> {
                 }
                 _ => self.skip_children(index, n),
             }
+            if horizontal && let Some(color) = n.dots {
+                let color = color.map_or(fg, |c| self.rgba(c));
+                self.page_dots(pm, i, n, rect, dy, max, offset, fade(color, alpha));
+            }
         } else {
             for _ in 0..n.children.len() {
                 self.node(pm, index, dy, fg, alpha, live);
             }
         }
         self.revealed = revealed;
+    }
+
+    /// Sideways scroll area `n`'s (node `i`, at `rect`) page dots, over
+    /// its bottom edge: one a page (`layout::snap_stops`), and over
+    /// them the one it is on at `offset`, between two as it moves.
+    #[allow(clippy::too_many_arguments)]
+    fn page_dots(
+        &self,
+        pm: &mut Pixmap,
+        i: usize,
+        n: &Node,
+        rect: Rect,
+        dy: f32,
+        max: f32,
+        offset: f32,
+        color: u32,
+    ) {
+        let first = self.laid.rects.get(i + 1).map_or(rect.x, |r| r.x);
+        let mut snaps = Vec::with_capacity(n.children.len());
+        let mut j = i + 1;
+        for c in &n.children {
+            snaps.push(self.laid.rects[j].x - first);
+            j += c.count();
+        }
+        let stops = layout::snap_stops(&snaps, max);
+        if stops.len() < 2 {
+            return;
+        }
+        let s = self.s;
+        let r = self.px(rect, dy);
+        let (size, pitch, inset) = (DOT * s, DOT_PITCH * s, DOT_INSET * s);
+        let cy = r.1 + r.3 - inset - size / 2.0;
+        let x0 = r.0 + r.2 / 2.0 - pitch * (stops.len() - 1) as f32 / 2.0;
+        for k in 0..stops.len() {
+            let dot = PathBuilder::from_circle(x0 + pitch * k as f32, cy, size / 2.0);
+            crate::doc::fill(pm, dot.as_ref(), fade(color, DOT_DIM));
+        }
+        let at = layout::snap_position(&stops, offset);
+        let dot = PathBuilder::from_circle(x0 + pitch * at, cy, size / 2.0);
+        crate::doc::fill(pm, dot.as_ref(), color);
     }
 
     /// Paint flip `n`'s side showing (`rect`; `r`, in pixels): its front
@@ -1783,10 +1852,7 @@ impl Painter<'_> {
                 (Some(layer), Some(mask)) => {
                     self.scrolled += 1;
                     let visible = self.visible;
-                    let cut = Rect {
-                        y: rect.y - dy,
-                        ..rect
-                    };
+                    let cut = self.moved(rect, dy);
                     self.visible = intersect(visible, cut).unwrap_or_default();
                     self.node(layer, index, dy, fg, alpha, live && settled);
                     self.visible = visible;
@@ -1884,6 +1950,7 @@ impl Painter<'_> {
                         enabled: true,
                         content: 0.0,
                         snaps: Vec::new(),
+                        horizontal: false,
                         rect,
                         link: Some(url.clone()),
                         swipe: false,

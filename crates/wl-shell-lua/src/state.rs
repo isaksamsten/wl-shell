@@ -1035,6 +1035,7 @@ impl State {
             Toggle(_) | Change(_) | Text(_) => "on_change",
             Flip(_) => "on_flip",
             DragDone(_) => "on_drag_done",
+            Page(_) => "on_page",
         };
         self.enter(name, || {
             let all: Table = self.lua.named_registry_value(HANDLERS)?;
@@ -1065,6 +1066,7 @@ impl State {
                 Text(s) | Submit(s) => f.call::<()>(s.as_ref()),
                 Flip(back) => f.call::<()>(back),
                 DragDone(action) => f.call::<()>(action),
+                Page(n) => f.call::<()>(n),
             };
             self.lua.remove_app_data::<crate::channel::Activation>();
             result

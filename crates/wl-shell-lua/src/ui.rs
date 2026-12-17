@@ -557,6 +557,32 @@ impl<'a> Builder<'a> {
                 return Err(p.err("flip", "needs a ui.flip around the button"));
             }
         }
+        // A sideways snapping scroll area's pages: `dots` (true, or a
+        // color) and `on_page`.
+        let pages = matches!(
+            node.kind,
+            Kind::Scroll {
+                snap: true,
+                horizontal: true
+            }
+        );
+        node.dots = match p.get("dots")? {
+            Value::Nil | Value::Boolean(false) => None,
+            _ if !pages => {
+                return Err(p.err(
+                    "dots",
+                    "only a ui.scroll with horizontal = true and snap = true has it",
+                ));
+            }
+            Value::Boolean(true) => Some(None),
+            Value::String(_) => Some(p.color("dots")?),
+            v => {
+                return Err(p.err(
+                    "dots",
+                    &format!("expected true or a color, got {}", v.type_name()),
+                ));
+            }
+        };
         // Handlers, kept by key.
         let mut found = Vec::new();
         for field in [
@@ -568,6 +594,7 @@ impl<'a> Builder<'a> {
             "on_submit",
             "on_scroll",
             "on_flip",
+            "on_page",
         ] {
             match p.get(field)? {
                 Value::Nil => {}
@@ -580,6 +607,12 @@ impl<'a> Builder<'a> {
                     }
                     if field == "on_flip" && kind != "flip" {
                         return Err(p.err(field, "only a ui.flip has it"));
+                    }
+                    if field == "on_page" && !pages {
+                        return Err(p.err(
+                            field,
+                            "only a ui.scroll with horizontal = true and snap = true has it",
+                        ));
                     }
                     found.push((field, f));
                 }
@@ -621,6 +654,7 @@ impl<'a> Builder<'a> {
                     "on_submit" => node.handlers.submit = true,
                     "on_scroll" => node.handlers.scroll = true,
                     "on_flip" => node.handlers.flip = true,
+                    "on_page" => node.handlers.page = true,
                     "on_drag_done" => {}
                     _ => unreachable!(),
                 }
@@ -715,6 +749,7 @@ impl<'a> Builder<'a> {
             },
             "scroll" => Kind::Scroll {
                 snap: p.bool("snap")?.unwrap_or(false),
+                horizontal: p.bool("horizontal")?.unwrap_or(false),
             },
             "spacer" => Kind::Spacer {
                 size: p.f32("size")?,
@@ -1941,5 +1976,31 @@ mod tests {
                 "{ok}"
             );
         }
+    }
+
+    #[test]
+    fn pages_have_dots_and_on_page() {
+        let (_lua, tree, handlers) = build(
+            "local ui = shell.ui
+             return ui.scroll{ key = 'cards', horizontal = true, snap = true, dots = '#ffffff',
+               on_page = function(n) end, ui.col{}, ui.col{} }",
+        );
+        let tree = tree.unwrap().unwrap();
+        assert_eq!(tree.dots, Some(Some(Color::parse("#ffffff").unwrap())));
+        assert!(tree.handlers.page);
+        let entry = handlers.raw_get::<Table>("cards").unwrap();
+        assert!(entry.raw_get::<Function>("on_page").is_ok());
+        let (_lua, tree, _) =
+            build("return shell.ui.scroll{ horizontal = true, snap = true, dots = true }");
+        assert_eq!(tree.unwrap().unwrap().dots, Some(None));
+        let err = |code: &str| {
+            build(&format!("local ui = shell.ui return {code}"))
+                .1
+                .unwrap_err()
+        };
+        let only = "horizontal = true and snap = true";
+        assert!(err("ui.scroll{ horizontal = true, dots = true }").contains(only));
+        assert!(err("ui.col{ on_page = function() end }").contains(only));
+        assert!(err("ui.scroll{ horizontal = true, snap = true, dots = 3 }").contains("a color"));
     }
 }

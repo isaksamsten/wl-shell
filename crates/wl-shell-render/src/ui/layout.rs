@@ -84,6 +84,34 @@ pub fn input_height(theme: &Theme) -> f32 {
     super::paint::line_height(theme.font_size.max(1.0)) + 2.0 * input_padding(theme).1
 }
 
+/// A snapping scroll area's stops, its pages: `snaps` (each child at
+/// its start), 0 and `max` (its largest offset), in order, without near
+/// doubles.
+pub fn snap_stops(snaps: &[f32], max: f32) -> Vec<f32> {
+    let mut stops: Vec<f32> = (snaps.iter().map(|s| s.clamp(0.0, max)))
+        .chain([0.0, max])
+        .collect();
+    stops.sort_by(f32::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    stops
+}
+
+/// Where offset `at` is among `stops` (`snap_stops`), in pages from 0:
+/// 1.5 halfway from the second to the third.
+pub fn snap_position(stops: &[f32], at: f32) -> f32 {
+    let Some(last) = stops.len().checked_sub(1) else {
+        return 0.0;
+    };
+    for (i, w) in stops.windows(2).enumerate() {
+        if at <= w[1] {
+            let span = w[1] - w[0];
+            let t = if span > 0.0 { (at - w[0]) / span } else { 0.0 };
+            return i as f32 + t.clamp(0.0, 1.0);
+        }
+    }
+    last as f32
+}
+
 fn len(l: tree::Length) -> Dimension {
     match l {
         tree::Length::Px(v) => Dimension::length(v),
@@ -142,7 +170,15 @@ fn filler(n: &Node) -> bool {
 
 /// Which way `n` lays out its children (true: in a row).
 fn in_row(n: &Node) -> bool {
-    matches!(n.kind, Kind::Row | Kind::Button { .. })
+    matches!(
+        n.kind,
+        Kind::Row
+            | Kind::Button { .. }
+            | Kind::Scroll {
+                horizontal: true,
+                ..
+            }
+    )
 }
 
 /// The taffy style of `n`, a child of `parent` (None: the root).
@@ -152,6 +188,13 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
     let row_parent = parent.is_some_and(in_row);
     // What each kind is.
     match &n.kind {
+        Kind::Scroll {
+            horizontal: true, ..
+        } => {
+            s.display = Display::Flex;
+            s.flex_direction = FlexDirection::Row;
+            s.align_items = AlignItems::STRETCH;
+        }
         Kind::Col | Kind::Box { .. } | Kind::Scroll { .. } | Kind::Flip { .. } => {
             s.display = Display::Flex;
             s.flex_direction = FlexDirection::Column;
@@ -304,13 +347,31 @@ fn style(n: &Node, parent: Option<&Node>, theme: &Theme) -> Style {
             s.min_size.width = LengthPercentageAuto::length(16.0);
         }
     }
-    if matches!(n.kind, Kind::Scroll { .. }) {
-        // It may be shorter than its content.
-        s.overflow = TPoint {
-            x: Overflow::Hidden,
-            y: Overflow::Scroll,
+    if let Kind::Scroll { horizontal, .. } = n.kind {
+        // It may be shorter (or narrower) than its content.
+        s.overflow = match horizontal {
+            false => TPoint {
+                x: Overflow::Hidden,
+                y: Overflow::Scroll,
+            },
+            true => TPoint {
+                x: Overflow::Scroll,
+                y: Overflow::Hidden,
+            },
         };
         s.scrollbar_width = 0.0;
+    }
+    // A sideways scroll area's children keep their widths: they scroll.
+    if parent.is_some_and(|p| {
+        matches!(
+            p.kind,
+            Kind::Scroll {
+                horizontal: true,
+                ..
+            }
+        )
+    }) {
+        s.flex_shrink = 0.0;
     }
     // A stack's sizeless layers fill it.
     if parent.is_some_and(|p| matches!(p.kind, Kind::Stack { .. })) {
@@ -538,7 +599,13 @@ pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureT
     for _ in 0..4 {
         let mut cut = false;
         for (i, n) in nodes.iter().enumerate() {
-            if !matches!(n.kind, Kind::Scroll { snap: true }) {
+            if !matches!(
+                n.kind,
+                Kind::Scroll {
+                    snap: true,
+                    horizontal: false
+                }
+            ) {
                 continue;
             }
             if let Some(h) = snap_fit(&taffy, ids[i]) {
@@ -610,14 +677,21 @@ pub fn layout(root: &Node, bounds: Bounds, theme: &Theme, measure: &mut MeasureT
             w: l.size.width,
             h: l.size.height,
         };
-        let mut bottom: f32 = 0.0;
+        let (mut bottom, mut right): (f32, f32) = (0.0, 0.0);
         for c in &n.children {
             let ci = *next;
             place(taffy, c, ids, (x, y), next, laid);
             let r = laid.rects[ci];
             bottom = bottom.max(r.y + r.h - y);
+            right = right.max(r.x + r.w - x);
         }
-        laid.content[index] = (bottom + l.padding.bottom + l.border.bottom).max(l.size.height);
+        // How far its content goes: across for a sideways scroll area.
+        laid.content[index] = match n.kind {
+            Kind::Scroll {
+                horizontal: true, ..
+            } => (right + l.padding.right + l.border.right).max(l.size.width),
+            _ => (bottom + l.padding.bottom + l.border.bottom).max(l.size.height),
+        };
     }
     let mut next = 0;
     place(&taffy, root, &ids, (0.0, 0.0), &mut next, &mut laid);
@@ -806,7 +880,11 @@ mod tests {
     #[test]
     fn scroll_areas_cut_their_content() {
         let items: Vec<Node> = (0..10).map(|i| Node::text(format!("row {i}"))).collect();
-        let mut scroll = Node::new(Kind::Scroll { snap: false }).with_children(items);
+        let mut scroll = Node::new(Kind::Scroll {
+            snap: false,
+            horizontal: false,
+        })
+        .with_children(items);
         scroll.layout.max_height = Some(Length::Px(50.0));
         let col = Node::new(Kind::Col).with_children(vec![scroll]);
         let l = lay(
@@ -824,7 +902,11 @@ mod tests {
     #[test]
     fn snapping_scroll_areas_show_whole_children() {
         let items: Vec<Node> = (0..10).map(|i| Node::text(format!("row {i}"))).collect();
-        let mut scroll = Node::new(Kind::Scroll { snap: true }).with_children(items);
+        let mut scroll = Node::new(Kind::Scroll {
+            snap: true,
+            horizontal: false,
+        })
+        .with_children(items);
         scroll.layout.max_height = Some(Length::Px(50.0));
         scroll.layout.gap = Some(4.0);
         let col = Node::new(Kind::Col).with_children(vec![scroll]);
@@ -844,6 +926,38 @@ mod tests {
         let mut one = col.clone();
         one.children[0].children.truncate(1);
         assert_eq!(lay(&one, bounds).rects[1].h, 16.0);
+    }
+
+    #[test]
+    fn sideways_scroll_areas_lay_pages_side_by_side() {
+        // Three pages as wide as the area, which is 100 wide.
+        let pages: Vec<Node> = (0..3)
+            .map(|_| {
+                let mut p = Node::new(Kind::Col).with_children(vec![Node::text("a page of text")]);
+                p.layout.width = Some(Length::Percent(100.0));
+                p
+            })
+            .collect();
+        let mut scroll = Node::new(Kind::Scroll {
+            snap: true,
+            horizontal: true,
+        })
+        .with_children(pages);
+        scroll.layout.width = Some(Length::Px(100.0));
+        let col = Node::new(Kind::Col).with_children(vec![scroll]);
+        let l = lay(
+            &col,
+            Bounds::Content {
+                max_w: 300.0,
+                max_h: 300.0,
+            },
+        );
+        assert_eq!((l.rects[1].w, l.rects[1].h), (100.0, 16.0));
+        // Not shrunk to fit: each a page wide, one after another.
+        assert_eq!((l.rects[2].x, l.rects[2].w), (0.0, 100.0));
+        assert_eq!((l.rects[4].x, l.rects[4].w), (100.0, 100.0));
+        assert_eq!(l.rects[6].x, 200.0);
+        assert_eq!(l.content[1], 300.0);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 -- The weather: the sky as it is outside, drawn. A card whose backdrop is
 -- the sky (clear blue, overcast grey, a starry night, a sunset), with the
--- weather drawn on it, the temperature, and a few days ahead. From
--- Open-Meteo (https://open-meteo.com): free, no account and no key.
+-- weather drawn on it, the temperature, and a few days ahead. Swipe it
+-- (or turn the wheel over it) for more cards: the next hours, the
+-- temperature over the next day, and the wind. From Open-Meteo
+-- (https://open-meteo.com): free, no account and no key.
 --
 -- Standalone on the dock, pinned as `@weather` (`wl-dock pin @weather`);
 -- the tile is a small sky with the temperature, the label says the
@@ -30,6 +32,10 @@
 --                          # imperial in a US, Liberian or Burmese locale,
 --                          # else metric
 --   days = 4               # Days ahead shown under it, 0–7 (0: none)
+--   cards = ["now", "hourly", "temperature", "wind"]
+--                          # The cards to swipe between, in order
+--   wind = "auto"          # "m/s", "km/h", "mph" or "kn"; "auto": mph
+--                          # with imperial units, else km/h
 --   interval = 20          # Minutes between updates, at least 10
 --   animate = true         # The weather moves: rain falls, clouds drift
 --   size = 320             # Desktop: the card's width in pixels
@@ -49,6 +55,8 @@ local location = "auto"
 local lat, lon, title
 local units = "metric"
 local days = 4
+local cards = { "now", "hourly", "temperature", "wind" }
+local wind_unit = "km/h"
 local interval = 20 * 60
 local animate = true
 local size = 320
@@ -62,6 +70,8 @@ local data -- the decoded forecast
 local fetched -- when (os.time()) it came
 local err -- why the last update failed
 local fetching, failures, timer = false, 0, nil
+-- The card showing, from 1 (the cards are its pages).
+local page = 1
 
 -- Colors ---------------------------------------------------------------------
 
@@ -675,21 +685,153 @@ local function ahead(look, k)
 	return ui.row(row)
 end
 
-local function card(width)
-	local look = now()
-	if not look then
-		return nil
+-- The hours ahead -------------------------------------------------------------------
+
+local function at(list, i)
+	local v = type(list) == "table" and list[i]
+	return type(v) == "number" and v or nil
+end
+
+-- The hours from the one it is now in, at most `n`: { t, temp, kind,
+-- heavy, light, rain (chance, %), mm, wind, gusts, dir }.
+local function hours(n)
+	local h = data and data.hourly
+	if type(h) ~= "table" or type(h.time) ~= "table" then
+		return {}
 	end
-	local k = width / 320
-	local w = math.floor(width)
-	local rows = (days > 0 and data.daily and #(data.daily.time or {}) > 1)
-	local h = math.floor((rows and 228 or 156) * k)
-	local r = 24 * k
+	local cur = stamp(data.current and data.current.time) or os.time()
+	local first = 1
+	for i, s in ipairs(h.time) do
+		local t = stamp(s)
+		if t and t <= cur then
+			first = i
+		end
+	end
+	local out = {}
+	for i = first, math.min(#h.time, first + n - 1) do
+		local kind, _, heavy = condition(h.weather_code and h.weather_code[i])
+		out[#out + 1] = {
+			t = stamp(h.time[i]),
+			temp = at(h.temperature_2m, i),
+			kind = kind,
+			heavy = heavy,
+			light = at(h.is_day, i) ~= 0,
+			rain = at(h.precipitation_probability, i),
+			mm = at(h.precipitation, i),
+			wind = at(h.wind_speed_10m, i),
+			gusts = at(h.wind_gusts_10m, i),
+			dir = at(h.wind_direction_10m, i),
+		}
+	end
+	return out
+end
+
+-- An hour as the place says it: "14", or "2pm".
+local function hour(t)
+	if not t then
+		return ""
+	end
+	if units == "imperial" then
+		return (os.date("%I%p", t):gsub("^0", ""):lower())
+	end
+	return os.date("%H", t)
+end
+
+-- Wind: the unit's name, and its speed in m/s (for how strong it is).
+local WIND = {
+	["m/s"] = { param = "ms", per = 1 },
+	["km/h"] = { param = "kmh", per = 1 / 3.6 },
+	mph = { param = "mph", per = 0.44704 },
+	kn = { param = "kn", per = 0.514444 },
+}
+
+local function speed(v)
+	if type(v) ~= "number" then
+		return "–"
+	end
+	return tostring(math.floor(v + 0.5))
+end
+
+-- The Beaufort scale's names, by their least speed in m/s.
+local BEAUFORT = {
+	{ 32.7, "Hurricane-force wind" },
+	{ 28.5, "Violent storm" },
+	{ 24.5, "Storm" },
+	{ 20.8, "Strong gale" },
+	{ 17.2, "Gale" },
+	{ 13.9, "Near gale" },
+	{ 10.8, "Strong breeze" },
+	{ 8.0, "Fresh breeze" },
+	{ 5.5, "Moderate breeze" },
+	{ 3.4, "Gentle breeze" },
+	{ 1.6, "Light breeze" },
+	{ 0.5, "Light air" },
+}
+
+local function strength(v)
+	local ms = (v or 0) * WIND[wind_unit].per
+	for _, b in ipairs(BEAUFORT) do
+		if ms >= b[1] then
+			return b[2]
+		end
+	end
+	return "Calm"
+end
+
+local COMPASS = { "north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest" }
+
+local function compass(dir)
+	return COMPASS[math.floor(((dir or 0) % 360 + 22.5) / 45) % 8 + 1]
+end
+
+-- An arrow `d` across pointing the way wind from `dir` (degrees) blows.
+local function arrow(dir, d, color)
+	return ui.canvas({
+		viewbox = { 100, 100 },
+		width = d,
+		height = d,
+		draw = function(c)
+			if not dir then
+				return
+			end
+			c:save()
+			c:translate(50, 50)
+			c:rotate(math.rad(dir + 180))
+			c:path({ d = "M 0 -40 L 22 2 L 6 -4 L 6 38 L -6 38 L -6 -4 L -22 2 Z", fill = color })
+			c:restore()
+		end,
+	})
+end
+
+-- The card --------------------------------------------------------------------------
+
+-- The pages there are, in the order `cards` asks for: those with what
+-- they need in the forecast.
+local function pages_shown()
+	local has_hours = #hours(2) > 0
+	local out = {}
+	for _, name in ipairs(cards) do
+		if name == "now" or has_hours then
+			out[#out + 1] = name
+		end
+	end
+	return out
+end
+
+-- A page's top line: the place, and what the page shows.
+local function header(look, k, what)
+	local name = title or (place and place.name) or ""
+	return ui.row({
+		align = "center",
+		ui.text({ name, size = 15 * k, weight = "bold", color = look.fg, max_lines = 1, grow = 1 }),
+		ui.text({ what, size = 13 * k, weight = "medium", color = look.muted, max_lines = 1 }),
+	})
+end
+
+-- The sky now: the temperature, the weather, and the days ahead.
+local function now_page(look, k, s)
 	local name = title or (place and place.name) or ""
 	local col = {
-		width = w,
-		height = h,
-		padding = { math.floor(16 * k), math.floor(20 * k), math.floor(14 * k), math.floor(20 * k) },
 		ui.row({
 			align = "start",
 			ui.col({
@@ -699,7 +841,7 @@ local function card(width)
 					or false,
 				ui.text({ degrees(look.temp), size = 58 * k, weight = "light", color = look.fg, max_lines = 1 }),
 			}),
-			picture(look, math.floor(88 * k), true),
+			picture(look, math.floor(88 * k), s.moving),
 		}),
 		ui.text({ look.name, size = 14 * k, weight = "medium", color = look.fg, max_lines = 1 }),
 		ui.text({
@@ -709,9 +851,271 @@ local function card(width)
 			max_lines = 1,
 		}),
 	}
-	if rows then
+	if s.rows then
 		col[#col + 1] = ui.spacer({})
 		col[#col + 1] = ahead(look, k)
+	end
+	return col
+end
+
+-- One hour: its time, its weather, its temperature, and the chance of
+-- rain if there is one.
+local function hour_cell(look, k, h, first, d)
+	local rain = h.rain and h.rain >= 10 and (math.floor(h.rain / 10 + 0.5) * 10 .. "%") or " "
+	return ui.col({
+		align = "center",
+		gap = math.floor(2 * k),
+		width = math.floor(46 * k),
+		ui.text({ first and "Now" or hour(h.t), size = 12 * k, weight = "medium", color = look.muted }),
+		picture({ kind = h.kind, light = h.light, heavy = h.heavy }, d, false),
+		ui.text({ degrees(h.temp), size = 13 * k, weight = "medium", color = look.fg }),
+		ui.text({ rain, size = 11 * k, weight = "bold", color = look.muted }),
+	})
+end
+
+-- The next hours: a row of six, every hour on two rows if there is
+-- room, else every other.
+local function hourly_page(look, k, s)
+	local two = s.room >= 160 * k
+	local list = hours(12)
+	local function row(from, step)
+		local r = { justify = "between", align = "end" }
+		for i = from, from + 5 * step, step do
+			if list[i] then
+				r[#r + 1] = hour_cell(look, k, list[i], i == 1, math.floor((two and 24 or 30) * k))
+			end
+		end
+		return ui.row(r)
+	end
+	if two then
+		return { header(look, k, "Next 12 hours"), ui.spacer({}), row(1, 1), ui.spacer({}), row(7, 1) }
+	end
+	return { header(look, k, "Next 12 hours"), ui.spacer({}), row(1, 2) }
+end
+
+-- The temperature over the next day, with the rain under it.
+local function temperature_page(look, k, s)
+	local list = hours(25)
+	local feels = data.current and data.current.apparent_temperature
+	local gw, gh = s.inner, math.max(40, math.floor(s.room - 26 * k))
+	local graph = ui.canvas({
+		viewbox = { gw, gh },
+		width = gw,
+		height = gh,
+		draw = function(c)
+			local temps = {}
+			for i, h in ipairs(list) do
+				if h.temp then
+					temps[#temps + 1] = { i, h.temp }
+				end
+			end
+			if #temps < 2 then
+				return
+			end
+			local lo, hi = math.huge, -math.huge
+			for _, p in ipairs(temps) do
+				lo, hi = math.min(lo, p[2]), math.max(hi, p[2])
+			end
+			if hi - lo < 4 then
+				local mid = (hi + lo) / 2
+				lo, hi = mid - 2, mid + 2
+			end
+			local size = 11 * k
+			local top, bottom, side = size * 1.6, size * 1.8, 6 * k
+			local function x(i)
+				return side + (gw - 2 * side) * (i - 1) / (#list - 1)
+			end
+			local function y(v)
+				return top + (gh - top - bottom) * (1 - (v - lo) / (hi - lo))
+			end
+			local base = gh - bottom
+			-- The rain: a bar an hour, full at 4 mm.
+			local bar = math.max(2, (gw - 2 * side) / #list - 2)
+			for i, h in ipairs(list) do
+				if h.mm and h.mm > 0 then
+					local bh = (gh - top - bottom) * 0.35 * math.min(1, h.mm / 4) + 2
+					c:rect({ x = x(i) - bar / 2, y = base - bh, w = bar, h = bh, radius = 1.5, fill = "#86CCFF80" })
+				end
+			end
+			-- Under the line, then the line.
+			local d = { string.format("M %.2f %.2f", x(temps[1][1]), base) }
+			local line = {}
+			for j, p in ipairs(temps) do
+				local seg = string.format("%.2f %.2f", x(p[1]), y(p[2]))
+				d[#d + 1] = "L " .. seg
+				line[#line + 1] = (j == 1 and "M " or "L ") .. seg
+			end
+			d[#d + 1] = string.format("L %.2f %.2f Z", x(temps[#temps][1]), base)
+			c:path({ d = table.concat(d, " "), fill = alpha(look.fg, 0.14) })
+			c:path({ d = table.concat(line, " "), stroke = look.fg, width = 2.2 * k, cap = "round" })
+			-- The highest and the lowest, marked.
+			local hi_at, lo_at = temps[1], temps[1]
+			for _, p in ipairs(temps) do
+				if p[2] > hi_at[2] then
+					hi_at = p
+				end
+				if p[2] < lo_at[2] then
+					lo_at = p
+				end
+			end
+			for _, p in ipairs({ hi_at, lo_at }) do
+				local px, py = x(p[1]), y(p[2])
+				c:circle({ x = px, y = py, r = 3 * k, fill = look.fg })
+				-- The highest over it; the lowest under it, if that
+				-- clears the hours.
+				local under = p == lo_at and py + size * 2 < base
+				local ty = under and py + size * 0.95 or py - size * 0.95
+				local align = px < gw * 0.15 and "left" or (px > gw * 0.85 and "right" or "center")
+				c:text({ degrees(p[2]), x = px, y = ty, size = size, bold = true, color = look.fg, align = align })
+			end
+			-- The hours, every sixth.
+			for i = 1, #list, 6 do
+				local align = i == 1 and "left" or (i == #list and "right" or "center")
+				local label = i == 1 and "Now" or hour(list[i].t)
+				c:text({ label, x = x(i), y = gh - size * 0.6, size = size, color = look.muted, align = align })
+			end
+		end,
+	})
+	local what = type(feels) == "number" and ("Feels like " .. degrees(feels)) or "Next 24 hours"
+	return { header(look, k, what), ui.spacer({}), graph }
+end
+
+-- The wind now: how strong, from where, its gusts, and the hours ahead.
+local function wind_page(look, k, s)
+	local cur = data.current or {}
+	local v, dir, gusts = cur.wind_speed_10m, cur.wind_direction_10m, cur.wind_gusts_10m
+	local rose = ui.canvas({
+		viewbox = { 100, 100 },
+		width = math.floor(78 * k),
+		height = math.floor(78 * k),
+		draw = function(c)
+			c:circle({ x = 50, y = 50, r = 40, stroke = alpha(look.fg, 0.4), width = 2 })
+			for i = 0, 7 do
+				c:save()
+				c:translate(50, 50)
+				c:rotate(i * math.pi / 4)
+				c:line({
+					x1 = 0,
+					y1 = -40,
+					x2 = 0,
+					y2 = i % 2 == 0 and -33 or -36,
+					stroke = alpha(look.fg, 0.6),
+					width = 2,
+				})
+				c:restore()
+			end
+			c:text({ "N", x = 50, y = 4, size = 11, bold = true, color = look.fg, align = "center" })
+			if type(dir) == "number" then
+				c:save()
+				c:translate(50, 50)
+				c:rotate(math.rad(dir + 180))
+				c:path({ d = "M 0 -30 L 13 0 L 4 -3 L 4 26 L -4 26 L -4 -3 L -13 0 Z", fill = look.fg })
+				c:restore()
+			end
+		end,
+	})
+	-- Where from, and the gusts: on a line each where there is room.
+	local tall = s.room >= 150 * k
+	local from_line = type(dir) == "number" and ("From the " .. compass(dir)) or ""
+	local gust_line = type(gusts) == "number" and ("Gusts " .. speed(gusts) .. " " .. wind_unit) or nil
+	if not tall and gust_line then
+		from_line = from_line ~= "" and (from_line .. ", g" .. gust_line:sub(2)) or gust_line
+		gust_line = nil
+	end
+	local col = {
+		header(look, k, "Wind"),
+		ui.row({
+			align = "center",
+			ui.col({
+				grow = 1,
+				gap = 0,
+				ui.row({
+					align = "end",
+					gap = math.floor(6 * k),
+					ui.text({ speed(v), size = 48 * k, weight = "light", color = look.fg, max_lines = 1 }),
+					ui.text({ wind_unit, size = 16 * k, weight = "medium", color = look.muted, max_lines = 1 }),
+				}),
+				ui.text({ strength(v), size = 14 * k, weight = "medium", color = look.fg, max_lines = 1 }),
+				ui.text({ from_line, size = 13 * k, color = look.muted, max_lines = 1 }),
+				gust_line and ui.text({ gust_line, size = 13 * k, color = look.muted, max_lines = 1 }) or false,
+			}),
+			rose,
+		}),
+	}
+	-- The hours ahead, if there is room: every other.
+	if tall then
+		local list = hours(13)
+		local r = { justify = "between", align = "end" }
+		for i = 3, 13, 2 do
+			local h = list[i]
+			if h then
+				r[#r + 1] = ui.col({
+					align = "center",
+					gap = math.floor(3 * k),
+					width = math.floor(46 * k),
+					ui.text({ hour(h.t), size = 12 * k, weight = "medium", color = look.muted }),
+					arrow(h.dir, math.floor(20 * k), look.fg),
+					ui.text({ speed(h.wind), size = 13 * k, weight = "medium", color = look.fg }),
+				})
+			end
+		end
+		col[#col + 1] = ui.spacer({})
+		col[#col + 1] = ui.row(r)
+	end
+	return col
+end
+
+local PAGES = { now = now_page, hourly = hourly_page, temperature = temperature_page, wind = wind_page }
+
+-- The card: the sky, and over it its pages, side by side; a swipe (or
+-- the wheel) goes from one to the next, with dots for where it is.
+local function card(width)
+	local look = now()
+	if not look then
+		return nil
+	end
+	local shown = pages_shown()
+	local many = #shown > 1
+	local k = width / 320
+	local w = math.floor(width)
+	local rows = (days > 0 and data.daily and #(data.daily.time or {}) > 1)
+	-- Room under the pages for the dots.
+	local dots = many and 14 or 0
+	local h = math.floor((rows and 228 or 156) * k) + dots
+	local r = 24 * k
+	local pad = { math.floor(16 * k), math.floor(20 * k), math.floor(14 * k) + dots, math.floor(20 * k) }
+	local s = {
+		rows = rows,
+		-- The weather on the first page moves only while it shows.
+		moving = not many or page == 1,
+		inner = w - pad[2] - pad[4],
+		room = h - pad[1] - pad[3],
+	}
+	local function page_of(name)
+		local col = PAGES[name](look, k, s)
+		col.width, col.height, col.padding = w, h, pad
+		return ui.col(col)
+	end
+	local body
+	if many then
+		body = {
+			key = "weather:pages",
+			horizontal = true,
+			snap = true,
+			width = w,
+			height = h,
+			dots = look.fg,
+			on_page = function(n)
+				page = n
+				shell.redraw()
+			end,
+		}
+		for _, name in ipairs(shown) do
+			body[#body + 1] = page_of(name)
+		end
+		body = ui.scroll(body)
+	else
+		body = page_of(shown[1] or "now")
 	end
 	return ui.stack({
 		key = "weather",
@@ -726,7 +1130,7 @@ local function card(width)
 				backdrop(c, w, h, r, look)
 			end,
 		}),
-		ui.col(col),
+		body,
 	})
 end
 
@@ -894,12 +1298,17 @@ end
 local function forecast_url(p)
 	local url = string.format(
 		"https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-			.. "&current=temperature_2m,weather_code,is_day"
+			.. "&current=temperature_2m,apparent_temperature,weather_code,is_day"
+			.. ",wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+			.. "&hourly=temperature_2m,weather_code,is_day,precipitation_probability,precipitation"
+			.. ",wind_speed_10m,wind_direction_10m,wind_gusts_10m"
 			.. "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset"
-			.. "&timezone=auto&forecast_days=%d",
+			.. "&timezone=auto&forecast_days=%d&wind_speed_unit=%s",
 		p.lat,
 		p.lon,
-		math.max(1, days + 1)
+		-- A day more than shown: the next 24 hours go past midnight.
+		math.max(2, days + 1),
+		WIND[wind_unit].param
 	)
 	if units == "imperial" then
 		url = url .. "&temperature_unit=fahrenheit"
@@ -916,7 +1325,8 @@ local function cache_path()
 	if not base or base == "" then
 		base = (os.getenv("HOME") or "") .. "/.cache"
 	end
-	local key = table.concat({ location, tostring(lat), tostring(lon), units, tostring(days) }, "|")
+	local key =
+		table.concat({ location, tostring(lat), tostring(lon), units, tostring(days), "hourly", wind_unit }, "|")
 	return base .. "/wl-shell/weather/" .. shell.md5(key) .. ".json"
 end
 
@@ -1014,6 +1424,11 @@ function P.on_visible(on)
 	end
 end
 
+-- A new popup shows the first card.
+function P.on_close()
+	page = 1
+end
+
 local function guess_units()
 	local loc = os.getenv("LC_ALL")
 	if not loc or loc == "" then
@@ -1042,6 +1457,24 @@ function P.setup(opts)
 	units = (opts.units == "metric" or opts.units == "imperial") and opts.units or guess_units()
 	if type(opts.days) == "number" then
 		days = math.max(0, math.min(7, math.floor(opts.days)))
+	end
+	if type(opts.cards) == "table" then
+		local list, seen = {}, {}
+		for _, name in ipairs(opts.cards) do
+			if not PAGES[name] then
+				print("weather: no card called " .. tostring(name))
+			elseif not seen[name] then
+				list[#list + 1], seen[name] = name, true
+			end
+		end
+		if #list > 0 then
+			cards = list
+		end
+	end
+	if WIND[opts.wind] then
+		wind_unit = opts.wind
+	elseif units == "imperial" then
+		wind_unit = "mph"
 	end
 	if type(opts.interval) == "number" then
 		interval = math.max(10, opts.interval) * 60

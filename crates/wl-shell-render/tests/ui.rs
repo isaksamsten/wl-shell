@@ -187,7 +187,11 @@ fn markup_hits_only_cover_visible_link_text() {
         n.layout.min_height = Some(Length::Px(40.0))
     });
     let scroll = sized(
-        Node::new(Kind::Scroll { snap: false }).with_children(vec![spacer, marked(true)]),
+        Node::new(Kind::Scroll {
+            snap: false,
+            horizontal: false,
+        })
+        .with_children(vec![spacer, marked(true)]),
         160.0,
         25.0,
     );
@@ -437,7 +441,11 @@ fn containers() {
         200.0,
         14.0,
     );
-    let mut scroll = Node::new(Kind::Scroll { snap: false }).with_children(
+    let mut scroll = Node::new(Kind::Scroll {
+        snap: false,
+        horizontal: false,
+    })
+    .with_children(
         (0..8)
             .map(|i| text(&format!("line {i}"), TextStyle::Body))
             .collect(),
@@ -482,7 +490,11 @@ fn revealing_scrolls_once() {
                 })
             })
             .collect();
-        let mut scroll = Node::new(Kind::Scroll { snap: false }).with_children(rows);
+        let mut scroll = Node::new(Kind::Scroll {
+            snap: false,
+            horizontal: false,
+        })
+        .with_children(rows);
         scroll.layout.max_height = Some(Length::Px(50.0));
         scroll.layout.gap = Some(0.0);
         scroll.key = Some("s".into());
@@ -978,7 +990,11 @@ fn live_parts_apart() {
         6.0,
     );
     let scroll = with(
-        Node::new(Kind::Scroll { snap: false }).with_children(vec![bar]),
+        Node::new(Kind::Scroll {
+            snap: false,
+            horizontal: false,
+        })
+        .with_children(vec![bar]),
         |n| {
             n.key = Some("list".into());
             n.layout.max_height = Some(Length::Px(40.0));
@@ -1776,4 +1792,65 @@ fn hover_nodes_show_inside_their_tracked_ancestor() {
     // Inside something else, it stays hidden.
     let elsewhere = at(vec!["other".into()]);
     assert_eq!(elsewhere.image, hidden.image);
+}
+
+/// A sideways scroll area: pages side by side, moved left by its offset,
+/// cut to it, with hits only where they show.
+#[test]
+fn sideways_scroll_areas_move_their_pages_left() {
+    let page = |i: usize, c: u32| {
+        with(block(c, 40.0, 20.0), |n| {
+            n.key = Some(format!("p{i}"));
+            n.handlers.click = true;
+        })
+    };
+    let mut scroll = Node::new(Kind::Scroll {
+        snap: true,
+        horizontal: true,
+    })
+    .with_children(vec![
+        page(0, 0xff0000ff),
+        page(1, 0x00ff00ff),
+        page(2, 0x0000ffff),
+    ]);
+    scroll.key = Some("s".into());
+    scroll.layout.width = Some(Length::Px(40.0));
+    scroll.layout.gap = Some(0.0);
+    let at = |offset: f32| {
+        let state = State {
+            scroll: vec![("s".into(), offset)],
+            ..State::default()
+        };
+        let bounds = ui::Bounds::Content {
+            max_w: 400.0,
+            max_h: 400.0,
+        };
+        paint(scroll.clone(), bounds, 1, state)
+    };
+    let px = |r: &ui::Rendered, x: u32| {
+        let i = ((10 * r.image.width + x) * 4) as usize;
+        [0, 1, 2, 3].map(|k| r.image.data[i + k])
+    };
+    let keys = |r: &ui::Rendered| r.hits.iter().map(|h| h.key.clone()).collect::<Vec<_>>();
+    let first = at(0.0);
+    assert_eq!((first.width, first.height), (40.0, 20.0));
+    assert_eq!(px(&first, 20), [0, 0, 255, 255], "red");
+    assert_eq!(keys(&first), ["s", "p0"]);
+    let s = &first.hits[0];
+    assert!(s.horizontal);
+    assert_eq!(
+        (s.content, s.snaps.as_slice()),
+        (120.0, &[0.0, 40.0, 80.0][..])
+    );
+    // A page on: the green one, where the red one was.
+    let second = at(40.0);
+    assert_eq!(px(&second, 20), [0, 255, 0, 255], "green");
+    assert_eq!(keys(&second), ["s", "p1"]);
+    assert_eq!(second.hits[1].rect.x, 0.0);
+    // Between them: half of each, both hit where they show.
+    let half = at(60.0);
+    assert_eq!(px(&half, 10), [0, 255, 0, 255]);
+    assert_eq!(px(&half, 30), [255, 0, 0, 255], "blue");
+    assert_eq!(keys(&half), ["s", "p1", "p2"]);
+    assert_eq!((half.hits[2].rect.x, half.hits[2].rect.w), (20.0, 20.0));
 }

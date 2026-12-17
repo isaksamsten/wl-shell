@@ -4,7 +4,10 @@ Shows the weather as a card with the sky behind it. The card shows clear
 blue, overcast grey, a starry night, a sunset or a snowy field, with the
 weather drawn over it: a sun whose rays turn, drifting clouds, falling
 rain or snow, lightning. Text on the card is the temperature, what the
-weather is, today's high and low, and a few days ahead. The backdrop
+weather is, today's high and low, and a few days ahead. Swipe the card
+(drag it, swipe sideways on a touchpad, or turn the wheel over it) for
+the next 12 hours, the temperature over the next day with the rain under
+it, and the wind; dots under it say which card shows. The backdrop
 follows the weather and the time of day at the place, including dawn and
 dusk. Forecasts come from [Open-Meteo](https://open-meteo.com), which is
 free and needs no account or key. The plugin comes with wl-shell, and
@@ -62,6 +65,8 @@ each config.
 | `title`                  | the place's name | The name on the card                                                                                                 |
 | `units`                  | `"auto"` | `"metric"` (°C) or `"imperial"` (°F); `"auto"` is imperial in a US, Liberian or Burmese locale                              |
 | `days`                   | `4`      | Days ahead under the card, 0–7                                                                                               |
+| `cards`                  | all      | The cards to swipe between, in order: `"now"`, `"hourly"`, `"temperature"`, `"wind"`. One card: no swiping           |
+| `wind`                   | `"auto"` | Wind speed in `"m/s"`, `"km/h"`, `"mph"` or `"kn"`; `"auto"` is mph with imperial units, else km/h                         |
 | `interval`               | `20`     | Minutes between updates (at least 10)                                                                                        |
 | `animate`                | `true`   | Rain falls, snow drifts, clouds move, the sun turns. Off with `[widgets] animations = false` too                            |
 | `size`                   | `320`    | Desktop: the card's width in pixels; everything scales with it                                                               |

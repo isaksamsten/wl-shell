@@ -374,6 +374,7 @@ mod tests {
             enabled: true,
             content: 0.0,
             snaps: Vec::new(),
+            horizontal: false,
             link: None,
             swipe: false,
             wheel: false,
