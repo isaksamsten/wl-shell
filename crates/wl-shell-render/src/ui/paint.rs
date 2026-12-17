@@ -18,6 +18,8 @@
 //!   that starts asking to be revealed (`Node::reveal`, not in
 //!   `State::revealed`) moves the offset of the innermost area it is in
 //!   as little as shows it whole (its top, if it is taller than the area).
+//!   An area with an `offset` it didn't ask for when last painted
+//!   (`State::placed`) goes there first.
 //! - An input is an inset field with its text (`State::inputs`, else its
 //!   value; bullets if secret), or its placeholder, muted, while empty.
 //!   The focused one (`State::focus`) has an accent border, its
@@ -98,6 +100,10 @@ pub struct State {
     /// The keys of the nodes that asked to be revealed when last painted
     /// (`Rendered::revealed`): only the others scroll their area.
     pub revealed: Vec<String>,
+    /// The scroll areas that asked for an offset (`Node::offset`) when
+    /// last painted, and the offsets (`Rendered::placed`): only another
+    /// one moves them.
+    pub placed: Vec<(String, f32)>,
     /// Sliders being dragged: their values.
     pub sliders: Vec<(String, f64)>,
     /// Values shown instead of the nodes' own, by key: an easing slider's
@@ -331,6 +337,8 @@ pub struct Rendered {
     pub scroll: Vec<(String, f32)>,
     /// The keys of the nodes asking to be revealed, for `State::revealed`.
     pub revealed: Vec<String>,
+    /// The scroll areas asking for an offset, for `State::placed`.
+    pub placed: Vec<(String, f32)>,
     /// Unix second when the first visible timestamp needs updating.
     pub time_due: Option<i64>,
     /// The inputs painted, in tree order.
@@ -398,6 +406,9 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         .filter(|n| n.reveal)
         .filter_map(|n| n.key.clone())
         .collect();
+    let placed = (nodes.iter())
+        .filter_map(|n| Some((n.key.clone()?, n.offset?)))
+        .collect();
     let radius = req.radius.min(w.min(h) / 2.0);
     if radius > 0.0
         && let Some(mut mask) = Mask::new(pw, ph)
@@ -414,6 +425,7 @@ pub fn render(req: &Request, text: &mut Text, res: &mut dyn Resources) -> Render
         live,
         scroll,
         revealed,
+        placed,
         time_due: p.time_due,
         fields: std::mem::take(&mut p.fields),
     }
@@ -1722,7 +1734,16 @@ impl Painter<'_> {
             let room = if horizontal { rect.w } else { rect.h };
             let max = (content - room).max(0.0);
             let was = self.scroll_of(key).clamp(0.0, max);
-            let offset = self.reveal(i, rect, was, horizontal).clamp(0.0, max);
+            // A new offset asked for, then what starts asking to be shown.
+            let asked = match (n.offset, key) {
+                (Some(at), Some(k))
+                    if !(self.state.placed.iter()).any(|(p, v)| p == k && (v - at).abs() < 0.5) =>
+                {
+                    at.clamp(0.0, max)
+                }
+                _ => was,
+            };
+            let offset = self.reveal(i, rect, asked, horizontal).clamp(0.0, max);
             if offset != was
                 && let Some(key) = key
             {

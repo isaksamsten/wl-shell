@@ -799,6 +799,10 @@ pub struct Node {
     /// A sideways snapping scroll area's page dots, in this color (the
     /// text color if None), over its bottom edge.
     pub dots: Option<Option<Color>>,
+    /// A scroll area's offset to show, logical pixels: it goes there
+    /// when it starts asking, or asks for another (`State::placed`), by
+    /// its key; the user moves it on from there.
+    pub offset: Option<f32>,
     pub children: Vec<Node>,
 }
 
@@ -816,6 +820,7 @@ impl Node {
             flip: None,
             drag: None,
             dots: None,
+            offset: None,
             children: Vec::new(),
         }
     }

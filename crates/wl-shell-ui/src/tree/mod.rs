@@ -1177,8 +1177,9 @@ impl<P: Program> TreeView<P> {
             self.stale.push(old.buffer);
         }
         self.fields_painted(&r.fields);
-        // Keep what revealing scrolled to, unless the wheel moved the area
-        // since; and which nodes asked, so they scroll only once.
+        // Keep what revealing (or an area's `offset`) scrolled to, unless
+        // the wheel moved the area since; and which nodes asked, so they
+        // scroll only once.
         for (key, offset) in &r.scroll {
             let at = |s: &ui::State| s.scroll.iter().position(|(k, _)| k == key);
             let sent = at(&request.state).map(|i| request.state.scroll[i].1);
@@ -1195,6 +1196,7 @@ impl<P: Program> TreeView<P> {
             }
         }
         self.state.revealed = r.revealed.clone();
+        self.state.placed = r.placed.clone();
         if !self.frozen {
             self.sync_lives();
         }

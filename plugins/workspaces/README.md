@@ -9,9 +9,11 @@ monitor slides along inside its screen, and a bar under it shows where
 the view is on the strip.
 
 A click opens a popup with the workspaces of that dock's monitor, each
-with a map of its view and a peek at the strip on either side. Click a
-workspace to switch to it, or a window on its map to focus that window
-(which scrolls the strip to it).
+with a map of its view and a peek at the strip on either side. Drag a
+map sideways (or swipe, or tilt the wheel) to pan along the strip; it
+glides on when let go, and goes back to the view when the view moves.
+Click a workspace to switch to it, or a window on its map to focus that
+window (which scrolls the strip to it).
 
 The wheel works on the tile too: up and down switch to the workspace
 above or below on that dock's monitor, and sideways (a touchpad, a

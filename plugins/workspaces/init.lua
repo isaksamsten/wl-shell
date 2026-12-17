@@ -4,8 +4,8 @@
 -- screen, with a bar under it showing where the view is on the strip.
 -- The popup lists the workspaces of the dock's output, each with a map
 -- of its whole strip; a click switches to one, a click on an app focuses
--- its window, and the wheel sideways over a card pans its map along the
--- strip.
+-- its window, and a drag, a swipe or the wheel sideways over a map pans
+-- it along the strip.
 --
 --   [widget.workspaces]
 --   name = "Workspaces"
@@ -1245,14 +1245,10 @@ local BORDER = 2 -- the card's outline
 local PAD = 8 -- around the list
 local POPUP_W = MAP_W + 2 * BORDER + 2 * PAD
 
--- How far the map of each workspace is panned along its strip, in the
--- monitor's pixels (by ID; the wheel sideways over a card), and how far
--- it can go: { lo, hi, step }. Back to the view each time the popup opens.
-local pans, pan_range = {}, {}
-
--- Workspace `e`'s view, scaled to fit the map, with a peek at the strip on
--- either side of it; the wheel sideways pans it along the strip. Each
--- window on it is a button that focuses it.
+-- Workspace `e`'s strip, scaled to fit its view in the map, in a scroll
+-- area the map's width: it opens on the view, with a peek at the strip on
+-- either side of it, and a drag, a swipe or the wheel sideways pans it
+-- along. Each window on it is a button that focuses it.
 local function strip_map(e, o)
 	local view = view_of(o)
 	local l, r = 0, view.w
@@ -1287,24 +1283,19 @@ local function strip_map(e, o)
 	-- every card's view lines up with the others' and with its title. The
 	-- map is always MAP_W wide; a tall monitor's narrower view is centred.
 	local f = math.min(MAX_H / view.h, VIEW_W / view.w)
-	local W, H = MAP_W, view.h * f
+	local H = view.h * f
 	local side = (MAP_W - view.w * f) / 2 -- the view's left edge on the map
-	-- Panned this far along the strip, within it.
-	local lo, hi = math.min(0, l), math.max(0, r - view.w)
-	pan_range[e.ws.id] = { lo, hi, view.w / 2 }
-	local pan = clamp(pans[e.ws.id] or 0, lo, hi)
-	pans[e.ws.id] = pan ~= 0 and pan or nil
-	-- The part of the strip shown: the panned view and what is beside it.
-	local x_lo = side + math.max((l - pan) * f, -side)
-	local x_hi = side + math.min((r - pan) * f, view.w * f + side)
+	-- The whole strip, with room to show the view in the middle at either
+	-- end: x on the strip is side + (x - l) * f on it.
+	local W = (r - l) * f + 2 * side
+	local x_lo, x_hi = side, W - side
 	local wider = r - l > view.w + 2
-	-- The view on the map, as much of it as is shown.
-	local v_lo = clamp(side - pan * f, x_lo, x_hi)
-	local v_hi = clamp(side + (view.w - pan) * f, x_lo, x_hi)
-	-- Each tile's rect on the map, cut off at the ends of what is shown.
+	-- The view on it.
+	local v_lo, v_hi = side - l * f, side + (view.w - l) * f
+	-- Each tile's rect on it, cut off at the ends of the strip.
 	for _, p in ipairs(placed) do
-		local x0 = clamp(side + (p.x - pan) * f + 1, x_lo, x_hi)
-		local x1 = clamp(side + (p.x + p.w - pan) * f - 1, x_lo, x_hi)
+		local x0 = clamp(side + (p.x - l) * f + 1, x_lo, x_hi)
+		local x1 = clamp(side + (p.x + p.w - l) * f - 1, x_lo, x_hi)
 		local y0 = clamp(clamp(p.y, 0, view.h) * f + 1, 0, H)
 		local y1 = clamp(y0 + math.min(p.h, view.h) * f - 2, 0, H)
 		p.rect = { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
@@ -1385,7 +1376,16 @@ local function strip_map(e, o)
 			})
 		end
 	end
-	return ui.stack(layers)
+	-- Opens on the view, and goes back to it when the view moves along the
+	-- strip (or the strip grows to its left); in between, where it is panned.
+	return ui.scroll({
+		key = "map:" .. e.ws.id,
+		horizontal = true,
+		width = MAP_W,
+		height = H,
+		offset = -l * f,
+		ui.stack(layers),
+	})
 end
 
 local function card(e, o)
@@ -1429,20 +1429,6 @@ local function card(e, o)
 		on_click = function()
 			switch(ws)
 		end,
-		-- Sideways, the wheel pans the map along the strip.
-		on_scroll = function(dir)
-			local range = pan_range[ws.id]
-			if not range or (dir ~= "left" and dir ~= "right") then
-				return
-			end
-			local lo, hi, step = range[1], range[2], range[3]
-			local at = clamp(pans[ws.id] or 0, lo, hi)
-			local to = clamp(at + (dir == "right" and step or -step), lo, hi)
-			if to ~= at then
-				pans[ws.id] = to
-				shell.redraw()
-			end
-		end,
 		ui.col(body),
 	})
 end
@@ -1474,13 +1460,11 @@ end
 function P.on_open(output)
 	popup_open = true
 	popup_output = output
-	pans = {}
 end
 
 function P.on_close()
 	popup_open = false
 	popup_output = nil
-	pans = {}
 end
 
 function P.on_click(button)

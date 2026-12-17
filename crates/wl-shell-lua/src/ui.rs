@@ -583,6 +583,12 @@ impl<'a> Builder<'a> {
                 ));
             }
         };
+        // A scroll area's offset to show: where it starts, and goes again
+        // when asked for another.
+        node.offset = p.f32("offset")?.filter(|v| v.is_finite());
+        if node.offset.is_some() && !matches!(node.kind, Kind::Scroll { .. }) {
+            return Err(p.err("offset", "only a ui.scroll has it"));
+        }
         // Handlers, kept by key.
         let mut found = Vec::new();
         for field in [
@@ -2002,5 +2008,17 @@ mod tests {
         assert!(err("ui.scroll{ horizontal = true, dots = true }").contains(only));
         assert!(err("ui.col{ on_page = function() end }").contains(only));
         assert!(err("ui.scroll{ horizontal = true, snap = true, dots = 3 }").contains("a color"));
+    }
+
+    #[test]
+    fn a_scroll_area_has_an_offset() {
+        let (_lua, tree, _) =
+            build("return shell.ui.scroll{ horizontal = true, width = 100, offset = 40 }");
+        let tree = tree.unwrap().unwrap();
+        assert_eq!(tree.offset, Some(40.0));
+        // It needs a key to be kept by: one is made.
+        assert!(tree.key.is_some());
+        let (_lua, tree, _) = build("return shell.ui.col{ offset = 4 }");
+        assert!(tree.unwrap_err().contains("only a ui.scroll"));
     }
 }

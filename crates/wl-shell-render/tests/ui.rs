@@ -527,6 +527,51 @@ fn revealing_scrolls_once() {
     assert_eq!(r.scroll, [("s".to_string(), 60.0)]);
 }
 
+/// A scroll area's `offset` places it when it first asks, and again when
+/// it asks for another, but not in between: the user moves it on.
+#[test]
+fn an_offset_places_a_scroll_area() {
+    // Ten rows 20 high in an area 50 high: it goes up to 150.
+    let area = |offset: f32| {
+        let rows = (0..10)
+            .map(|_| {
+                with(block(0xffffffff, 100.0, 20.0), |n| {
+                    n.layout.min_height = Some(Length::Px(20.0));
+                })
+            })
+            .collect();
+        let mut scroll = Node::new(Kind::Scroll {
+            snap: false,
+            horizontal: false,
+        })
+        .with_children(rows);
+        scroll.layout.max_height = Some(Length::Px(50.0));
+        scroll.layout.gap = Some(0.0);
+        scroll.key = Some("s".into());
+        scroll.offset = Some(offset);
+        scroll
+    };
+    let bounds = ui::Bounds::Content {
+        max_w: 400.0,
+        max_h: 600.0,
+    };
+    let at = |offset: f32, placed: Option<f32>| State {
+        scroll: vec![("s".into(), offset)],
+        placed: placed.map(|p| ("s".to_string(), p)).into_iter().collect(),
+        ..State::default()
+    };
+    // First asked: there.
+    let r = paint(area(60.0), bounds, 1, State::default());
+    assert_eq!(r.scroll, [("s".to_string(), 60.0)]);
+    assert_eq!(r.placed, [("s".to_string(), 60.0)]);
+    // Asked again: where the user moved it stays.
+    let r = paint(area(60.0), bounds, 1, at(100.0, Some(60.0)));
+    assert!(r.scroll.is_empty());
+    // Another: there, within the area's reach.
+    let r = paint(area(500.0), bounds, 1, at(100.0, Some(60.0)));
+    assert_eq!(r.scroll, [("s".to_string(), 150.0)]);
+}
+
 #[test]
 fn texts() {
     let styled = |style, s: &str| text(s, style);
