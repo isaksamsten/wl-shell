@@ -816,6 +816,7 @@ impl<'a> Builder<'a> {
                             ("plain", ButtonVariant::Plain),
                             ("filled", ButtonVariant::Filled),
                             ("ghost", ButtonVariant::Ghost),
+                            ("overlay", ButtonVariant::Overlay),
                         ],
                     )?
                     .unwrap_or_default(),

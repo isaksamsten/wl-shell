@@ -364,6 +364,9 @@ pub enum ButtonVariant {
     Filled,
     /// A faint background always.
     Ghost,
+    /// A translucent `surface` always: no accent, and it reads over a
+    /// picture in either scheme.
+    Overlay,
 }
 
 /// A value that moves on its own (a playing track's position): `value`

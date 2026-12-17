@@ -827,6 +827,9 @@ fn draw_pixmap(
 
 /// How much of the theme's `surface` alpha tints a glass box.
 const GLASS_TINT: f32 = 0.6;
+/// How much of the theme's `surface` alpha an overlay button's
+/// background has.
+const OVERLAY_TINT: f32 = 0.55;
 
 /// Paint the part of `g`'s picture under the rect `r` (pixels) of a tree
 /// whose top left is at `origin` on the output (logical pixels), at scale
@@ -1395,6 +1398,11 @@ impl Painter<'_> {
                 let base = match (filled, variant) {
                     (true, _) => Some(theme.get(ThemeColor::Accent)),
                     (false, ButtonVariant::Ghost) => Some(theme.get(ThemeColor::Card)),
+                    (false, ButtonVariant::Overlay) => {
+                        let surface = theme.get(ThemeColor::Surface);
+                        let a = ((surface & 0xff) as f32 * OVERLAY_TINT).round() as u32;
+                        Some((surface & !0xff) | a)
+                    }
                     _ => None,
                 };
                 background = background.or(base);
