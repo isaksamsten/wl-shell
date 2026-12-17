@@ -125,7 +125,7 @@ use wl_shell_render::ui::{self, BoxVariant, Kind as NodeKind};
 use wl_shell_render::worker::{Assets, Done};
 use wl_shell_ui::IRect;
 use wl_shell_ui::Rect as UiRect;
-use wl_shell_ui::cache::{color_buffer, shm_buffer_kept};
+use wl_shell_ui::cache::{color_buffer, shm_buffer, shm_buffer_kept};
 use wl_shell_ui::tree::{TreeOutput, TreeStyle, TreeView, next_tag};
 
 use crate::config::{self, Config};
@@ -922,6 +922,7 @@ impl WlWallpaper {
                     thumb: None,
                     glass: Some(Arc::new(glass)),
                     pixels: None,
+                    clean: None,
                 });
                 self.buffers.insert(content.clone(), Rc::downgrade(&buffer));
                 Some(buffer)
@@ -996,6 +997,15 @@ impl WlWallpaper {
             Ok(img) => shm_buffer_kept(&core.g, &img, &core.qh).map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
+        // Without it, the root shows the dimmed one.
+        let clean =
+            (loaded.clean.as_ref()).and_then(|img| match shm_buffer(&core.g, img, &core.qh) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    warn!("undimmed buffer: {e}");
+                    None
+                }
+            });
         let buffer = match buffer {
             Ok((buffer, pixels)) => Rc::new(Buffer {
                 wl: buffer,
@@ -1003,6 +1013,7 @@ impl WlWallpaper {
                 thumb: loaded.thumb,
                 glass: loaded.glass,
                 pixels: Some(pixels),
+                clean,
             }),
             Err(e) => {
                 // What is shown stays.

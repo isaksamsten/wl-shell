@@ -11,7 +11,9 @@
 //! measure the contrast under desktop widgets, and with their dims
 //! painted into it (contrast.rs); a color with dims is a buffer too.
 //! Where a widget has glass, it comes with a blurred copy of itself too
-//! (`Loaded::glass`), at a quarter of its size, dims included.
+//! (`Loaded::glass`), at a quarter of its size, dims included. With dims,
+//! it comes without them too (`Loaded::clean`), for the root surface, which
+//! compositors may show without the widgets (umbriel's overview).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -78,6 +80,8 @@ pub struct Loaded {
     pub thumb: Option<Arc<Thumb>>,
     /// With `Key::glass`: the blurred copy.
     pub glass: Option<Arc<Image>>,
+    /// With dims: the image without them.
+    pub clean: Option<Image>,
 }
 
 pub struct Loader {
@@ -181,16 +185,17 @@ fn work(
                     }
                     Err(e) => Err(e.clone()),
                 };
-                let (result, thumb, glass) = match result {
+                let (result, thumb, glass, clean) = match result {
                     Ok(mut img) if key.backdrop.is_none() => {
+                        let clean = (!key.dims.is_empty()).then(|| img.clone());
                         for d in &key.dims {
                             contrast::dim(&mut img, d);
                         }
                         let thumb = Arc::new(Thumb::new(&img));
                         let glass = key.glass.map(|r| Arc::new(glass(&img, r)));
-                        (Ok(img), Some(thumb), glass)
+                        (Ok(img), Some(thumb), glass, clean)
                     }
-                    r => (r, None, None),
+                    r => (r, None, None, None),
                 };
                 if result.is_ok() {
                     info!(
@@ -213,6 +218,7 @@ fn work(
                     result,
                     thumb,
                     glass,
+                    clean,
                 };
                 if results.send(loaded).is_err() {
                     return;

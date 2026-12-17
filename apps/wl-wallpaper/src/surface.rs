@@ -5,16 +5,24 @@
 //! layer surface  (background, anchored to all edges, exclusive zone -1,
 //! │               no keyboard, namespace "wl-wallpaper" or
 //! │               "wl-wallpaper-backdrop"; input: only the widgets')
-//! │  buffer: single-pixel `color`, viewport → the output's size
-//! ├─ slot 0      subsurface: an output-sized opaque buffer (smaller for a
-//! │              backdrop, scaled up), or a color
-//! └─ slot 1      subsurface: the same, for the next one
+//! │  buffer: the image shown fully (output-sized and opaque; smaller for
+//! │          a backdrop, scaled up) without the widgets' dims, or before
+//! │          one, single-pixel `color`; viewport → the output's size
+//! ├─ slot 0      subsurface: the image fading in over the root, or the
+//! │              one shown, with dims; or none
+//! └─ slot 1      subsurface: the same, for the other
 //! ```
 //!
-//! The slots swap roles: the one fading in is raised above the other and
-//! its alpha animated with wp_alpha_modifier_v1 on frame callbacks; once
-//! it is opaque, the other is emptied and frames stop. Both are sync
-//! subsurfaces, so a frame changes them with one commit of the root.
+//! The image shown is on the root itself, not only a subsurface:
+//! compositors that mirror the background layer by the root's buffer
+//! alone (umbriel's overview) show the wallpaper then. They don't show
+//! the widgets, so the root's copy is without their dims (`clean`), and
+//! one with them goes on a slot over it; without dims, the slot is empty.
+//! The one fading in is on the other slot, raised above, its alpha
+//! animated with wp_alpha_modifier_v1 on frame callbacks; once it is
+//! opaque it moves to the root (and keeps its slot only for its dims),
+//! the other is emptied in the same commit (the slots are sync
+//! subsurfaces), and frames stop.
 //!
 //! Desktop widgets' subsurfaces go on the root above the slots (made
 //! after them, and a raised slot is only raised above the other). A new
@@ -77,11 +85,16 @@ pub struct Buffer {
     pub thumb: Option<Arc<Thumb>>,
     pub glass: Option<Arc<Image>>,
     pub pixels: Option<Kept>,
+    /// With the widgets' dims: the image without them, for the root.
+    pub clean: Option<WlBuffer>,
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
         self.wl.destroy();
+        if let Some(clean) = &self.clean {
+            clean.destroy();
+        }
     }
 }
 
@@ -231,6 +244,14 @@ impl<T> Crossfade<T> {
     }
 }
 
+/// What the root shows.
+enum Root {
+    Nothing,
+    Color(u32),
+    /// Kept alive while attached.
+    Image(Rc<Buffer>),
+}
+
 pub struct OutputSurface {
     pub output: WlOutput,
     pub kind: Kind,
@@ -242,10 +263,12 @@ pub struct OutputSurface {
     /// The slot raised above the other.
     raised: usize,
     fade: Crossfade<Shown>,
-    /// The root's color.
+    /// The root's color, while no image is shown.
     color: u32,
-    /// The color on the root and its buffer.
-    root: Option<(u32, WlBuffer)>,
+    /// A single-pixel buffer of a color, for the root.
+    color_buffer: Option<(u32, WlBuffer)>,
+    /// What is attached to the root.
+    root: Root,
     /// Logical size, once configured.
     pub size: Option<(u32, u32)>,
     pub scale: i32,
@@ -304,7 +327,8 @@ impl OutputSurface {
             raised: 1,
             fade: Crossfade::default(),
             color: 0x000000ff,
-            root: None,
+            color_buffer: None,
+            root: Root::Nothing,
             size: None,
             scale: 1,
             mode_size: None,
@@ -380,12 +404,11 @@ impl OutputSurface {
         qh: &wayland_client::QueueHandle<Shell<P>>,
     ) {
         self.size = Some((w.max(1), h.max(1)));
-        self.apply_color(qh);
         self.render(qh);
     }
 
     /// The root's color: shown before the first image, and while no
-    /// slot is shown.
+    /// image is shown.
     pub fn set_root_color<P: Program>(
         &mut self,
         color: u32,
@@ -397,27 +420,51 @@ impl OutputSurface {
         self.color = color;
         // Before the first configure, a buffer is a protocol error.
         if self.size.is_some() {
-            self.apply_color(qh);
             self.render(qh);
         }
     }
 
-    fn apply_color<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
-        let color = self.color;
-        if self.root.as_ref().is_some_and(|(c, _)| *c == color) {
-            return;
-        }
-        match color_buffer(&self.g, color, qh) {
-            Ok(buffer) => {
-                let surface = self.layer.wl_surface();
-                surface.attach(Some(&buffer), 0, 0);
-                surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-                if let Some((_, old)) = self.root.replace((color, buffer)) {
-                    old.destroy();
+    /// Attach `image` to the root, or without one, the color, unless it
+    /// is there already.
+    fn attach_root<P: Program>(
+        &mut self,
+        image: Option<Rc<Buffer>>,
+        qh: &wayland_client::QueueHandle<Shell<P>>,
+    ) {
+        let surface = self.layer.wl_surface().clone();
+        let Some(image) = image else {
+            let color = self.color;
+            if matches!(self.root, Root::Color(c) if c == color) {
+                return;
+            }
+            let mut old = None;
+            if self.color_buffer.as_ref().is_none_or(|(c, _)| *c != color) {
+                match color_buffer(&self.g, color, qh) {
+                    Ok(buffer) => old = self.color_buffer.replace((color, buffer)),
+                    Err(e) => {
+                        warn!("color buffer: {e}");
+                        return;
+                    }
                 }
             }
-            Err(e) => warn!("color buffer: {e}"),
+            if let Some((_, buffer)) = &self.color_buffer {
+                surface.attach(Some(buffer), 0, 0);
+                surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                self.root = Root::Color(color);
+            }
+            // After the new one is attached.
+            if let Some((_, buffer)) = old {
+                buffer.destroy();
+            }
+            return;
+        };
+        if matches!(&self.root, Root::Image(b) if b.serial == image.serial) {
+            return;
         }
+        surface.attach(Some(image.clean.as_ref().unwrap_or(&image.wl)), 0, 0);
+        surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        // The one it replaces goes after the attach.
+        self.root = Root::Image(image);
     }
 
     /// Show `shown`, fading over `transition` if something made for the
@@ -466,8 +513,9 @@ impl OutputSurface {
         self.render(qh);
     }
 
-    /// Put the slots on the subsurfaces and commit, asking for a frame
-    /// while fading.
+    /// Put the image shown on the root (without dims), and on its slot
+    /// with them, the one fading in on its own, and commit, asking for a
+    /// frame while fading.
     fn render<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
         let Some((w, h)) = self.size else {
             return;
@@ -480,6 +528,12 @@ impl OutputSurface {
             h: h as i32,
         };
         let incoming = self.fade.incoming();
+        let current = match incoming {
+            Some((i, _)) => 1 - i,
+            None => self.fade.current,
+        };
+        let shown = self.fade.slot(current).map(|s| s.buffer.clone());
+        self.attach_root(shown, qh);
         if let Some((i, _)) = incoming
             && self.raised != i
         {
@@ -487,17 +541,21 @@ impl OutputSurface {
             self.raised = i;
         }
         for (i, sub) in self.subs.iter_mut().enumerate() {
-            match self.fade.slot(i) {
-                Some(shown) => {
+            let alpha = match incoming {
+                Some((j, a)) if j == i => Some(a),
+                // The one shown, if the root's copy is without its dims.
+                _ if i == current => (self.fade.slot(i))
+                    .and_then(|s| s.buffer.clean.as_ref())
+                    .map(|_| 1.0),
+                _ => None,
+            };
+            match (alpha, self.fade.slot(i)) {
+                (Some(alpha), Some(shown)) => {
                     sub.show(&shown.buffer.wl);
                     sub.place(rect);
-                    let alpha = match incoming {
-                        Some((j, a)) if j == i => a,
-                        _ => 1.0,
-                    };
                     sub.set_alpha(alpha);
                 }
-                None => sub.hide(),
+                _ => sub.hide(),
             }
             sub.commit();
         }
@@ -515,7 +573,7 @@ impl Drop for OutputSurface {
         // The viewport before its surface; the subsurfaces and the layer
         // surface go with their fields.
         self.viewport.destroy();
-        if let Some((_, buffer)) = self.root.take() {
+        if let Some((_, buffer)) = self.color_buffer.take() {
             buffer.destroy();
         }
     }
