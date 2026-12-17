@@ -93,7 +93,9 @@
 -- its files, flat, each from a subfolder with that folder under its name.
 -- In the panel, a file opens with a click, a folder opens in the panel;
 -- the header goes back, to a part of the path, to a page, or closes; the
--- wheel turns pages, and the right button goes back (or closes). Pins
+-- wheel turns pages, and the right button goes back (or closes). On a
+-- file, the right button (or the ⋯ on it) turns it over to its back:
+-- open it, show it in the file manager, copy its path. Pins
 -- move with a drag, the panel with them. A file dragged onto a pin or a
 -- folder moves there (onto a stack: into its folder, not a subfolder),
 -- never over another file (`name (2).ext`); onto another stack of the
@@ -167,7 +169,8 @@ local open_argv, files_argv = { "xdg-open" }, { "xdg-open" }
 local thumbs_of
 local last_frame
 -- What is open: { pin, path (the folder shown; at the pin's own path, the
--- pin's entries), entries, err, page }.
+-- pin's entries), entries, err, page, flipped (the files turned over to
+-- their backs, by path) }.
 local opened = nil
 -- Files being moved: not shown meanwhile.
 local moving = {}
@@ -524,7 +527,7 @@ local function open_pin(p)
 	if opened and opened.watch then
 		opened.watch:cancel()
 	end
-	opened = { pin = p, path = p.path, page = 1 }
+	opened = { pin = p, path = p.path, page = 1, flipped = {} }
 	load_opened()
 	-- Out of the folder, one after the other; the other pin's go home.
 	set_motion({ from = p.key, leaving = before and before.key or { 0, 0 }, stagger = 20 })
@@ -538,7 +541,7 @@ local function go(path, into)
 		return
 	end
 	local from = opened.path
-	opened.path, opened.page = path, 1
+	opened.path, opened.page, opened.flipped = path, 1, {}
 	if into then
 		set_motion({ from = file_key(path), leaving = { -48, 0 }, stagger = 12 })
 	else
@@ -568,7 +571,7 @@ local function turn(n)
 	local w = panel.size(look(opened.pin), 1, #shown_entries())
 	local dir = n > opened.page and 1 or -1
 	set_motion({ from = { dir * w, 0 }, leaving = { -dir * w, 0 }, stagger = 8 })
-	opened.page = n
+	opened.page, opened.flipped = n, {}
 	redraw()
 end
 
@@ -584,6 +587,50 @@ local function run(argv, path)
 	if not ok then
 		print("folders: " .. a[1] .. ": " .. tostring(err))
 	end
+end
+
+-- Open file `e` from the panel; with `close_on_open`, the panel closes
+-- after a moment of its hover.
+local function open_file(e)
+	run(open_argv, e.path)
+	if opened and opened.pin.close_on_open then
+		local this = opened
+		shell.timer(150, function()
+			if opened == this then
+				close()
+			end
+		end)
+	end
+end
+
+-- What the back of file `e`'s tile does.
+local function file_actions(e)
+	return {
+		{
+			key = "open",
+			icon = "document-open-symbolic",
+			tooltip = "Open",
+			on_click = function()
+				open_file(e)
+			end,
+		},
+		{
+			key = "show",
+			icon = "folder-open-symbolic",
+			tooltip = "Show in Folder",
+			on_click = function()
+				run(files_argv, list.dirname(e.path))
+			end,
+		},
+		{
+			key = "copy",
+			icon = "edit-copy-symbolic",
+			tooltip = "Copy Path",
+			on_click = function()
+				shell.clipboard(e.path)
+			end,
+		},
+	}
 end
 
 -- Moving files -------------------------------------------------------------------
@@ -897,6 +944,12 @@ local function panel_items(frame, items, m)
 				thumb = e.kind == "file" and thumbs_of:get(e.path, e.mtime) or nil,
 				color = p.color,
 				papers = e.kind == "dir" and folder_papers(e, p.peek) or nil,
+				actions = e.kind == "file" and file_actions(e) or nil,
+				on_flip = e.kind == "file" and function(on_back)
+					if opened then
+						opened.flipped[e.path] = on_back or nil
+					end
+				end or nil,
 			}),
 		}
 	end
@@ -972,17 +1025,9 @@ function D.on_click(button, _, key)
 	if e and button == "left" then
 		if e.kind == "dir" then
 			go(e.path, true)
-		else
-			run(open_argv, e.path)
-			if opened.pin.close_on_open then
-				-- A moment of its hover first.
-				local this = opened
-				shell.timer(150, function()
-					if opened == this then
-						close()
-					end
-				end)
-			end
+		elseif not opened.flipped[e.path] then
+			-- (On its back, only its buttons do anything.)
+			open_file(e)
 		end
 	elseif e and button == "middle" and e.kind == "dir" then
 		run(files_argv, e.path)

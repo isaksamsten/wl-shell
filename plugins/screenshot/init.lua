@@ -126,8 +126,10 @@ local function ago(t)
 	if today.year == then_.year and today.yday == then_.yday then
 		return os.date("%H:%M", t)
 	end
-	local days = (os.time({ year = today.year, month = today.month, day = today.day, hour = 12 })
-		- os.time({ year = then_.year, month = then_.month, day = then_.day, hour = 12 })) // 86400
+	local days = (
+		os.time({ year = today.year, month = today.month, day = today.day, hour = 12 })
+		- os.time({ year = then_.year, month = then_.month, day = then_.day, hour = 12 })
+	) // 86400
 	if days == 1 then
 		return "Yesterday"
 	end
@@ -479,7 +481,7 @@ local function shot_cell(s)
 					shown = "hover",
 					flip = true,
 					icon = "view-more-symbolic",
-					variant = "filled",
+					variant = "overlay",
 					padding = 2,
 					tooltip = "More",
 				}),
@@ -623,4 +625,3 @@ function P.setup(opts)
 end
 
 return P
-
