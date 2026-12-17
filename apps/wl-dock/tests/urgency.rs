@@ -87,4 +87,3 @@ fn adapters_are_module_names() {
 
     std::fs::remove_dir_all(&mine).unwrap();
 }
-

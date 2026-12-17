@@ -2440,7 +2440,11 @@ impl LauncherView {
         let (panel_shape, bar_shape, rendered) =
             (a.panel_shape.clone(), a.bar_shape.clone(), a.rendered);
         let (pill_shape, pill_rendered) = (a.pill_shape.clone(), a.pill_rendered);
-        let pa = if self.parked { 0.0 } else { self.gate(1.0 - open) };
+        let pa = if self.parked {
+            0.0
+        } else {
+            self.gate(1.0 - open)
+        };
         let ba = self.gate(open);
         for (subs, shape, alpha) in [
             (&mut self.panel, panel_shape, pa),
@@ -2959,7 +2963,11 @@ mod tests {
         let left = Rect::new(8.0, 240.0, 64.0, 600.0);
         let right = Rect::new(1848.0, 240.0, 64.0, 600.0);
         for from in [left, right] {
-            let edge = if from == left { Position::Left } else { Position::Right };
+            let edge = if from == left {
+                Position::Left
+            } else {
+                Position::Right
+            };
             assert_eq!(morph_rect(edge, from, bar, 0.0), from);
             assert_eq!(morph_rect(edge, from, bar, 1.0), bar);
             // In the corner: as thick as the panel, on the bar's line.
@@ -2976,7 +2984,10 @@ mod tests {
         }
         // A bottom dock's panel moves and stretches straight there.
         let panel = Rect::new(700.0, 1004.0, 520.0, 64.0);
-        assert_eq!(morph_rect(Position::Bottom, panel, bar, 0.5), panel.lerp(bar, 0.5));
+        assert_eq!(
+            morph_rect(Position::Bottom, panel, bar, 0.5),
+            panel.lerp(bar, 0.5)
+        );
     }
 
     fn press(button: u32) -> Option<Press> {
