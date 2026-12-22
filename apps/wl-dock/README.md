@@ -23,6 +23,10 @@ and `ext-image-copy-capture-v1` (including when previews are off).
 Click an app to launch it or select its windows; middle-click launches another
 instance. Right-click for its menu. Drag icons to reorder pins.
 
+The dock tells the compositor where each window's icon is
+(`zwlr_foreign_toplevel_handle_v1.set_rectangle`, if it has that protocol), so
+one that supports it can animate minimizing windows into the dock.
+
 ### Launcher
 
 https://github.com/user-attachments/assets/7cb773d0-a193-48e1-876c-1e897a82b2c6

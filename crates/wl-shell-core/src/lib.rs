@@ -10,6 +10,7 @@ pub mod frame_clock;
 pub mod globals;
 pub mod input;
 pub mod list;
+pub mod minimize;
 pub mod mru;
 pub mod output;
 pub mod popup;

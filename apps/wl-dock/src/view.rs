@@ -136,7 +136,7 @@ use wl_shell_core::popup::PopupConfigure;
 use wl_shell_core::reexports::calloop::timer::{TimeoutAction, Timer};
 use wl_shell_core::reexports::calloop::{LoopHandle, RegistrationToken};
 use wl_shell_core::windows::{self, Placed};
-use wl_shell_core::{Core, FrameClock, Shell};
+use wl_shell_core::{Core, FrameClock, Shell, minimize};
 use wl_shell_log::warn;
 use wl_shell_lua::channel::PopupEvent;
 use wl_shell_render::bubble::Bubble;
@@ -3482,10 +3482,8 @@ impl DockView {
         let m = self.style.metrics();
         let laid = self.lay(self.pointer.target, 0.0, true);
         let at = |u: f64| frame.rect(u - m.icon / 2.0, m.icon_v(), m.icon, m.icon);
-        if let Some(i) = (self.slots.iter()).position(|s| !s.leaving && s.item.app_id == app_id)
-            && let Some(cell) = laid.cell(i)
-        {
-            return at(cell.center);
+        if let Some(center) = self.slot_center(&laid, app_id) {
+            return at(center);
         }
         let step = m.icon + self.style.gap;
         let last_app = (self.slots.iter().enumerate().rev())
@@ -3493,6 +3491,33 @@ impl DockView {
             .find_map(|(i, _)| laid.cell(i))
             .map(|c| c.center + step);
         at(last_app.unwrap_or(frame.length() / 2.0))
+    }
+
+    /// The middle of the slot of `app_id` along the dock, if it has one
+    /// (and keeps it).
+    fn slot_center(&self, laid: &Laid, app_id: &str) -> Option<f64> {
+        let i = (self.slots.iter()).position(|s| !s.leaving && s.item.app_id == app_id)?;
+        Some(laid.cell(i)?.center)
+    }
+
+    /// Where windows of `app_id` minimize to: its icon at rest, wherever
+    /// the pointer and autohide have the dock now. None without one.
+    pub fn minimize_target(&self, app_id: &str) -> Option<minimize::Target> {
+        if !self.configured || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let laid = self.lay(self.pointer.target, 0.0, true);
+        let center = self.slot_center(&laid, app_id)?;
+        let m = self.style.metrics();
+        let r = (self.frame()).rect(center - m.icon / 2.0, m.icon_v(), m.icon, m.icon);
+        let r = IRect::round(r);
+        Some(minimize::Target {
+            surface: self.layer.wl_surface().clone(),
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        })
     }
 
     fn set_input(&self, rects: &[IRect]) {

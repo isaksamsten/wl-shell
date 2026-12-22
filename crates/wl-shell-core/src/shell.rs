@@ -63,6 +63,7 @@ use crate::dnd::Dnd;
 use crate::focus;
 use crate::globals::Globals;
 use crate::input::Input;
+use crate::minimize::MinimizeTargets;
 use crate::mru::Mru;
 use crate::output::Seen;
 use crate::stream::LineStream;
@@ -149,6 +150,10 @@ pub trait Program: Sized + 'static {
     /// nothing is known any more.
     fn windows_changed(&mut self, core: &mut Core<Self>, output: Option<&str>) {}
 
+    /// Whether the program says where windows minimize to (minimize.rs),
+    /// with `core.minimize.sync`.
+    const MINIMIZE_TARGETS: bool = false;
+
     /// Whether the program takes part in drag and drop (dnd.rs): a data
     /// device is only made for programs that do.
     const DATA_DEVICE: bool = false;
@@ -224,6 +229,8 @@ pub struct Core<P> {
     pub window_stream: LineStream<P>,
     /// Drag and drop.
     pub dnd: Dnd,
+    /// Where windows minimize to.
+    pub minimize: MinimizeTargets,
 }
 
 /// The whole state: what the event loop dispatches to.
@@ -261,6 +268,7 @@ impl<P: Program> Shell<P> {
             focus_stream: focus::stream(),
             windows: Windows::default(),
             window_stream: windows::stream(),
+            minimize: MinimizeTargets::bind(&globals, &qh),
             dnd: Dnd::new(
                 P::DATA_DEVICE
                     .then(|| DataDeviceManagerState::bind(&globals, &qh).ok())

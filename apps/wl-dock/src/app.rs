@@ -2097,6 +2097,10 @@ impl WlDock {
         self.area_after(core);
         self.place_banners();
         self.keys_after(core);
+        // A window goes to its app's icon on its own output's dock.
+        core.minimize.sync(|app_id, output| {
+            (self.docks.iter().find(|d| d.output == *output))?.minimize_target(app_id)
+        });
     }
 
     // -- keyboard activation -----------------------------------------------------
@@ -6339,6 +6343,7 @@ impl Program for WlDock {
     }
 
     const DATA_DEVICE: bool = true;
+    const MINIMIZE_TARGETS: bool = true;
 
     /// A drag entered: if it is on a dock and offers files, read them,
     /// so the dock can show what a drop would do.
