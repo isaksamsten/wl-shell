@@ -14,6 +14,10 @@
 //! (`Loaded::glass`), at a quarter of its size, dims included. With dims,
 //! it comes without them too (`Loaded::clean`), for the root surface, which
 //! compositors may show without the widgets (umbriel's overview).
+//!
+//! Depth maps (depth.rs) are jobs of their own (`MapKey`), so one that
+//! comes late doesn't make the wallpaper again. They are done right after
+//! the buffers of the same file.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,11 +27,12 @@ use std::time::{Instant, SystemTime};
 use calloop::channel;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
-use wl_shell_log::info;
+use wl_shell_log::{info, warn};
 use wl_shell_render::{Image, blur};
 
 use crate::config::Fit;
 use crate::contrast::{self, Dim, Thumb};
+use crate::depth::DepthMap;
 use crate::fit::{self, Placement, Rect};
 
 /// One output buffer: the file (and its modification time, so a changed
@@ -61,6 +66,32 @@ impl Key {
     }
 }
 
+/// The depth map for one output's buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MapKey {
+    pub path: PathBuf,
+    pub mtime: Option<SystemTime>,
+    /// The buffer's size.
+    pub size: (u32, u32),
+    pub fit: Fit,
+}
+
+impl MapKey {
+    /// The map of the wallpaper `key`; None if it has no depth: a color,
+    /// a backdrop, or tiled.
+    pub fn of(key: &Key) -> Option<Self> {
+        if key.backdrop.is_some() || key.fit == Fit::Tile {
+            return None;
+        }
+        Some(Self {
+            path: key.path.clone()?,
+            mtime: key.mtime,
+            size: key.size,
+            fit: key.fit,
+        })
+    }
+}
+
 /// Glass is blurred at most this much smaller than the buffer.
 const GLASS_DOWNSCALE: u32 = 4;
 
@@ -84,25 +115,45 @@ pub struct Loaded {
     pub clean: Option<Image>,
 }
 
+/// What the worker is done with.
+pub enum Done {
+    Image(Box<Loaded>),
+    /// None: there is no map (or a broken one).
+    Map(MapKey, Option<Arc<DepthMap>>),
+}
+
+/// Requests, done together.
+#[derive(Default)]
+struct Batch {
+    images: Vec<Key>,
+    maps: Vec<MapKey>,
+}
+
+#[derive(Default)]
+struct Wanted {
+    images: HashSet<Key>,
+    maps: HashSet<MapKey>,
+}
+
 pub struct Loader {
-    jobs: mpsc::Sender<Vec<Key>>,
+    jobs: mpsc::Sender<Batch>,
     /// Requests not sent yet.
-    queue: Vec<Key>,
-    wanted: Arc<Mutex<HashSet<Key>>>,
+    queue: Batch,
+    wanted: Arc<Mutex<Wanted>>,
 }
 
 impl Loader {
-    pub fn spawn() -> std::io::Result<(Self, channel::Channel<Loaded>)> {
-        let (jobs, inbox) = mpsc::channel::<Vec<Key>>();
+    pub fn spawn() -> std::io::Result<(Self, channel::Channel<Done>)> {
+        let (jobs, inbox) = mpsc::channel::<Batch>();
         let (results, channel) = channel::channel();
-        let wanted: Arc<Mutex<HashSet<Key>>> = Arc::default();
+        let wanted: Arc<Mutex<Wanted>> = Arc::default();
         let worker_wanted = wanted.clone();
         std::thread::Builder::new()
             .name("wl-wallpaper-loader".into())
             .spawn(move || work(inbox, results, worker_wanted))?;
         let loader = Self {
             jobs,
-            queue: Vec::new(),
+            queue: Batch::default(),
             wanted,
         };
         Ok((loader, channel))
@@ -110,27 +161,43 @@ impl Loader {
 
     /// Make the buffer for `key`, once `flush`ed.
     pub fn request(&mut self, key: Key) {
-        self.queue.push(key);
+        self.queue.images.push(key);
+    }
+
+    /// Read the map for `key`, once `flush`ed.
+    pub fn request_map(&mut self, key: MapKey) {
+        self.queue.maps.push(key);
     }
 
     /// Send the requests since the last flush, together, so that outputs
-    /// showing the same file decode it once. Only `wanted` are still
-    /// wanted: older requests for others are skipped.
-    pub fn flush(&mut self, wanted: HashSet<Key>) {
-        *self.wanted.lock().unwrap() = wanted;
-        if !self.queue.is_empty() {
+    /// showing the same file decode it once. Only `images` and `maps` are
+    /// still wanted: older requests for others are skipped.
+    pub fn flush(&mut self, images: HashSet<Key>, maps: HashSet<MapKey>) {
+        *self.wanted.lock().unwrap() = Wanted { images, maps };
+        if !(self.queue.images.is_empty() && self.queue.maps.is_empty()) {
             let _ = self.jobs.send(std::mem::take(&mut self.queue));
         }
     }
 }
 
-fn work(
-    inbox: mpsc::Receiver<Vec<Key>>,
-    results: channel::Sender<Loaded>,
-    wanted: Arc<Mutex<HashSet<Key>>>,
-) {
-    while let Ok(mut batch) = inbox.recv() {
-        batch.extend(inbox.try_iter().flatten());
+fn work(inbox: mpsc::Receiver<Batch>, results: channel::Sender<Done>, wanted: Arc<Mutex<Wanted>>) {
+    while let Ok(Batch {
+        images: mut batch,
+        mut maps,
+    }) = inbox.recv()
+    {
+        for more in inbox.try_iter() {
+            batch.extend(more.images);
+            maps.extend(more.maps);
+        }
+        // False once nobody listens.
+        let read = |keys: Vec<MapKey>| {
+            let is_wanted = |k: &MapKey| wanted.lock().unwrap().maps.contains(k);
+            (keys.into_iter().filter(is_wanted)).all(|key| {
+                let map = read_map(&key).map(Arc::new);
+                results.send(Done::Map(key, map)).is_ok()
+            })
+        };
         let mut seen = HashSet::new();
         batch.retain(|k| seen.insert(k.clone()));
         // Group by file, in order.
@@ -139,7 +206,7 @@ fn work(
                 .into_iter()
                 .partition(|k| k.path == head.path && k.mtime == head.mtime);
             batch = rest;
-            let is_wanted = |k: &Key| wanted.lock().unwrap().contains(k);
+            let is_wanted = |k: &Key| wanted.lock().unwrap().images.contains(k);
             if !same.iter().any(is_wanted) {
                 continue;
             }
@@ -220,13 +287,60 @@ fn work(
                     glass,
                     clean,
                 };
-                if results.send(loaded).is_err() {
+                if results.send(Done::Image(Box::new(loaded))).is_err() {
                     return;
                 }
             }
+            let (same, rest) = maps
+                .into_iter()
+                .partition(|k| Some(&k.path) == head.path.as_ref());
+            maps = rest;
+            if !read(same) {
+                return;
+            }
+        }
+        if !read(maps) {
+            return;
         }
         release_memory();
     }
+}
+
+/// The depth map for `key` from the cache; None if it isn't there, or
+/// can't be read.
+fn read_map(key: &MapKey) -> Option<DepthMap> {
+    let start = Instant::now();
+    let file = wl_shell_depth::Key::of(&key.path).ok()?;
+    let file = file.file(&wl_shell_depth::cache_dir()?);
+    if !file.exists() {
+        return None;
+    }
+    let map = wl_shell_depth::Map::read(&file)
+        .inspect_err(|e| warn!("{e}"))
+        .ok()?;
+    let size = turned_size(&key.path)?;
+    let placed = DepthMap::place(&map, size, key.fit, key.size)?;
+    info!(
+        "{}: depth map for {}x{} read in {} ms",
+        key.path.display(),
+        key.size.0,
+        key.size.1,
+        start.elapsed().as_millis()
+    );
+    Some(placed)
+}
+
+/// The size of the image at `path`, turned as its EXIF orientation says,
+/// from its header only.
+fn turned_size(path: &Path) -> Option<(u32, u32)> {
+    use image::metadata::Orientation::*;
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    Some(match decoder.orientation() {
+        Ok(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH) => (h, w),
+        _ => (w, h),
+    })
 }
 
 /// What a key's sharp image is made for: (size, fit, color).
@@ -566,6 +680,21 @@ mod tests {
     }
 
     #[test]
+    fn only_images_have_depth() {
+        let k = key(Fit::Cover, (10, 10), 0);
+        let map = MapKey::of(&k).unwrap();
+        assert_eq!((map.size, map.fit), ((10, 10), Fit::Cover));
+        // Neither dims nor glass make another map.
+        let glassy = Key {
+            glass: Some(3),
+            ..k.clone()
+        };
+        assert_eq!(MapKey::of(&glassy), Some(map));
+        assert_eq!(MapKey::of(&key(Fit::Tile, (10, 10), 0)), None);
+        assert_eq!(MapKey::of(&Key { path: None, ..k }), None);
+    }
+
+    #[test]
     fn backdrops_go_before_their_wallpaper() {
         let blur = Some(Blur { radius: 1, tint: 0 });
         let a = key(Fit::Cover, (10, 10), 0);
@@ -673,6 +802,30 @@ mod tests {
             let start = Instant::now();
             render(&img, &key(Fit::Cover, size, 0x000000ff));
             eprintln!("cover {size:?}: {:?}", start.elapsed());
+        }
+    }
+
+    /// `cargo test -p wl-wallpaper --release -- --ignored --nocapture
+    /// depths` with WL_WALLPAPER_IMAGE set to an image that has a depth
+    /// map: the depth of an 820x300 box at each anchor on 2560x1600.
+    #[test]
+    #[ignore]
+    fn depths() {
+        let Some(path) = std::env::var_os("WL_WALLPAPER_IMAGE") else {
+            return;
+        };
+        let key = MapKey {
+            path: path.into(),
+            mtime: None,
+            size: (2560, 1600),
+            fit: Fit::Cover,
+        };
+        let map = read_map(&key).expect("no map: run wl-depth");
+        for (row, y) in [("top", 48.0), ("middle", 650.0), ("bottom", 1252.0)] {
+            for (col, x) in [("left", 48.0), ("middle", 870.0), ("right", 1692.0)] {
+                let found = crate::depth::find(&map, (x, y, 820.0, 300.0));
+                eprintln!("{row} {col}: {found:?}");
+            }
         }
     }
 }

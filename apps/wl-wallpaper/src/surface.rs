@@ -25,7 +25,9 @@
 //! subsurfaces), and frames stop.
 //!
 //! Desktop widgets' subsurfaces go on the root above the slots (made
-//! after them, and a raised slot is only raised above the other). A new
+//! after them, and a raised slot is only raised above the other), with
+//! the cutouts of the wallpaper over those behind something (app.rs),
+//! which follow the fade in the same commits. A new
 //! wallpaper can wait (`staged`) for the widgets to be drawn for it, so
 //! their new colors and the fade start in one commit. No subsurface
 //! takes input: the root's input region is the rects of the widgets
@@ -366,6 +368,13 @@ impl OutputSurface {
         self.fade.last()
     }
 
+    /// What is shown now: fully, and fading in over it (with its alpha).
+    pub fn showing(&self) -> (Option<&Shown>, Option<(&Shown, f64)>) {
+        let incoming = self.fade.incoming();
+        let over = incoming.and_then(|(i, a)| Some((self.fade.slot(i)?, a)));
+        (self.fade.slot(self.fade.current), over)
+    }
+
     /// Commit the root (for the widgets' subsurfaces), once it is
     /// configured.
     pub fn commit_root(&self) {
@@ -475,6 +484,12 @@ impl OutputSurface {
         transition: Duration,
         qh: &wayland_client::QueueHandle<Shell<P>>,
     ) {
+        self.swap(shown, transition);
+        self.render(qh);
+    }
+
+    /// `present`, from the next `render` on.
+    pub fn swap(&mut self, shown: Shown, transition: Duration) {
         if self.pending.as_ref() == Some(&shown.content) {
             self.pending = None;
         }
@@ -487,7 +502,6 @@ impl OutputSurface {
         if self.fade.fading() {
             self.clock.restart();
         }
-        self.render(qh);
     }
 
     /// Ask for a frame callback of the root with its next commit (items
@@ -500,23 +514,24 @@ impl OutputSurface {
         }
     }
 
-    /// A frame callback of the root fired: a crossfade moves on.
-    pub fn frame<P: Program>(&mut self, time: u32, qh: &wayland_client::QueueHandle<Shell<P>>) {
+    /// A frame callback of the root fired: a crossfade moves on, from the
+    /// next `render` on. Whether there is one.
+    pub fn frame(&mut self, time: u32) -> bool {
         self.frame_pending = false;
         if !self.fade.fading() {
-            return;
+            return false;
         }
         let dt = self.clock.tick(time);
         if !self.fade.advance(dt) {
             self.clock.stop();
         }
-        self.render(qh);
+        true
     }
 
     /// Put the image shown on the root (without dims), and on its slot
     /// with them, the one fading in on its own, and commit, asking for a
     /// frame while fading.
-    fn render<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
+    pub fn render<P: Program>(&mut self, qh: &wayland_client::QueueHandle<Shell<P>>) {
         let Some((w, h)) = self.size else {
             return;
         };

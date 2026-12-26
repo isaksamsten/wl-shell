@@ -773,6 +773,7 @@ impl State {
             };
             let grow = flag("grow")?;
             let target = flag("target")?;
+            let behind = flag("behind")?;
             let tree = match t.raw_get::<Value>("tree")? {
                 Value::Nil | Value::Boolean(false) => {
                     return Err(e(format!("items[{n}].tree: required")));
@@ -810,6 +811,7 @@ impl State {
                 offset,
                 grow,
                 target,
+                behind,
             });
         }
         check_parents(&items).map_err(e)?;

@@ -98,6 +98,21 @@
 //! (`hold_target`, `TreeView::hold_hover`), without the plugin. An item
 //! on a parent that the user moves leaves it until the next list: it is
 //! where it was dropped, and in nobody's way.
+//!
+//! Depth (`[depth] enabled`): the wallpapers' depth maps are loaded with
+//! them (`want_maps`; `Mapper` makes those missing), and a widget (or an
+//! item that asks for it) whose placement has `behind` goes behind what
+//! is near under it, if that looks right (`choose_depths`). It is then
+//! lowest, the farthest first, with the cutout of the wallpaper right
+//! above it (cutout.rs), remade with what the root shows in the same
+//! commits (`cut_out`). One with glass, in motion, on a parent or on the
+//! dashboard is in front. A staged wallpaper waits for its map if that
+//! is being read, never for one being made.
+//!
+//! Places per scheme (`[desktop.<name>.dark]`, `.light`): the widgets are
+//! laid out for the scheme of the wallpaper shown (`Out::places`), which
+//! changes once the other one is staged, so they move as its fade
+//! starts. A wallpaper's dims are where the widgets are with it.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -130,11 +145,14 @@ use wl_shell_ui::tree::{TreeOutput, TreeStyle, TreeView, next_tag};
 
 use crate::config::{self, Config};
 use crate::contrast::{self, Backdrop, Dim};
+use crate::cutout::{self, Behind, MapState, Maps, Place};
 use crate::dashboard::{self, Dashboard, Veil};
-use crate::desktop::{self, Align, Anchor, Laid, Show};
+use crate::depth::{self, DepthMap, Painted, Split};
+use crate::desktop::{self, Align, Anchor, Laid, Placement, Show};
 use crate::ipc::WallpaperRequest;
 use crate::items;
-use crate::loader::{Blur, Key, Loaded, Loader};
+use crate::loader::{self, Blur, Key, Loaded, Loader, MapKey};
+use crate::mapper::{self, Mapper};
 use crate::motion::{self, Motion};
 use crate::pointer::{self, DeskId, Pointer};
 use crate::resolve::{Source, Wallpaper, resolve};
@@ -157,7 +175,11 @@ struct Desk {
     name: String,
     instance: String,
     anchor: Anchor,
+    margin: [u32; 4],
     dim: f64,
+    /// Its placement may go behind what is near, and whether it does.
+    may_hide: bool,
+    behind: Behind,
     /// On the desktop, the dashboard, or both.
     show: Show,
     /// Its plugin returns items: it is their area, with no tree.
@@ -233,6 +255,8 @@ struct Item {
     /// target (`target`).
     grow: bool,
     target: bool,
+    /// It goes behind what is near, if its placement may.
+    behind: bool,
     /// Its motion, once it was shown: in its parent's space (from the
     /// parent's top left corner) if it has one, else on the output.
     motion: Option<Motion>,
@@ -337,6 +361,10 @@ struct Out {
     /// A view went on a root, or items were raised or reordered: its
     /// subsurfaces are to be stacked again (`restack`).
     restack: bool,
+    /// The scheme the widgets are placed for.
+    places: Scheme,
+    /// The desks behind something (by `Desk::id`), as stacked last.
+    hidden: Vec<u64>,
     /// Items move (`fly`): when they were last stepped. Each step comes
     /// with a frame callback of the root.
     last_step: Option<Instant>,
@@ -356,6 +384,9 @@ pub struct WlWallpaper {
     /// changes.
     closed: Vec<(WlOutput, Kind)>,
     loader: Option<Loader>,
+    /// The depth maps of the wallpapers in use, and what makes them.
+    maps: Maps,
+    mapper: Option<Mapper>,
     /// Buffers shown somewhere, to share between outputs.
     buffers: HashMap<Content, Weak<Buffer>>,
     /// Asked of the loader, not back yet.
@@ -402,6 +433,8 @@ impl WlWallpaper {
             outs: Vec::new(),
             closed: Vec::new(),
             loader: None,
+            maps: Maps::new(),
+            mapper: None,
             buffers: HashMap::new(),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
@@ -434,13 +467,26 @@ impl WlWallpaper {
         let (loader, results) =
             Loader::spawn().map_err(|e| format!("failed to start the loader: {e}"))?;
         core.loop_handle
-            .insert_source(results, |event, _, shell: &mut Shell<Self>| {
-                if let channel::Event::Msg(loaded) = event {
-                    shell.program.loaded(&shell.core, loaded);
+            .insert_source(results, |event, _, shell: &mut Shell<Self>| match event {
+                channel::Event::Msg(loader::Done::Image(loaded)) => {
+                    shell.program.loaded(&shell.core, *loaded);
                 }
+                channel::Event::Msg(loader::Done::Map(key, map)) => {
+                    shell.program.map_read(key, map);
+                }
+                channel::Event::Closed => {}
             })
             .map_err(|e| format!("failed to watch the loader: {e}"))?;
         self.loader = Some(loader);
+        let (mapper, results) = Mapper::new();
+        core.loop_handle
+            .insert_source(results, |event, _, shell: &mut Shell<Self>| {
+                if let channel::Event::Msg((file, outcome)) = event {
+                    shell.program.map_made(file, outcome);
+                }
+            })
+            .map_err(|e| format!("failed to watch the depth maps: {e}"))?;
+        self.mapper = Some(mapper);
         self.after_dispatch(core);
         Ok(())
     }
@@ -468,6 +514,7 @@ impl WlWallpaper {
             Ok(config) => {
                 if config != self.config {
                     self.config = config;
+                    self.retry_maps();
                     self.dirty = true;
                     self.reconfigure = true;
                 }
@@ -630,6 +677,8 @@ impl WlWallpaper {
                         dash: None,
                         surfaces: Vec::new(),
                         restack: false,
+                        places: self.scheme,
+                        hidden: Vec::new(),
                         last_step: None,
                     });
                     self.outs.len() - 1
@@ -685,6 +734,8 @@ impl WlWallpaper {
         for at in self.all() {
             self.update(core, at);
         }
+        self.switch_places();
+        let maps = self.want_maps();
         let pending: HashSet<Key> = (self.outs.iter())
             .flat_map(|o| &o.surfaces)
             .flat_map(|s| [&s.pending, &s.preload])
@@ -695,11 +746,212 @@ impl WlWallpaper {
             .collect();
         self.in_flight.retain(|k| pending.contains(k));
         if let Some(loader) = &mut self.loader {
-            loader.flush(pending);
+            loader.flush(pending, maps);
         }
         self.buffers.retain(|_, b| b.strong_count() > 0);
         self.watch_images(core);
+        self.make_maps(core);
         self.sync_desks(core);
+    }
+
+    /// Place the widgets for the scheme in use where its wallpaper is
+    /// staged or shown (or won't come); till then they stay.
+    fn switch_places(&mut self) {
+        let mut switched = false;
+        for out in &mut self.outs {
+            let waits = (out.surfaces.iter())
+                .find(|s| s.kind == Kind::Wallpaper)
+                .is_some_and(|s| s.pending.is_some() && s.staged.is_none());
+            if out.places != self.scheme && !waits {
+                out.places = self.scheme;
+                switched = true;
+            }
+        }
+        if switched {
+            self.lay_out_desks();
+        }
+    }
+
+    // -- depth -------------------------------------------------------------
+
+    /// Whether any widget on the output `ident` may go behind something
+    /// with the wallpaper of `scheme`.
+    fn hides(&self, ident: &Ident, scheme: Scheme) -> bool {
+        self.config.depth.enabled
+            && (self.config.placements_on(ident).iter())
+                .any(|(_, _, p)| p.show.on_desktop() && p.with(scheme).behind)
+    }
+
+    /// The depth maps of the wallpapers shown, staged, kept and on their
+    /// way, where widgets may go behind something: those not here yet are
+    /// asked of the loader (once), those of no use anymore go.
+    fn want_maps(&mut self) -> HashSet<MapKey> {
+        let mut wanted = HashSet::new();
+        for out in &self.outs {
+            if ![Scheme::Dark, Scheme::Light]
+                .map(|s| self.hides(&out.ident, s))
+                .contains(&true)
+            {
+                continue;
+            }
+            for s in (out.surfaces.iter()).filter(|s| s.kind == Kind::Wallpaper) {
+                let contents = live_contents(s)
+                    .chain(&s.pending)
+                    .chain(&s.preload)
+                    .chain(s.held.as_ref().map(|(c, _)| c));
+                wanted.extend(contents.filter_map(cutout::map_key));
+            }
+        }
+        self.maps.retain(|k, _| wanted.contains(k));
+        if let Some(loader) = &mut self.loader {
+            for key in &wanted {
+                if !self.maps.contains_key(key) {
+                    self.maps.insert(key.clone(), MapState::Loading);
+                    loader.request_map(key.clone());
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Have the missing maps made: of the wallpapers shown, then of the
+    /// other scheme's.
+    fn make_maps(&mut self, core: &Core<Self>) {
+        if !self.config.depth.enabled {
+            return;
+        }
+        let mut schemes = vec![self.scheme];
+        if self.config.appearance.mode == wl_shell_config::Mode::Auto {
+            schemes.push(other(self.scheme));
+        }
+        let mut images = Vec::new();
+        for scheme in schemes {
+            for o in core.outputs() {
+                let ident = config::ident(&o.ident);
+                if !self.hides(&ident, scheme) {
+                    continue;
+                }
+                let Some(w) = resolve(&self.config, &self.state, &ident, scheme) else {
+                    continue;
+                };
+                let Source::Image(path) = w.source else {
+                    continue;
+                };
+                if w.fit == config::Fit::Tile {
+                    continue;
+                }
+                let Some(mtime) = mtime(&path) else { continue };
+                let missing = (self.maps.iter())
+                    .any(|(k, s)| k.path == path && matches!(s, MapState::Missing));
+                images.push(((path, mtime), missing));
+            }
+        }
+        if let Some(mapper) = &mut self.mapper {
+            mapper.make(images);
+        }
+    }
+
+    /// The loader read the map for `key`, or there is none.
+    fn map_read(&mut self, key: MapKey, map: Option<Arc<DepthMap>>) {
+        if let Some(state) = self.maps.get_mut(&key) {
+            *state = map.map_or(MapState::Missing, MapState::Ready);
+            self.dirty = true;
+        }
+    }
+
+    /// A run of `wl-depth` ended: the loader looks again.
+    fn map_made(&mut self, file: mapper::File, outcome: mapper::Outcome) {
+        if outcome == mapper::Outcome::Made {
+            self.maps
+                .retain(|k, s| k.path != file.0 || !matches!(s, MapState::Missing));
+        }
+        if let Some(mapper) = &mut self.mapper {
+            mapper.ended(file, &outcome);
+        }
+        self.dirty = true;
+    }
+
+    /// Look for the missing maps again, and try to make them.
+    fn retry_maps(&mut self) {
+        self.maps.retain(|_, s| !matches!(s, MapState::Missing));
+        if let Some(mapper) = &mut self.mapper {
+            mapper.retry();
+        }
+    }
+
+    /// Choose the depth of output `i`'s widgets on the wallpaper they are
+    /// drawn for (the staged one, else the one shown), where that isn't
+    /// done and its map is here.
+    fn choose_depths(&mut self, i: usize) {
+        let enabled = self.config.depth.enabled;
+        let out = &mut self.outs[i];
+        let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper) else {
+            return;
+        };
+        let target = (s.staged.as_ref().map(|st| &st.shown)).or(s.shown());
+        // Shown already, but for dims: a widget going behind something
+        // now fades there.
+        let late = match (&s.staged, s.shown()) {
+            (Some(st), Some(shown)) => same_but_dims(&st.shown.content, &shown.content),
+            (staged, _) => staged.is_none(),
+        };
+        let wall = target.and_then(|t| Some((cutout::map_key(&t.content)?, t.made_for)));
+        let lw = s.size.map_or(1, |(w, _)| w.max(1)) as f64;
+        for d in &mut out.desks {
+            if !(enabled && d.hideable()) {
+                d.behind.forget();
+                continue;
+            }
+            let Some((key, size)) = &wall else { continue };
+            let Some(map) = cutout::ready(&self.maps, key) else {
+                continue;
+            };
+            let (place, rect) = (d.place(), d.laid.rect);
+            if !d.laid.known || !d.behind.undecided(key, place, rect) {
+                continue;
+            }
+            let Some(view) = &d.view else { continue };
+            let Some(own) = view.size() else { continue };
+            let f = size.0 as f64 / lw;
+            let (x, y) = match d.item {
+                Some(_) => (rect.x, rect.y),
+                None => desktop::tree_origin(rect, d.anchor, own),
+            };
+            let shots: Vec<_> = (view.shots().into_iter())
+                .map(|s| {
+                    let r = s.rect;
+                    let at = ((x + r.x) * f, (y + r.y) * f, r.w * f, r.h * f);
+                    let pixels = s.pixels.with_data(<[u8]>::to_vec);
+                    (pixels, s.pixels.width, s.pixels.height, at)
+                })
+                .collect();
+            if shots.is_empty() {
+                continue;
+            }
+            let painted: Vec<Painted> = (shots.iter())
+                .map(|(pixels, width, height, rect)| Painted {
+                    pixels,
+                    width: *width,
+                    height: *height,
+                    rect: *rect,
+                })
+                .collect();
+            let found = depth::find(map, (rect.x * f, rect.y * f, rect.w * f, rect.h * f))
+                .and_then(|s| match depth::hides_too_much(map, s, &painted) {
+                    true => Err(depth::Front::Hidden),
+                    false => Ok(s),
+                });
+            let name = match &d.item {
+                Some(i) => format!("{} ({})", d.name, i.key),
+                None => d.name.clone(),
+            };
+            match &found {
+                Ok(s) => info!("{name} on {}: behind, at {:.2}", out.key, s.threshold),
+                Err(why) => info!("{name} on {}: in front, as {why}", out.key),
+            }
+            let late = late && d.at.is_some();
+            d.behind.choose(key.clone(), place, rect, found, late);
+        }
     }
 
     /// Every surface, as (output, surface) indices.
@@ -716,20 +968,30 @@ impl WlWallpaper {
     /// What a surface should show now; None until it has a size.
     fn want(&self, (i, j): (usize, usize)) -> Option<Content> {
         let surface = &self.outs[i].surfaces[j];
-        self.content(surface, &self.outs[i].wallpaper, self.desks_on(i, surface))
+        self.content(
+            surface,
+            &self.outs[i].wallpaper,
+            self.desks_on(i, surface, self.scheme),
+        )
     }
 
     /// What the widgets on output `i` ask of `surface`'s wallpaper: their
     /// dims, and glass (its blur radius, buffer pixels), which the
-    /// dashboard's veil is too.
-    fn desks_on(&self, i: usize, surface: &OutputSurface) -> (Vec<Dim>, Option<u32>) {
+    /// dashboard's veil is too; with the widgets where they are with the
+    /// wallpaper of `scheme`.
+    fn desks_on(
+        &self,
+        i: usize,
+        surface: &OutputSurface,
+        scheme: Scheme,
+    ) -> (Vec<Dim>, Option<u32>) {
         let wanted =
             self.outs[i].desks.iter().any(|d| d.glass) || self.config.dashboard().is_some();
         let glass = wanted
             .then(|| factor(surface))
             .flatten()
             .map(|f| ((self.config.widgets.glass_blur as f64 * f).round() as u32).max(1));
-        (self.dims(i, surface), glass)
+        (self.dims(i, surface, scheme), glass)
     }
 
     /// What `surface` shows for `w`, with the widgets' dims and glass
@@ -784,18 +1046,27 @@ impl WlWallpaper {
         })
     }
 
-    /// The dims of the widgets on output `i`'s desktop, in `surface`'s
-    /// buffer pixels: their boxes (once they are known), rounded out to
+    /// The dims of the widgets on output `i`'s desktop with the wallpaper
+    /// of `scheme`, in `surface`'s buffer pixels: their boxes (once they are known), rounded out to
     /// `DIM_GRID`. Not of areas and items, which move.
-    fn dims(&self, i: usize, surface: &OutputSurface) -> Vec<Dim> {
+    fn dims(&self, i: usize, surface: &OutputSurface, scheme: Scheme) -> Vec<Dim> {
         let Some(f) = factor(surface) else {
             return Vec::new();
         };
-        (self.outs[i].desks.iter())
-            .filter(|d| d.dim > 0.0 && d.laid.known && d.show.on_desktop())
-            .filter(|d| !d.area && d.item.is_none())
-            .map(|d| {
-                let r = d.laid.rect;
+        if !self.widgets.running() {
+            return Vec::new();
+        }
+        let boxes = boxes(
+            &self.config,
+            &self.widgets,
+            &self.sizes,
+            &self.outs[i],
+            scheme,
+        );
+        (boxes.iter())
+            .filter(|b| b.p.dim > 0.0 && b.laid.known && b.p.show.on_desktop() && !b.area)
+            .map(|b| {
+                let r = b.laid.rect;
                 let out = |v: f64| (v / DIM_GRID).ceil() * DIM_GRID;
                 let x0 = (r.x / DIM_GRID).floor() * DIM_GRID;
                 let y0 = (r.y / DIM_GRID).floor() * DIM_GRID;
@@ -805,7 +1076,7 @@ impl WlWallpaper {
                     y: (y0 * f).round() as i32,
                     w: ((x1 - x0) * f).round() as i32,
                     h: ((y1 - y0) * f).round() as i32,
-                    amount: (d.dim * 1000.0).round() as u16,
+                    amount: (b.p.dim * 1000.0).round() as u16,
                     feather: (DIM_FEATHER * f).round() as u32,
                 }
             })
@@ -866,8 +1137,8 @@ impl WlWallpaper {
     fn preload(&mut self, core: &Core<Self>, (i, j): (usize, usize)) {
         let out = &self.outs[i];
         let surface = &out.surfaces[j];
-        let want =
-            (out.other.as_ref()).and_then(|w| self.content(surface, w, self.desks_on(i, surface)));
+        let want = (out.other.as_ref())
+            .and_then(|w| self.content(surface, w, self.desks_on(i, surface, other(self.scheme))));
         let surface = self.surface((i, j));
         if surface.held.as_ref().map(|(c, _)| c) == want.as_ref() {
             surface.preload = None;
@@ -1269,47 +1540,36 @@ impl WlWallpaper {
     /// and before the widgets in `Out::desks`, so they are below them.
     fn lay_out_desks(&mut self) {
         let gap = self.config.widgets.gap as f64;
+        let config = &self.config;
         let running = self.widgets.running();
         let animations = self.config.widgets.animations;
         for out in &mut self.outs {
-            let size = (out.surfaces.iter())
-                .find(|s| s.kind == Kind::Wallpaper)
-                .and_then(|s| s.size);
-            let (Some((w, h)), true) = (size, running) else {
+            if !running || wall_size(out).is_none() {
                 out.desks.clear();
                 continue;
-            };
-            let mut placements = self.config.placements_on(&out.ident);
-            placements.sort_by_key(|(_, _, p)| !p.show.on_desktop());
-            let ps: Vec<_> = placements.iter().map(|(_, _, p)| *p).collect();
-            let areas: Vec<bool> = (placements.iter())
-                .map(|(_, name, _)| self.widgets.has_items(&widgets::instance(name)))
-                .collect();
-            let sizes = &self.sizes;
-            let key = &out.key;
-            let laid = desktop::layout(
-                &ps,
-                (w as f64, h as f64),
-                gap,
-                |k| {
-                    let id = (key.clone(), placements[k].1.to_string(), None);
-                    sizes.get(&id).copied()
-                },
-                |k| areas[k],
-            );
+            }
+            let boxes = boxes(config, &self.widgets, &self.sizes, out, out.places);
             let mut old = std::mem::take(&mut out.desks);
             let order_before: Vec<DeskId> = old.iter().map(|d| desk_id(&out.key, d)).collect();
             let (mut on_top, mut below) = (Vec::new(), Vec::new());
-            for (((_, name, p), laid), &area) in placements.iter().zip(laid).zip(&areas) {
+            for Boxed {
+                name,
+                p,
+                laid,
+                area,
+            } in boxes
+            {
                 if area && p.dim > 0.0 && self.dim_warned.insert(name.to_string()) {
                     warn!("[desktop.{name}]: dim is ignored for items, which move");
                 }
-                let mut d = match old.iter().position(|d| d.name == *name && d.item.is_none()) {
+                let mut d = match old.iter().position(|d| d.name == name && d.item.is_none()) {
                     Some(k) => old.remove(k),
                     None => new_desk(name, laid),
                 };
                 d.anchor = p.anchor;
+                d.margin = p.margin;
                 d.dim = p.dim;
+                d.may_hide = p.behind;
                 d.show = p.show;
                 d.laid = laid;
                 d.area = area;
@@ -1353,6 +1613,8 @@ impl WlWallpaper {
                         None => new_desk(&a.name, a.laid),
                     };
                     d.anchor = a.anchor;
+                    d.margin = a.margin;
+                    d.may_hide = a.may_hide;
                     d.show = a.show;
                     let item = d.item.get_or_insert_with(|| Item {
                         key: placed.key.clone(),
@@ -1370,6 +1632,7 @@ impl WlWallpaper {
                         parent: placed.parent.clone(),
                         grow: placed.grow,
                         target: placed.target,
+                        behind: placed.behind,
                         motion: None,
                         leaving: false,
                         growth: None,
@@ -1403,6 +1666,7 @@ impl WlWallpaper {
                     item.parent = placed.parent;
                     item.grow = placed.grow;
                     item.target = placed.target;
+                    item.behind = placed.behind;
                     item.leaving = false;
                     mine.push(d);
                 }
@@ -1566,7 +1830,14 @@ impl WlWallpaper {
 
     /// The wallpaper under `rect` (logical pixels) on output `i`: the one
     /// staged there, else the one shown (or fading in), else its color.
-    fn backdrop_under(&self, i: usize, rect: desktop::Rect) -> Backdrop {
+    /// Only what `behind` leaves in sight of a widget at `place`.
+    fn backdrop_under(
+        &self,
+        i: usize,
+        rect: desktop::Rect,
+        behind: &Behind,
+        place: Place,
+    ) -> Backdrop {
         let out = &self.outs[i];
         let fallback = contrast::of_color(out.wallpaper.color);
         let Some(s) = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper) else {
@@ -1581,8 +1852,13 @@ impl WlWallpaper {
                 let lw = s.size.map_or(1, |(w, _)| w.max(1)) as f64;
                 let f = shown.made_for.0 as f64 / lw;
                 let r = (rect.x * f, rect.y * f, rect.w * f, rect.h * f);
+                let cut: Option<(&DepthMap, Split)> = MapKey::of(key).and_then(|k| {
+                    Some((&**cutout::ready(&self.maps, &k)?, behind.split(&k, place)?))
+                });
+                let in_sight =
+                    |x, y| cut.map_or(1.0, |(map, split)| depth::in_sight(map, split, x, y));
                 (shown.buffer.thumb.as_ref())
-                    .and_then(|t| t.measure(r))
+                    .and_then(|t| t.measure_in_sight(r, in_sight))
                     .unwrap_or_else(|| contrast::of_color(key.color))
             }
         }
@@ -1605,6 +1881,8 @@ impl WlWallpaper {
         let mut frames: HashMap<String, Vec<(String, Frame)>> = HashMap::new();
         let mut measured: Vec<(String, String, String, wl_shell_lua::ItemFrame)> = Vec::new();
         for i in 0..self.outs.len() {
+            // Before the contrast, which is of what isn't covered.
+            self.choose_depths(i);
             // The anchored widgets, for the areas' `frame.widgets`.
             let anchored: Vec<(Show, desktop::Rect)> = (self.outs[i].desks.iter())
                 .filter(|d| d.item.is_none() && !d.area && d.laid.known)
@@ -1616,7 +1894,7 @@ impl WlWallpaper {
                 let moving = d.item.as_ref().is_some_and(|i| i.moving.is_some());
                 let b = match (moving, d.backdrop) {
                     (true, Some(b)) => b,
-                    _ => self.backdrop_under(i, d.laid.rect),
+                    _ => self.backdrop_under(i, d.laid.rect, &d.behind, d.place()),
                 };
                 let out = &mut self.outs[i];
                 let d = &mut out.desks[k];
@@ -1937,7 +2215,12 @@ impl WlWallpaper {
         // Items in flight: where they are now. The pointer finds them
         // only at rest, and the input region waits till all are. Growing
         // ones' boxes are painted where they are.
+        let flew = self.outs[i].last_step.is_some();
         let (flying, flown) = fly(&mut self.outs[i], animations, Instant::now());
+        if flew && !flying && self.config.depth.enabled {
+            // At rest, items may go behind something again.
+            let _ = core.timer(Duration::ZERO, |s: &mut Self, _| s.dirty = true);
+        }
         let layered = self.grow_layers(core, i);
         let out = &mut self.outs[i];
         let Some(j) = out.surfaces.iter().position(|s| s.kind == Kind::Wallpaper) else {
@@ -1967,12 +2250,20 @@ impl WlWallpaper {
             restack(&out.desks, &root, &bottom, out.dash.as_ref());
         }
         let gone = gone || restacked;
+        let maps = &self.maps;
+        let enabled = self.config.depth.enabled;
         let staged_ready = surface.staged.as_ref().map(|staged| {
             let widgets = &self.widgets;
             let key = &out.key;
+            // Its map is being read.
+            let reading = enabled
+                && cutout::map_key(&staged.shown.content)
+                    .is_some_and(|k| matches!(maps.get(&k), Some(MapState::Loading)));
             Instant::now() >= staged.until
                 || (out.desks.iter()).all(|d| {
-                    !widgets.waiting(&d.instance, key) && d.view.as_ref().is_none_or(|v| v.ready())
+                    !widgets.waiting(&d.instance, key)
+                        && d.view.as_ref().is_none_or(|v| v.ready())
+                        && !(reading && d.hideable())
                 })
         });
         match staged_ready {
@@ -1995,13 +2286,18 @@ impl WlWallpaper {
                 } else {
                     surface.want_frame(&core.qh);
                 }
-                surface.present(staged.shown, staged.transition, &core.qh);
+                surface.swap(staged.shown, staged.transition);
+                cut_out(out, j, maps, core, true);
+                let surface = &mut out.surfaces[j];
+                surface.render(&core.qh);
                 commit_dash(&mut out.dash, surface, color, true, &core.qh);
                 flush_desks(&mut out.desks);
             }
             None => {
                 let (on_wall, on_dash) = present_desks(&mut out.desks, false, dash.as_ref(), None);
-                let presented = on_wall || gone || flying;
+                let cut = cut_out(out, j, maps, core, true);
+                let surface = &mut out.surfaces[j];
+                let presented = on_wall || gone || flying || cut;
                 // Where they take the pointer, with where they are, once
                 // all are at rest; the next step with the next frame.
                 let input =
@@ -2542,19 +2838,39 @@ impl WlWallpaper {
         let (bw, bh) = shown.made_for;
         // Buffer pixels per logical pixel.
         let f = bw as f64 / lw.max(1) as f64;
-        // Those on the desktop, also while they are on the dashboard.
-        let shots: Vec<_> = (out.desks.iter())
+        // Those on the desktop, also while they are on the dashboard; the
+        // ones behind something first, each with its cutout.
+        let map = cutout::map_key(&shown.content).and_then(|k| cutout::ready(&self.maps, &k));
+        let logical = surface.size.unwrap_or((1, 1));
+        let mut desks: Vec<_> = (out.desks.iter())
             .filter(|d| d.show.on_desktop())
-            .filter_map(|d| Some((d.view.as_ref()?, d.at?)))
-            .flat_map(|(view, (x, y))| {
-                view.shots().into_iter().map(move |s| {
-                    let r = s.rect;
-                    let rect = ((x + r.x) * f, (y + r.y) * f, r.w * f, r.h * f);
-                    (s, rect)
-                })
+            .filter_map(|d| {
+                let cut = map.and_then(|m| Some((m, d.behind.picture(shown, logical)?)));
+                Some((d.view.as_ref()?, d.at?, cut))
             })
             .collect();
-        let made_of: Vec<_> = shots.iter().map(|(s, r)| (s.serial, *r)).collect();
+        desks.sort_by(|a, b| {
+            let depth = |c: &Option<(_, (Split, _))>| c.as_ref().map(|(_, (s, _))| s.threshold);
+            by_depth(depth(&a.2), depth(&b.2))
+        });
+        let mut shots = Vec::new();
+        for (view, (x, y), cut) in desks {
+            shots.extend(view.shots().into_iter().map(|s| {
+                let r = s.rect;
+                let rect = ((x + r.x) * f, (y + r.y) * f, r.w * f, r.h * f);
+                (Picture::Shot(s), rect)
+            }));
+            if let Some((map, (split, px))) = cut {
+                let rect = (px.x as f64, px.y as f64, px.w as f64, px.h as f64);
+                shots.push((Picture::Cutout(map, split, px), rect));
+            }
+        }
+        let made_of: Vec<_> = (shots.iter())
+            .map(|(p, r)| match p {
+                Picture::Shot(s) => (s.serial, *r),
+                Picture::Cutout(_, split, _) => (split.threshold.to_bits(), *r),
+            })
+            .collect();
         let token = snapshot::token(shown.buffer.serial, (bw, bh), &made_of);
         if have == Some(token.as_str()) {
             return Ok(None);
@@ -2569,16 +2885,27 @@ impl WlWallpaper {
             (Content::Color(c), _) => snapshot::filled(bw, bh, *c),
             (Content::Image(key), _) => snapshot::filled(bw, bh, key.color),
         };
-        for (s, rect) in &shots {
-            s.pixels.with_data(|pixels| {
+        for (picture, rect) in &shots {
+            let mut draw = |pixels: &[u8], width, height| {
                 let layer = Layer {
                     pixels,
-                    width: s.pixels.width,
-                    height: s.pixels.height,
+                    width,
+                    height,
                     rect: *rect,
                 };
                 snapshot::draw(&mut img, &layer);
-            });
+            };
+            match picture {
+                Picture::Shot(s) => {
+                    (s.pixels).with_data(|p| draw(p, s.pixels.width, s.pixels.height));
+                }
+                Picture::Cutout(map, split, px) => {
+                    if let Some(wall) = &shown.buffer.pixels {
+                        let cut = wall.with_data(|p| depth::layer(p, map, *split, *px));
+                        draw(&cut, px.w, px.h);
+                    }
+                }
+            }
         }
         let shared = SharedImage::new(img.width, img.height, &img.data)
             .map_err(|e| format!("picture of {:?}: {e}", out.key))?;
@@ -2683,6 +3010,7 @@ impl WlWallpaper {
                 self.reload_config(warn);
                 self.reload_state(warn);
                 self.failed.clear();
+                self.retry_maps();
                 self.dirty = true;
                 Ok(Reply::Done)
             }
@@ -2808,8 +3136,19 @@ impl Program for WlWallpaper {
         }
         let mut seen = None;
         'outs: for out in &mut self.outs {
-            if let Some(surface) = out.surfaces.iter_mut().find(|s| s.surface() == wl) {
-                surface.frame(time, &qh);
+            if let Some(j) = out.surfaces.iter().position(|s| s.surface() == wl) {
+                let faded = out.surfaces[j].frame(time);
+                // The cutouts follow the fade, in the same commit.
+                let cut = out.surfaces[j].kind == Kind::Wallpaper
+                    && cut_out(out, j, &self.maps, core, false);
+                match faded {
+                    true => out.surfaces[j].render(&qh),
+                    false if cut => out.surfaces[j].commit_root(),
+                    false => {}
+                }
+                for d in &mut out.desks {
+                    d.behind.flush();
+                }
                 // Items in flight take their next step.
                 if out.last_step.is_some() {
                     self.redraw = true;
@@ -2856,6 +3195,25 @@ fn activation(core: &Core<WlWallpaper>, surface: &WlSurface) -> Option<Activatio
 }
 
 impl Desk {
+    /// Where the config puts it.
+    fn place(&self) -> Place {
+        (self.anchor, self.margin)
+    }
+
+    /// Whether it may go behind what is near in the wallpaper: its
+    /// placement (and for an item, itself) says so, and it has no glass;
+    /// an item also not on a parent, or while it moves.
+    fn hideable(&self) -> bool {
+        self.may_hide
+            && !self.area
+            && !self.glass
+            && self.show.on_desktop()
+            && self.item.as_ref().is_none_or(|i| {
+                i.behind && i.parent.is_none() && i.moving.is_none() && i.growth.is_none()
+            })
+            && self.still()
+    }
+
     /// Where its tree shows on its output, once it does.
     fn shown(&self) -> Option<desktop::Rect> {
         let (x, y) = self.at?;
@@ -2889,7 +3247,10 @@ fn new_desk(name: &str, laid: Laid) -> Desk {
         name: name.to_string(),
         instance: widgets::instance(name),
         anchor: Anchor::default(),
+        margin: [0; 4],
         dim: 0.0,
+        may_hide: false,
+        behind: Behind::default(),
         show: Show::default(),
         area: false,
         item: None,
@@ -3127,6 +3488,136 @@ fn desk_id(key: &str, d: &Desk) -> DeskId {
     (key.to_string(), d.name.clone(), item)
 }
 
+/// A placement's box on an output (`boxes`).
+struct Boxed<'a> {
+    name: &'a str,
+    /// With what its scheme overrides.
+    p: std::borrow::Cow<'a, Placement>,
+    laid: Laid,
+    area: bool,
+}
+
+/// The size of `out`'s wallpaper surface, once it has one.
+fn wall_size(out: &Out) -> Option<(u32, u32)> {
+    let wall = out.surfaces.iter().find(|s| s.kind == Kind::Wallpaper)?;
+    wall.size
+}
+
+/// The boxes of the placements on `out` with the wallpaper of `scheme`,
+/// those only on the dashboard last.
+fn boxes<'a>(
+    config: &'a Config,
+    widgets: &Widgets,
+    sizes: &HashMap<DeskId, (f64, f64)>,
+    out: &Out,
+    scheme: Scheme,
+) -> Vec<Boxed<'a>> {
+    let Some((w, h)) = wall_size(out) else {
+        return Vec::new();
+    };
+    let mut placements: Vec<_> = (config.placements_on(&out.ident).into_iter())
+        .map(|(_, name, p)| (name, p.with(scheme)))
+        .collect();
+    placements.sort_by_key(|(_, p)| !p.show.on_desktop());
+    let ps: Vec<&Placement> = placements.iter().map(|(_, p)| &**p).collect();
+    let areas: Vec<bool> = (placements.iter())
+        .map(|(name, _)| widgets.has_items(&widgets::instance(name)))
+        .collect();
+    let laid = desktop::layout(
+        &ps,
+        (w as f64, h as f64),
+        config.widgets.gap as f64,
+        |k| {
+            let id = (out.key.clone(), placements[k].0.to_string(), None);
+            sizes.get(&id).copied()
+        },
+        |k| areas[k],
+    );
+    (placements.into_iter().zip(laid).zip(areas))
+        .map(|(((name, p), laid), area)| Boxed {
+            name,
+            p,
+            laid,
+            area,
+        })
+        .collect()
+}
+
+/// What a picture of the desktop is drawn from, over the wallpaper.
+enum Picture<'a> {
+    Shot(wl_shell_ui::tree::Shot<'a>),
+    Cutout(&'a DepthMap, Split, depth::Px),
+}
+
+/// What `surface` shows (both, while it fades), and what is staged.
+fn live_contents(surface: &OutputSurface) -> impl Iterator<Item = &Content> {
+    let (shown, incoming) = surface.showing();
+    let staged = surface.staged.as_ref().map(|s| &s.shown);
+    let all = shown.into_iter().chain(incoming.map(|(s, _)| s));
+    all.chain(staged).map(|s| &s.content)
+}
+
+/// Bring the cutouts over `out`'s widgets up to date with what its
+/// wallpaper (surface `j`) shows from the next commit of its root on, and
+/// stack them again if that changes which are behind something; with
+/// `settle`, the widgets were presented where they are laid out now.
+/// Whether the root is to be committed.
+fn cut_out(out: &mut Out, j: usize, maps: &Maps, core: &Core<WlWallpaper>, settle: bool) -> bool {
+    if !out.desks.iter().any(|d| d.behind.active()) && out.hidden.is_empty() {
+        return false;
+    }
+    let surface = &mut out.surfaces[j];
+    let root = surface.surface().clone();
+    let live: Vec<MapKey> = live_contents(surface).filter_map(cutout::map_key).collect();
+    let fade = out.wallpaper.transition;
+    let (mut changed, mut moving) = (false, false);
+    for d in &mut out.desks {
+        if settle {
+            d.behind.settle((d.anchor, d.margin), d.laid.rect, &live);
+        }
+        let shows = d.parent.as_ref() == Some(&root)
+            && d.at.is_some()
+            && d.view.as_ref().is_some_and(|v| v.size().is_some())
+            && d.hideable();
+        let on = shows.then_some(&root);
+        let step = d.behind.cut(&core.g, on, surface, maps, fade, &core.qh);
+        changed |= step.changed;
+        moving |= step.moving;
+    }
+    if moving {
+        surface.want_frame(&core.qh);
+    }
+    let hidden: Vec<u64> = (stacked(&out.desks, &root).into_iter())
+        .filter(|&k| out.desks[k].behind.depth().is_some())
+        .map(|k| out.desks[k].id)
+        .collect();
+    if hidden != out.hidden {
+        out.hidden = hidden;
+        restack(&out.desks, &root, surface.top_slot(), out.dash.as_ref());
+        changed = true;
+    }
+    // Its frame callback comes with a commit.
+    changed || moving
+}
+
+/// What is behind something first, the farthest first; the rest is equal.
+fn by_depth(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    }
+}
+
+/// The desks on `root`, from the bottom up: those behind something, then
+/// in the order of `desks` (items below widgets).
+fn stacked(desks: &[Desk], root: &WlSurface) -> Vec<usize> {
+    let mut on: Vec<usize> = (0..desks.len())
+        .filter(|&k| desks[k].parent.as_ref() == Some(root))
+        .collect();
+    on.sort_by(|&a, &b| by_depth(desks[a].behind.depth(), desks[b].behind.depth()));
+    on
+}
+
 /// The rects where the widgets shown on `root` take the pointer: its
 /// input region.
 fn input_rects(desks: &[Desk], widgets: &Widgets, root: &WlSurface) -> Vec<IRect> {
@@ -3146,20 +3637,25 @@ fn input_rects(desks: &[Desk], widgets: &Widgets, root: &WlSurface) -> Vec<IRect
 }
 
 /// The widget or item on `root` at (`x`, `y`) that takes the pointer:
-/// widgets over items, the one on top (the last) if they overlap. Items
-/// in flight take none.
+/// widgets over items, the one on top (the last) if they overlap, those
+/// behind something last. Items in flight take none.
 fn desk_at(desks: &[Desk], widgets: &Widgets, root: &WlSurface, x: f64, y: f64) -> Option<usize> {
-    let on: Vec<(usize, (bool, desktop::Rect))> = (desks.iter().enumerate())
-        .filter(|(_, d)| d.parent.as_ref() == Some(root) && d.takes_pointer(widgets) && d.still())
-        .filter_map(|(k, d)| Some((k, (d.item.is_none(), d.shown()?))))
+    let on: Vec<(usize, (bool, desktop::Rect))> = (stacked(desks, root).into_iter())
+        .map(|k| (k, &desks[k]))
+        .filter(|(_, d)| d.takes_pointer(widgets) && d.still())
+        .filter_map(|(k, d)| {
+            let over_items = d.item.is_none() && d.behind.depth().is_none();
+            Some((k, (over_items, d.shown()?)))
+        })
         .collect();
     let targets: Vec<(bool, desktop::Rect)> = on.iter().map(|(_, t)| *t).collect();
     pointer::pick(&targets, x, y).map(|n| on[n].0)
 }
 
 /// Stack the views on the wallpaper's root (`wall`) above `bottom` (its
-/// top slot), and those on the dashboard's above its veil, in the order
-/// of `desks`: items below widgets.
+/// top slot), and those on the dashboard's above its veil: those behind
+/// something with their cutouts right above them, then items, then the
+/// other widgets (`stacked`).
 fn restack(desks: &[Desk], wall: &WlSurface, bottom: &WlSurface, dash: Option<&Dashboard>) {
     let mut roots = vec![(wall.clone(), bottom.clone())];
     if let Some(d) = dash
@@ -3168,13 +3664,16 @@ fn restack(desks: &[Desk], wall: &WlSurface, bottom: &WlSurface, dash: Option<&D
         roots.push((root.clone(), d.veil_surface().clone()));
     }
     for (root, mut below) in roots {
-        for d in desks.iter().filter(|d| d.parent.as_ref() == Some(&root)) {
+        for d in stacked(desks, &root).into_iter().map(|k| &desks[k]) {
             // A growing item's box under its tree.
             let layer = (d.layer.as_ref()).filter(|l| l.parent == root);
             if let Some(top) = layer.and_then(|l| l.view.stack_above(&below)) {
                 below = top;
             }
             if let Some(top) = d.view.as_ref().and_then(|v| v.stack_above(&below)) {
+                below = top;
+            }
+            if let Some(top) = d.behind.stack_above(&root, &below) {
                 below = top;
             }
         }
@@ -3371,6 +3870,7 @@ fn flush_desks(desks: &mut [Desk]) {
         for view in d.view.as_mut().into_iter().chain(layer) {
             view.flush();
         }
+        d.behind.flush();
     }
 }
 
@@ -3517,6 +4017,13 @@ mod tests {
             ..key.clone()
         };
         assert!(!same_but_dims(&Content::Image(key), &Content::Image(other)));
+    }
+
+    #[test]
+    fn what_is_behind_is_lowest_far_to_near() {
+        let mut order = [(0, None), (1, Some(0.6)), (2, None), (3, Some(0.1))];
+        order.sort_by(|a, b| by_depth(a.1, b.1));
+        assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [3, 1, 0, 2]);
     }
 
     #[test]

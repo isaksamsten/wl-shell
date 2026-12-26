@@ -421,7 +421,7 @@ fn desktop_item_motion() {
                return ui.items { { key = 'a', at = { 1, 2 }, tree = t } }
              elseif mode == 'grow' then
                return ui.items {
-                 { key = 'pin', target = true, tree = t },
+                 { key = 'pin', target = true, behind = true, tree = t },
                  { key = 'panel', grow = true, from = 'pin', tree = ui.box { variant = 'glass', t } },
                }
              elseif mode == 'grow-from' then
@@ -517,6 +517,7 @@ fn desktop_item_motion() {
     };
     assert!(items[0].target && !items[0].grow);
     assert!(items[1].grow && !items[1].target);
+    assert!(items[0].behind && !items[1].behind);
     // Errors name the item.
     for (mode, want) in [
         ("orphan", "items[2].parent: no item \"z\""),

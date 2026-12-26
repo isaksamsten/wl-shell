@@ -22,6 +22,9 @@
 //! `[dashboard]` sets up the dashboard (dashboard.rs): the layer it goes
 //! on, how long it takes to come in, how far its widgets zoom and the
 //! tint over its blurred wallpaper.
+//!
+//! `[depth] enabled = true` lets placements with `behind = true` go
+//! behind what is near in the wallpaper (depth.rs).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,16 @@ pub struct Config {
     /// `[dashboard]`; also available without it if a placement shows on
     /// it (see `Config::dashboard`).
     pub dashboard: Option<Dashboard>,
+    pub depth: Depth,
+}
+
+/// `[depth]`.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Depth {
+    /// Wallpapers get depth maps (made by `wl-depth`), and placements
+    /// with `behind` go behind what is near.
+    pub enabled: bool,
 }
 
 /// `[dashboard]`.
@@ -168,6 +181,7 @@ impl Default for Config {
             plugin: BTreeMap::new(),
             widgets: Widgets::default(),
             dashboard: None,
+            depth: Depth::default(),
         }
     }
 }
@@ -725,6 +739,27 @@ mod tests {
         assert!(err("[dashboard]\nzoom = 3"));
         assert!(err("[dashboard]\ntransition = -1"));
         assert!(err("[dashboard]\nblur = 3"));
+    }
+
+    #[test]
+    fn depth_is_off_unless_asked_for() {
+        assert!(!parse("").unwrap().depth.enabled);
+        assert!(!parse("[depth]").unwrap().depth.enabled);
+        assert!(parse("[depth]\nenabled = true").unwrap().depth.enabled);
+        assert!(parse("[depth]\nthreshold = 0.3").is_err());
+    }
+
+    #[test]
+    fn readme_depth() {
+        let readme = include_str!("../README.md");
+        let at = readme.find("## Depth").unwrap();
+        let from = at + readme[at..].find("```toml\n").unwrap() + "```toml\n".len();
+        let len = readme[from..].find("```").unwrap();
+        let c = parse(&readme[from..from + len]).unwrap();
+        assert!(c.depth.enabled);
+        let clock = &c.desktop.0[0].1;
+        let (dark, light) = (clock.with(Scheme::Dark), clock.with(Scheme::Light));
+        assert!(dark.behind && light.behind && dark.anchor != light.anchor);
     }
 
     #[test]

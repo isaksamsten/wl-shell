@@ -321,6 +321,42 @@ pub fn shm_buffer<P: Program>(
     Ok(shm_pool(g, img, qh)?.0)
 }
 
+/// An shm buffer of `size` that is empty but for `part`, at (`x`, `y`) on
+/// it. The empty rows take no memory.
+pub fn shm_buffer_part<P: Program>(
+    g: &Globals,
+    size: (u32, u32),
+    part: &Image,
+    (x, y): (u32, u32),
+    qh: &QueueHandle<Shell<P>>,
+) -> std::io::Result<WlBuffer> {
+    let stride = size.0 as usize * 4;
+    let len = stride * size.1 as usize;
+    let row = part.width as usize * 4;
+    let fits = x as u64 + part.width as u64 <= size.0 as u64
+        && y as u64 + part.height as u64 <= size.1 as u64
+        && part.data.len() == row * part.height as usize;
+    if len > i32::MAX as usize || row == 0 || part.height == 0 || !fits {
+        return Err(std::io::Error::other("bad buffer size"));
+    }
+    // New files read as zeros.
+    let mut pool = RawPool::new(len, &g.shm).map_err(std::io::Error::other)?;
+    let map = pool.mmap();
+    for (j, src) in part.data.chunks_exact(row).enumerate() {
+        let start = (y as usize + j) * stride + x as usize * 4;
+        map[start..start + row].copy_from_slice(src);
+    }
+    Ok(pool.create_buffer(
+        0,
+        size.0 as i32,
+        size.1 as i32,
+        stride as i32,
+        wl_shm::Format::Argb8888,
+        Ignore,
+        qh,
+    ))
+}
+
 /// `shm_buffer`, with its memory kept mapped, so what it shows can be read
 /// back without a copy (and without the memory a copy would take). Only
 /// the mapping is kept, not the file: a view may hold hundreds of these,

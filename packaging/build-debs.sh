@@ -2,9 +2,11 @@
 # Builds the Debian packages into target/debian/, all at one version
 # (packaging/version.sh):
 #
-#   wl-dock, wl-wallpaper, wl-expose, wl-switcher, wl-note
+#   wl-dock, wl-wallpaper, wl-depth, wl-expose, wl-switcher, wl-note
 #       one per program, by cargo-deb (each crate's [package.metadata.deb]);
-#       their library dependencies found by dpkg-shlibdeps
+#       their library dependencies found by dpkg-shlibdeps; wl-wallpaper
+#       recommends wl-depth, whose model isn't packaged (the user
+#       downloads it with `wl-depth fetch-model`)
 #   wl-shell-plugins (all)
 #       plugins/ in /usr/share/wl-shell/plugins, where the programs look
 #       last; wl-dock and wl-wallpaper recommend it
@@ -20,7 +22,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-apps=(wl-dock wl-wallpaper wl-expose wl-switcher wl-note)
+apps=(wl-dock wl-wallpaper wl-depth wl-expose wl-switcher wl-note)
 all=("${apps[@]}" wl-shell-plugins wl-shell)
 want=("$@")
 [ ${#want[@]} -gt 0 ] || want=("${all[@]}")
@@ -109,8 +111,8 @@ if wanted wl-shell; then
     arch_all wl-shell "$staging/wl-shell" \
         "Depends: $(IFS=,; echo "${deps[*]}" | sed 's/,/, /g')" \
         "Description: Wayland shell utilities (all of them)" \
-        " Installs every wl-shell program: wl-dock, wl-wallpaper, wl-expose," \
-        " wl-switcher and wl-note, with the plugins."
+        " Installs every wl-shell program: wl-dock, wl-wallpaper, wl-depth," \
+        " wl-expose, wl-switcher and wl-note, with the plugins."
 fi
 
 ls -1 "$out"/*"_${version}_"*.deb

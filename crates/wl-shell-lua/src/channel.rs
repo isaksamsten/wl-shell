@@ -181,6 +181,9 @@ pub struct DesktopItem {
     /// A drop target: held at its hover while a moved item's center is
     /// over it.
     pub target: bool,
+    /// Behind what is near in the wallpaper, if its placement is
+    /// (`behind = true` in the config); not for an item on a parent.
+    pub behind: bool,
 }
 
 impl DesktopItem {
@@ -199,6 +202,7 @@ impl DesktopItem {
             offset: (0.0, 0.0),
             grow: false,
             target: false,
+            behind: false,
         }
     }
 }

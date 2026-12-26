@@ -1,0 +1,38 @@
+[package]
+name = "wl-depth"
+description = "Makes depth maps of wallpapers, for wl-wallpaper's widgets"
+version.workspace = true
+edition.workspace = true
+# tract needs a newer one than the rest of the workspace.
+rust-version = "1.91"
+license.workspace = true
+
+[dependencies]
+wl-shell-depth.workspace = true
+wl-shell-log.workspace = true
+
+clap.workspace = true
+image.workspace = true
+sha2.workspace = true
+tract-onnx.workspace = true
+ureq.workspace = true
+
+
+# Debian package (`cargo deb`; packaging/build-debs.sh builds them all).
+[package.metadata.deb]
+maintainer = "Isak Samsten <isak@samsten.se>"
+copyright = "Isak Samsten"
+section = "x11"
+priority = "optional"
+extended-description = """\
+Finds how near each part of a wallpaper is, so that wl-wallpaper can put
+desktop widgets behind what is near in it. wl-wallpaper runs it when it
+needs to. The model isn't in the package: `wl-depth fetch-model` downloads
+it (100 MB).
+"""
+depends = "$auto"
+enhances = "wl-wallpaper"
+assets = [
+    ["target/release/wl-depth", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/wl-depth/", "644"],
+]

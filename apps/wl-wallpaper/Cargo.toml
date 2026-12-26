@@ -10,6 +10,7 @@ license.workspace = true
 wl-shell-config.workspace = true
 wl-shell-core.workspace = true
 wl-shell-daemon.workspace = true
+wl-shell-depth.workspace = true
 wl-shell-log.workspace = true
 wl-shell-lua.workspace = true
 wl-shell-plugins.workspace = true
@@ -40,7 +41,7 @@ crossfade. Lua plugins draw desktop widgets over it (wl-shell-plugins),
 in colors that follow the wallpaper under them.
 """
 depends = "$auto"
-recommends = "wl-shell-plugins"
+recommends = "wl-shell-plugins, wl-depth"
 assets = [
     ["target/release/wl-wallpaper", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/wl-wallpaper/", "644"],

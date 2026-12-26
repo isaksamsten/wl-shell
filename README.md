@@ -7,6 +7,8 @@ Wayland shell utilities:
   focused app
 - [`wl-wallpaper`](apps/wl-wallpaper): a wallpaper daemon that follows the
   desktop's dark and light scheme with a crossfade
+- [`wl-depth`](apps/wl-depth): makes depth maps of wallpapers, so wl-wallpaper's
+  widgets can go behind what is near in them
 
 ## Debian packages
 
@@ -27,6 +29,7 @@ cargo install --path apps/wl-switcher
 cargo install --path apps/wl-dock
 cargo install --path apps/wl-note
 cargo install --path apps/wl-wallpaper
+cargo install --path apps/wl-depth       # optional
 ```
 
 Programs installed this way find plugins in `~/.config/wl-shell/plugins`

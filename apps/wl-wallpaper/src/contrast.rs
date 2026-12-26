@@ -85,11 +85,14 @@ pub fn of_color(rgba: u32) -> Backdrop {
 }
 
 /// Measure the rect `(x, y, w, h)` (clipped) of a `size` big picture of
-/// opaque BGRA pixels `px(x, y)`; None if nothing of it is on it.
+/// opaque BGRA pixels `px(x, y)`, each sample counting as much as
+/// `weight(x, y)` says (all alike, if none does); None if nothing of it
+/// is on it.
 fn measure_with(
     size: (u32, u32),
     (x, y, w, h): (f64, f64, f64, f64),
     px: impl Fn(u32, u32) -> [u8; 4],
+    weight: impl Fn(f64, f64) -> f64,
 ) -> Option<Backdrop> {
     let (sw, sh) = (size.0 as f64, size.1 as f64);
     let (x0, y0) = (x.max(0.0), y.max(0.0));
@@ -97,18 +100,26 @@ fn measure_with(
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let mut sum = [0.0; 3];
+    let (mut sum, mut plain) = ([0.0; 3], [0.0; 3]);
+    let mut total = 0.0;
     for j in 0..GRID {
         let sy = y0 + (j as f64 + 0.5) * (y1 - y0) / GRID as f64;
         for i in 0..GRID {
             let sx = x0 + (i as f64 + 0.5) * (x1 - x0) / GRID as f64;
             let [b, g, r, _] = px((sx as u32).min(size.0 - 1), (sy as u32).min(size.1 - 1));
-            sum[0] += to_linear(r);
-            sum[1] += to_linear(g);
-            sum[2] += to_linear(b);
+            let w = weight(sx, sy);
+            total += w;
+            for (c, v) in [r, g, b].map(to_linear).into_iter().enumerate() {
+                sum[c] += v * w;
+                plain[c] += v;
+            }
         }
     }
-    Some(backdrop_of(sum, (GRID * GRID) as f64))
+    let n = (GRID * GRID) as f64;
+    Some(match total >= n / 100.0 {
+        true => backdrop_of(sum.map(|c| c / total), 1.0),
+        false => backdrop_of(plain, n),
+    })
 }
 
 fn pixel(img: &Image, x: u32, y: u32) -> [u8; 4] {
@@ -118,7 +129,12 @@ fn pixel(img: &Image, x: u32, y: u32) -> [u8; 4] {
 
 /// Measure the rect `(x, y, w, h)` of `img`, in its pixels.
 pub fn measure(img: &Image, rect: (f64, f64, f64, f64)) -> Option<Backdrop> {
-    measure_with((img.width, img.height), rect, |x, y| pixel(img, x, y))
+    measure_with(
+        (img.width, img.height),
+        rect,
+        |x, y| pixel(img, x, y),
+        |_, _| 1.0,
+    )
 }
 
 /// A small copy of a wallpaper buffer, to measure.
@@ -165,10 +181,26 @@ impl Thumb {
 
     /// Measure the rect `(x, y, w, h)` of the buffer it is a copy of, in
     /// that buffer's pixels.
-    pub fn measure(&self, (x, y, w, h): (f64, f64, f64, f64)) -> Option<Backdrop> {
+    #[cfg(test)]
+    pub fn measure(&self, rect: (f64, f64, f64, f64)) -> Option<Backdrop> {
+        self.measure_in_sight(rect, |_, _| 1.0)
+    }
+
+    /// `measure`, only of what isn't covered: a point of the buffer counts
+    /// as much as `in_sight(x, y)` says, 0 to 1.
+    pub fn measure_in_sight(
+        &self,
+        (x, y, w, h): (f64, f64, f64, f64),
+        in_sight: impl Fn(f64, f64) -> f64,
+    ) -> Option<Backdrop> {
         let fx = self.image.width as f64 / self.of.0.max(1) as f64;
         let fy = self.image.height as f64 / self.of.1.max(1) as f64;
-        measure(&self.image, (x * fx, y * fy, w * fx, h * fy))
+        measure_with(
+            (self.image.width, self.image.height),
+            (x * fx, y * fy, w * fx, h * fy),
+            |x, y| pixel(&self.image, x, y),
+            |x, y| in_sight(x / fx, y / fy),
+        )
     }
 }
 
@@ -293,6 +325,20 @@ mod tests {
         let rect = (300.0, 120.0, 600.0, 400.0);
         let (a, b) = (measure(&img, rect).unwrap(), t.measure(rect).unwrap());
         assert!((a.luminance - b.luminance).abs() < 0.03, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn only_what_is_in_sight_counts() {
+        // Black above, white below, where the widget is covered.
+        let img = image(1024, 1024, |_, y| gray(if y < 512 { 0 } else { 255 }));
+        let t = Thumb::new(&img);
+        let all = (0.0, 0.0, 1024.0, 1024.0);
+        assert!(t.measure(all).unwrap().luminance > 0.7);
+        let above = |_, y| if y < 512.0 { 1.0 } else { 0.0 };
+        let b = t.measure_in_sight(all, above).unwrap();
+        assert_eq!((b.luminance, b.color), (0.0, 0));
+        // All covered: all of it.
+        assert_eq!(t.measure_in_sight(all, |_, _| 0.0), t.measure(all));
     }
 
     #[test]

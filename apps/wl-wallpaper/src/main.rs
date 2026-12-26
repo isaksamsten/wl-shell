@@ -4,12 +4,15 @@
 mod app;
 mod config;
 mod contrast;
+mod cutout;
 mod dashboard;
+mod depth;
 mod desktop;
 mod fit;
 mod ipc;
 mod items;
 mod loader;
+mod mapper;
 mod motion;
 mod options;
 mod outputs;

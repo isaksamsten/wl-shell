@@ -163,6 +163,8 @@ pub struct Placed {
     pub grow: bool,
     /// A drop target: held hovered while a moved item is over it.
     pub target: bool,
+    /// Behind what is near in the wallpaper, if its placement is.
+    pub behind: bool,
 }
 
 /// The items a placement shows on an output (`Widgets::items`).
@@ -455,6 +457,7 @@ impl Widgets {
             parent: (i.parent.clone()).map(|p| (p, i.offset)),
             grow: i.grow,
             target: i.target,
+            behind: i.behind,
         };
         let listed = |items: Vec<Placed>| Listed {
             generation: *generation,

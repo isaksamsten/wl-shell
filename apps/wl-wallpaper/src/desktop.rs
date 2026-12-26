@@ -10,11 +10,16 @@
 //! the edge in config order, `gap` apart; a placement whose plugin shows
 //! items is an area (its whole box, taking no room in the stack). `show`
 //! puts a widget on the desktop (the default), on the dashboard, or on
-//! both. Every other key of the table is an option for the plugin.
+//! both; `behind` lets it go behind what is near in the wallpaper.
+//! `[desktop.<name>.dark]` and `.light` override its `anchor`, `margin`
+//! and `behind` with the dark or the light wallpaper. Every other key of
+//! the table is an option for the plugin.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer, de::Error as _};
+use wl_shell_config::Scheme;
 use wl_shell_config::output::{self, Mode, Modes};
 
 /// Margin from the anchored edges when none is given, logical pixels.
@@ -180,6 +185,45 @@ fn margin(v: toml::Value) -> Result<[u32; 4], String> {
     }
 }
 
+/// What a `[desktop.<name>.dark]` or `.light` table overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Override {
+    pub anchor: Option<Anchor>,
+    pub margin: Option<[u32; 4]>,
+    pub behind: Option<bool>,
+}
+
+impl Override {
+    fn read(mut t: toml::Table) -> Result<Self, String> {
+        let over = Override {
+            anchor: take(&mut t, "anchor")?,
+            margin: take_margin(&mut t)?,
+            behind: take(&mut t, "behind")?,
+        };
+        match t.keys().next() {
+            None => Ok(over),
+            Some(key) => Err(format!(
+                "{key}: unknown key (expected anchor, margin or behind)"
+            )),
+        }
+    }
+}
+
+/// `key` taken out of `t`.
+fn take<T: serde::de::DeserializeOwned>(
+    t: &mut toml::Table,
+    key: &str,
+) -> Result<Option<T>, String> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(v) => (v.try_into()).map(Some).map_err(|e| format!("{key}: {e}")),
+    }
+}
+
+fn take_margin(t: &mut toml::Table) -> Result<Option<[u32; 4]>, String> {
+    (t.remove("margin").map(margin).transpose()).map_err(|e| format!("margin: {e}"))
+}
+
 /// A `[desktop.<name>]` table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
@@ -196,6 +240,12 @@ pub struct Placement {
     pub dim: f64,
     /// On the desktop, the dashboard, or both.
     pub show: Show,
+    /// Behind what is near in the wallpaper there, where that looks
+    /// right (with `[depth] enabled`).
+    pub behind: bool,
+    /// What differs with the dark and the light wallpaper.
+    pub dark: Override,
+    pub light: Override,
     /// The rest: options for the plugin's `setup(opts)`.
     pub options: toml::Table,
 }
@@ -203,15 +253,6 @@ pub struct Placement {
 impl Placement {
     /// The placement the table `name` describes.
     pub fn read(name: &str, mut t: toml::Table) -> Result<Self, String> {
-        fn take<T: serde::de::DeserializeOwned>(
-            t: &mut toml::Table,
-            key: &str,
-        ) -> Result<Option<T>, String> {
-            match t.remove(key) {
-                None => Ok(None),
-                Some(v) => (v.try_into()).map(Some).map_err(|e| format!("{key}: {e}")),
-            }
-        }
         let plugin: Option<String> = take(&mut t, "plugin")?;
         let plugin = plugin.unwrap_or_else(|| name.to_string());
         if !wl_shell_plugins::name_ok(&plugin) {
@@ -224,10 +265,13 @@ impl Placement {
             Some(s) => Mode::parse(&s, Modes::from_bits(output::ALL | output::ONLY))
                 .map_err(|e| format!("output: {e}"))?,
         };
-        let margin = match t.remove("margin") {
-            None => [DEFAULT_MARGIN; 4],
-            Some(v) => margin(v).map_err(|e| format!("margin: {e}"))?,
+        let margin = take_margin(&mut t)?.unwrap_or([DEFAULT_MARGIN; 4]);
+        let mut over = |scheme: &str| match t.remove(scheme) {
+            None => Ok(Override::default()),
+            Some(toml::Value::Table(o)) => Override::read(o).map_err(|e| format!("{scheme}.{e}")),
+            Some(_) => Err(format!("{scheme}: expected a table")),
         };
+        let (dark, light) = (over("dark")?, over("light")?);
         let dim = take::<f64>(&mut t, "dim")?.unwrap_or(0.0);
         if !(0.0..=1.0).contains(&dim) {
             return Err(format!("dim: expected 0-1, got {dim}"));
@@ -241,7 +285,31 @@ impl Placement {
             height: take(&mut t, "height")?.unwrap_or_default(),
             dim,
             show: take(&mut t, "show")?.unwrap_or_default(),
+            behind: take(&mut t, "behind")?.unwrap_or_default(),
+            dark,
+            light,
             options: t,
+        })
+    }
+
+    /// The placement with the wallpaper of `scheme`: with that scheme's
+    /// overrides (and then without options, which don't depend on it).
+    pub fn with(&self, scheme: Scheme) -> Cow<'_, Placement> {
+        let over = match scheme {
+            Scheme::Dark => self.dark,
+            Scheme::Light => self.light,
+        };
+        if over == Override::default() {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Placement {
+            plugin: self.plugin.clone(),
+            output: self.output.clone(),
+            anchor: over.anchor.unwrap_or(self.anchor),
+            margin: over.margin.unwrap_or(self.margin),
+            behind: over.behind.unwrap_or(self.behind),
+            options: toml::Table::new(),
+            ..*self
         })
     }
 }
@@ -455,6 +523,31 @@ mod tests {
     }
 
     #[test]
+    fn places_per_scheme() {
+        let p = one("anchor = \"bottom\"\nbehind = true\ndepth = 4\n\
+             [desktop.w.light]\nanchor = \"top-right\"\nmargin = [1, 2]");
+        // `depth` is an option (folders has one); the tables aren't.
+        assert_eq!(p.options.keys().collect::<Vec<_>>(), ["depth"]);
+        let dark = p.with(Scheme::Dark);
+        assert_eq!((dark.anchor, dark.behind), (Anchor::Bottom, true));
+        assert_eq!(dark.margin, [DEFAULT_MARGIN; 4]);
+        let light = p.with(Scheme::Light);
+        assert_eq!((light.anchor, light.behind), (Anchor::TopRight, true));
+        assert_eq!(light.margin, [1, 2, 1, 2]);
+        let p = one("behind = true\n[desktop.w.dark]\nbehind = false");
+        assert!(!p.with(Scheme::Dark).behind && p.with(Scheme::Light).behind);
+        // Without tables, both are the same.
+        let p = one("anchor = \"left\"");
+        assert!(!p.behind);
+        assert_eq!(p.with(Scheme::Dark), p.with(Scheme::Light));
+        let err = |s: &str| read(&format!("[desktop.w]\n{s}")).unwrap_err();
+        assert!(err("[desktop.w.dark]\ndim = 0.2").contains("dark.dim"));
+        assert!(err("[desktop.w.light]\nanchor = \"x\"").contains("light.anchor"));
+        assert!(err("light = 3").contains("expected a table"));
+        assert!(err("behind = 0.3").contains("behind"));
+    }
+
+    #[test]
     fn invalid() {
         let err = |s: &str| read(s).unwrap_err();
         assert!(err("[desktop.w]\nanchor = \"middle\"").contains("anchor"));
@@ -477,6 +570,9 @@ mod tests {
             height: Size::Px(50),
             dim: 0.0,
             show: Show::Desktop,
+            behind: false,
+            dark: Override::default(),
+            light: Override::default(),
             options: toml::Table::new(),
         }
     }

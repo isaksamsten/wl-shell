@@ -32,6 +32,9 @@ cargo build --release
 install -Dm755 target/release/wl-wallpaper ~/.local/bin/wl-wallpaper
 ```
 
+For widgets behind parts of the wallpaper (see [Depth](#depth)), install
+[wl-depth](../wl-depth/README.md) next to it, or anywhere in `$PATH`.
+
 ## Setup (niri)
 
 Start the daemon with the compositor:
@@ -160,7 +163,8 @@ wl-wallpaper outputs
   all; in one scheme with `--scheme`, or both.
 - `get` prints `<output>\t<path or #RRGGBB>` for each output that has a
   wallpaper.
-- `reload` reads the config and the overrides again.
+- `reload` reads the config and the overrides again, and retries images
+  and depth maps that failed.
 - `dashboard` brings the dashboard in over the windows, sends it away, or
   (by default) toggles it: on every output, or those `--output` matches
   (see [Dashboard](#dashboard)).
@@ -233,8 +237,22 @@ format = "%H:%M"               # every other key is an option for the plugin
 | `margin`  | `48`          | logical pixels from the anchored edges                     |
 | `width`   | `"auto"`      | pixels, a percent (`"30%"`) of the output, or `"auto"`: the tree's own, up to the output's |
 | `height`  | `"auto"`      | likewise                                                   |
+| `behind`  | `false`       | behind what is near in the wallpaper (see [Depth](#depth)) |
 | `dim`     | `0`           | 0–1: darken the wallpaper behind it (lighten, where it is light), feathered |
 | `show`    | `"desktop"`   | `desktop`, `dashboard` or `both` (see [Dashboard](#dashboard)) |
+
+`[desktop.<name>.dark]` and `[desktop.<name>.light]` override `anchor`,
+`margin` and `behind` (nothing else) in that scheme, so a widget can sit
+where each wallpaper has room for it. It moves as the new wallpaper starts
+to fade in:
+
+```toml
+[desktop.clock]
+anchor = "bottom"
+
+[desktop.clock.light]
+anchor = "top-right"
+```
 
 Plugins are looked up as in wl-dock: `<name>.lua` or `<name>/init.lua` in
 the first folder that has it of
@@ -456,7 +474,8 @@ function C.on_visible(on) seen = on; if on then shell.redraw() end end
 hit, measured and painted on its own. The placement's box is then the
 area they live in (`"auto"` sizes: all the margins leave); it takes no
 room where widgets stack, takes no clicks itself (a click between items
-is the compositor's), and has no `dim`. Items are below every widget.
+is the compositor's), and has no `dim`. Items are below every widget, but
+for those behind part of the wallpaper (see [Depth](#depth)).
 
 ```lua
 function N.desktop(frame)
@@ -488,6 +507,8 @@ function N.on_move(key, x, y, output) places[key] = { output = output, x = x, y 
   item goes to its `output` if the placement shows there, else to the
   first output it does (placed by the host).
 - Later items are above earlier ones; at most 64 per list.
+- `behind = true` puts an item behind what is near in the wallpaper, if
+  its placement has `behind = true` too (see [Depth](#depth)).
 - `frame.outputs` lists the outputs the placement shows on, and
   `frame.items[key]` the `output`, `scheme` and `backdrop` under each
   item shown; the plugin is asked again when they change.
@@ -514,6 +535,65 @@ animations = true              # false: animations stand still
 
 Without `[desktop.*]` tables, no plugin runtime runs: no threads and no
 Lua.
+
+## Depth
+
+A widget can sit inside the wallpaper's scene: a clock behind a ridge,
+with the ridge drawn over its lower half.
+
+```toml
+[depth]
+enabled = true                 # default: false
+
+[desktop.clock]
+anchor = "bottom"
+behind = true                  # default: false
+
+[desktop.clock.light]
+anchor = "top-right"
+```
+
+This needs a depth map of each wallpaper, which
+[wl-depth](../wl-depth/README.md) makes: install it, and run `wl-depth
+fetch-model` once. The daemon then runs it at the lowest priority for
+wallpapers without a map, those of the other scheme too. A map takes
+about 5 s and is kept in `$XDG_CACHE_HOME/wl-shell/depth/`. Until it is
+there the widget is in front; then the wallpaper fades in over it. If
+wl-depth or its model was missing, run `wl-wallpaper reload` once it is
+installed.
+
+You pick the place, and the depth is found for each image: between what
+is far and what is near under the widget's box. Where that wouldn't look
+right, the widget stays in front, and the log says why:
+
+- nothing stands out under it, or what is near is too close to the rest;
+- the edges under it are soft;
+- less than 5 % of its box would be covered, or more than half of what it
+  paints.
+
+Another anchor, margin or size often helps. The depth is chosen once for
+each wallpaper and place, so a clock doesn't jump as its digits change.
+
+- A widget with glass is always in front, as is every widget on the
+  dashboard, and any widget over a color or a `tile` wallpaper.
+- Items are in front unless they say `behind = true` themselves, so a
+  plugin can put its digits behind the ridge and its date before it. An
+  item on a `parent`, or in motion, is in front.
+- Widgets behind something are below the items and the other widgets. They
+  still take the pointer in their whole box.
+- A `dim` darkens the wallpaper in front of the widget too.
+- The widget's colors follow only the part of the wallpaper that doesn't
+  cover it.
+
+```lua
+function C.desktop(frame)
+  return ui.items {
+    { key = 'time', x = 0.5, y = 0.9, behind = true,
+      tree = ui.text { os.date('%H:%M'), size = 200, weight = 'bold' } },
+    { key = 'date', x = 0.5, y = 0.6, tree = ui.text { os.date('%A'), size = 40 } },
+  }
+end
+```
 
 ## Dashboard
 
